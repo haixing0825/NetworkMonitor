@@ -23,25 +23,43 @@
 
 ## 运行环境
 
-- Windows 10 / 11（64 位）
+- **Windows**：Windows 10 / 11（64 位）
+- **Linux / 银河麒麟 V10（Kylin OS）**：支持 `x86_64` 与 `arm64`（飞腾 / 鲲鹏）架构，适配 UKUI 桌面环境
 - Python 3.10+（推荐 Python 3.13，依赖见 [requirements.txt](requirements.txt)）
 
 ## 快速开始
 
-### 方式一：从源码运行
+### Windows 从源码运行或打包
 
 ```powershell
 python -m pip install -r requirements.txt
 python -m app.main
-```
 
-### 方式二：打包为单文件 EXE
-
-```powershell
+# 打包单文件 EXE
 python -m PyInstaller --clean --noconfirm build.spec
 ```
 
-生成的 `dist/NetworkMonitor.exe` 为独立单文件，复制到任意可写目录即可直接双击运行。首次运行会自动在同级目录创建：
+### 银河麒麟 V10 / Linux 运行与一键打包 `.deb`
+
+在麒麟系统终端执行：
+
+```bash
+# 1. 安装基础依赖（Tkinter 与中文字体）
+sudo apt-get update
+sudo apt-get install -y python3-tk python3-venv fonts-noto-cjk iputils-ping
+
+# 2. 直接源码运行
+python3 -m pip install -r requirements.txt
+python3 -m app.main
+
+# 3. 或一键打包独立程序 + 麒麟 .deb 安装包（自动适配 x86_64 / arm64）
+chmod +x scripts/build_kylin.sh
+./scripts/build_kylin.sh
+```
+
+> 麒麟系统特性已原生适配：自动选用系统中文字体（Noto Sans CJK / 文泉驿微米黑）、`flock` 单实例防多开、XDG/UKUI 开机自启动（`~/.config/autostart/`）、桌面 `.desktop` 快捷方式、`mate-terminal`/`ukui-terminal` SSH 直连、Remmina/FreeRDP 远程桌面联动。
+
+生成的 `dist/NetworkMonitor.exe`（Windows）或 `dist/NetworkMonitor`（Linux）为独立单文件，首次运行会自动在程序目录创建：
 
 ```text
 config/targets.json   # 监控目标配置（保存前自动保留 .bak 备份）

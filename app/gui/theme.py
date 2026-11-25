@@ -6,8 +6,33 @@ long daily use on a Windows workstation.
 """
 from __future__ import annotations
 
+import sys
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
+
+
+def resolve_ui_font(root: tk.Misc | None = None) -> str:
+    """Pick a clean CJK-capable UI font for Windows or Linux/Kylin desktops."""
+    if sys.platform == "win32":
+        return "Microsoft YaHei UI"
+    preferred = (
+        "Noto Sans CJK SC",
+        "WenQuanYi Micro Hei",
+        "Source Han Sans CN",
+        "Source Han Sans SC",
+        "Droid Sans Fallback",
+        "DejaVu Sans",
+    )
+    if root is not None:
+        try:
+            installed = set(tkfont.families(root))
+            for family in preferred:
+                if family in installed:
+                    return family
+        except tk.TclError:
+            pass
+    return "Noto Sans CJK SC"
 
 
 PALETTE = {
@@ -41,11 +66,12 @@ def apply_workbench_theme(root: tk.Misc) -> ttk.Style:
         pass
 
     root.configure(background=PALETTE["workspace"])
-    # Tk parses option-database fonts as a Tcl list, so a multi-word Windows
-    # font family needs braces rather than a plain space-separated string.
-    root.option_add("*Font", "{Microsoft YaHei UI} 10")
+    ui_font = resolve_ui_font(root)
+    # Tk parses option-database fonts as a Tcl list, so a multi-word font
+    # family needs braces rather than a plain space-separated string.
+    root.option_add("*Font", f"{{{ui_font}}} 10")
 
-    style.configure(".", font=("Microsoft YaHei UI", 10), foreground=PALETTE["ink"])
+    style.configure(".", font=(ui_font, 10), foreground=PALETTE["ink"])
     style.configure("Workbench.TFrame", background=PALETTE["workspace"])
     style.configure("Card.TFrame", background=PALETTE["surface"])
     style.configure("Topbar.TFrame", background=PALETTE["surface"])
@@ -53,19 +79,19 @@ def apply_workbench_theme(root: tk.Misc) -> ttk.Style:
     style.configure("Sidebar.TFrame", background=PALETTE["sidebar"])
     style.configure("Card.TLabel", background=PALETTE["surface"], foreground=PALETTE["ink"])
     style.configure("Muted.TLabel", background=PALETTE["surface"], foreground=PALETTE["muted"])
-    style.configure("PageTitle.TLabel", background=PALETTE["workspace"], foreground=PALETTE["ink"], font=("Microsoft YaHei UI", 18, "bold"))
-    style.configure("SectionTitle.TLabel", background=PALETTE["surface"], foreground=PALETTE["ink"], font=("Microsoft YaHei UI", 11, "bold"))
-    style.configure("MetricValue.TLabel", background=PALETTE["surface"], foreground=PALETTE["ink"], font=("Microsoft YaHei UI", 22, "bold"))
-    style.configure("MetricHint.TLabel", background=PALETTE["surface"], foreground=PALETTE["muted"], font=("Microsoft YaHei UI", 9))
-    style.configure("TopbarTitle.TLabel", background=PALETTE["surface"], foreground=PALETTE["ink"], font=("Microsoft YaHei UI", 13, "bold"))
-    style.configure("TopbarSubtle.TLabel", background=PALETTE["surface"], foreground=PALETTE["muted"], font=("Microsoft YaHei UI", 9))
-    style.configure("FooterTitle.TLabel", background=PALETTE["surface"], foreground=PALETTE["ink"], font=("Microsoft YaHei UI", 10, "bold"))
+    style.configure("PageTitle.TLabel", background=PALETTE["workspace"], foreground=PALETTE["ink"], font=(ui_font, 18, "bold"))
+    style.configure("SectionTitle.TLabel", background=PALETTE["surface"], foreground=PALETTE["ink"], font=(ui_font, 11, "bold"))
+    style.configure("MetricValue.TLabel", background=PALETTE["surface"], foreground=PALETTE["ink"], font=(ui_font, 22, "bold"))
+    style.configure("MetricHint.TLabel", background=PALETTE["surface"], foreground=PALETTE["muted"], font=(ui_font, 9))
+    style.configure("TopbarTitle.TLabel", background=PALETTE["surface"], foreground=PALETTE["ink"], font=(ui_font, 13, "bold"))
+    style.configure("TopbarSubtle.TLabel", background=PALETTE["surface"], foreground=PALETTE["muted"], font=(ui_font, 9))
+    style.configure("FooterTitle.TLabel", background=PALETTE["surface"], foreground=PALETTE["ink"], font=(ui_font, 10, "bold"))
     style.configure("FooterText.TLabel", background=PALETTE["surface"], foreground=PALETTE["muted"])
 
     style.configure(
         "Primary.TButton",
         background=PALETTE["primary"], foreground="#FFFFFF", borderwidth=0,
-        padding=(13, 7), font=("Microsoft YaHei UI", 10, "bold"),
+        padding=(13, 7), font=(ui_font, 10, "bold"),
     )
     style.map(
         "Primary.TButton",

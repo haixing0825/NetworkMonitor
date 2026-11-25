@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import queue
+import shutil
 import subprocess
 import sys
 import tkinter as tk
@@ -1095,7 +1096,20 @@ class MainWindow:
             if sys.platform == "win32":
                 subprocess.Popen(["cmd", "/c", "start", "cmd", "/k", f"ssh {target}"])
             else:
-                subprocess.Popen(["ssh", target])
+                # Kylin UKUI defaults to mate-terminal / ukui-terminal; fall back gracefully.
+                for term, args in (
+                    ("mate-terminal", ["--", "ssh", target]),
+                    ("ukui-terminal", ["-e", f"ssh {target}"]),
+                    ("gnome-terminal", ["--", "ssh", target]),
+                    ("x-terminal-emulator", ["-e", f"ssh {target}"]),
+                    ("xterm", ["-e", f"ssh {target}"]),
+                ):
+                    if shutil.which(term):
+                        subprocess.Popen([term, *args])
+                        break
+                else:
+                    messagebox.showinfo("提示", f"未找到图形终端，请手动执行：ssh {target}", parent=self.root)
+                    return
             self.status_var.set(f"已启动 SSH 终端：{target}")
         except OSError as error:
             messagebox.showerror("启动失败", f"无法启动 SSH 终端：{error}", parent=self.root)
@@ -1104,11 +1118,20 @@ class MainWindow:
         target = host.strip()
         if not target:
             return
-        if sys.platform != "win32":
-            messagebox.showinfo("提示", "远程桌面 (mstsc) 仅支持 Windows 系统。", parent=self.root)
-            return
         try:
-            subprocess.Popen(["mstsc", f"/v:{target}"])
+            if sys.platform == "win32":
+                subprocess.Popen(["mstsc", f"/v:{target}"])
+            elif shutil.which("remmina"):
+                subprocess.Popen(["remmina", "-c", f"rdp://{target}"])
+            elif shutil.which("xfreerdp"):
+                subprocess.Popen(["xfreerdp", f"/v:{target}"])
+            else:
+                messagebox.showinfo(
+                    "提示",
+                    "麒麟/Linux 远程桌面需要安装 Remmina 或 FreeRDP：\nsudo apt install remmina",
+                    parent=self.root,
+                )
+                return
             self.status_var.set(f"已启动远程桌面：{target}")
         except OSError as error:
             messagebox.showerror("启动失败", f"无法启动远程桌面：{error}", parent=self.root)

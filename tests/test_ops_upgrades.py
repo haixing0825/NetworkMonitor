@@ -12,7 +12,7 @@ from app.core.daily_report import build_daily_report
 from app.core.http_check import parse_tls_not_after_days
 from app.core.monitor import detect_sleep_resume
 from app.core.snmp_check import compute_rate_mbps
-from app.utils.autostart import build_autostart_command, parse_launch_args
+from app.utils.autostart import build_autostart_command, build_xdg_autostart_entry, parse_launch_args
 from app.utils.config import export_config_bundle, import_config_bundle
 from app.utils.database import MonitorDatabase, extract_status_transitions
 
@@ -38,6 +38,12 @@ class AutostartHelperTests(unittest.TestCase):
             r'"C:\Apps\NetworkMonitor.exe" --autostart',
         )
         self.assertIn("-m app.main --autostart", build_autostart_command(r"C:\Python313\pythonw.exe", frozen=False))
+
+    def test_builds_kylin_xdg_autostart_desktop_entry(self) -> None:
+        entry = build_xdg_autostart_entry('"/opt/network-monitor/NetworkMonitor" --autostart', "/opt/network-monitor")
+        self.assertIn("[Desktop Entry]", entry)
+        self.assertIn("X-UKUI-Autostart-enabled=true", entry)
+        self.assertIn("--autostart", entry)
 
 
 class AlertClosureTests(unittest.TestCase):

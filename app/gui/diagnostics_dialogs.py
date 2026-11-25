@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -222,8 +223,12 @@ class NetworkDiagDialog(tk.Toplevel):
         mode = self.mode_var.get()
         if sys.platform == "win32":
             cmd = ["ping", "-t", host] if mode == "ping" else ["tracert", "-d", host]
+        elif mode == "ping":
+            cmd = ["ping", host]
+        elif shutil.which("traceroute"):
+            cmd = ["traceroute", "-n", host]
         else:
-            cmd = ["ping", host] if mode == "ping" else ["traceroute", "-n", host]
+            cmd = ["tracepath", "-n", host]
 
         self._append(f"> {' '.join(cmd)}\n\n")
         self.start_btn.configure(state=tk.DISABLED)

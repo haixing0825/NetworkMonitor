@@ -1,5 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller recipe: run from the NetworkMonitor folder with `pyinstaller build.spec`."""
+"""Cross-platform PyInstaller recipe for Windows and Linux / Kylin OS.
+
+Run from the NetworkMonitor folder with:
+    python -m PyInstaller --clean --noconfirm build.spec
+"""
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files
@@ -7,16 +12,20 @@ from PyInstaller.utils.hooks import collect_data_files
 root = Path(SPECPATH)
 
 # pysnmp loads its bundled MIB modules from disk at runtime (its own MibBuilder,
-# not a Python import), so PyInstaller's static analysis can't see them; without
-# collecting them as data files, any SNMP check crashes with MibNotFoundError.
+# not a Python import), so PyInstaller's static analysis can't see them.
 snmp_datas = collect_data_files("pysnmp")
+
+if sys.platform == "win32":
+    tray_hidden = ["pystray._win32"]
+else:
+    tray_hidden = ["pystray._appindicator", "pystray._gtk", "pystray._xorg"]
 
 a = Analysis(
     [str(root / "app" / "main.py")],
     pathex=[str(root)],
     binaries=[],
     datas=snmp_datas,
-    hiddenimports=["pystray._win32", "PIL.Image"],
+    hiddenimports=[*tray_hidden, "PIL.Image", "PIL.ImageDraw"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -86,9 +86,13 @@ DEFAULT_SETTINGS = {
 
 
 def application_root() -> Path:
-    """Return the writable folder next to the script or packaged executable."""
+    """Return the writable folder next to the app, falling back to XDG data dir on read-only Linux installs."""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        candidate = Path(sys.executable).resolve().parent
+        if sys.platform.startswith("linux") and not os.access(candidate, os.W_OK):
+            data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+            return data_home / "NetworkMonitor"
+        return candidate
     return Path(__file__).resolve().parents[2]
 
 

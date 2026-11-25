@@ -1,7 +1,8 @@
-"""Windows autostart registry helper, CLI launch flags, and single-instance mutex."""
+"""Cross-platform autostart helper (Windows Registry / Linux XDG) and single-instance guard."""
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -10,6 +11,7 @@ RUN_REGISTRY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "NetworkMonitor"
 MUTEX_NAME = "Global\\NetworkMonitor_SingleInstance_Mutex_v1"
 ERROR_ALREADY_EXISTS = 183
+LINUX_DESKTOP_FILENAME = "network-monitor.desktop"
 
 
 def parse_launch_args(argv: Sequence[str] | None = None) -> dict[str, bool]:
@@ -21,60 +23,117 @@ def parse_launch_args(argv: Sequence[str] | None = None) -> dict[str, bool]:
 
 
 def build_autostart_command(executable: str | Path, *, frozen: bool = True) -> str:
-    """Build the Windows Run registry command string for silent tray startup."""
+    """Build the startup command string for silent tray startup."""
     exe = str(Path(executable))
     if frozen:
         return f'"{exe}" --autostart'
     return f'"{exe}" -m app.main --autostart'
 
 
-def set_autostart(enabled: bool) -> tuple[bool, str]:
-    """Enable or disable HKCU Run autostart. Only active for packaged Windows EXE."""
-    if sys.platform != "win32":
-        return False, "当前系统不支持 Windows 开机自启。"
-    if not getattr(sys, "frozen", False):
-        return False, "源码运行模式不会写入开机自启，请打包为 NetworkMonitor.exe 后再启用。"
-    try:
-        import winreg
+def build_xdg_autostart_entry(exec_cmd: str, workdir: str | Path) -> str:
+    """Build a FreeDesktop XDG .desktop entry compatible with Kylin UKUI / Ubuntu."""
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Version=1.0\n"
+        "Name=网哨 (NetworkMonitor)\n"
+        "Comment=Windows/Linux 桌面网络监控系统\n"
+        f"Exec={exec_cmd}\n"
+        f"Path={workdir}\n"
+        "Terminal=false\n"
+        "X-GNOME-Autostart-enabled=true\n"
+        "X-UKUI-Autostart-enabled=true\n"
+    )
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REGISTRY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+
+def _linux_autostart_path() -> Path:
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return config_home / "autostart" / LINUX_DESKTOP_FILENAME
+
+
+def set_autostart(enabled: bool) -> tuple[bool, str]:
+    """Enable or disable autostart on Windows (HKCU Run) or Linux/Kylin (XDG autostart)."""
+    if sys.platform == "win32":
+        if not getattr(sys, "frozen", False):
+            return False, "源码运行模式不会写入开机自启，请打包为 NetworkMonitor.exe 后再启用。"
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REGISTRY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                if enabled:
+                    cmd = build_autostart_command(sys.executable, frozen=True)
+                    winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
+                    return True, "已开启开机自启动（静默启动到系统托盘）。"
+                try:
+                    winreg.DeleteValue(key, RUN_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+                return True, "已关闭开机自启动。"
+        except OSError as error:
+            return False, f"写入开机自启注册表失败：{error}"
+
+    if sys.platform.startswith("linux"):
+        desktop_file = _linux_autostart_path()
+        try:
             if enabled:
-                cmd = build_autostart_command(sys.executable, frozen=True)
-                winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
-                return True, "已开启开机自启动（静默启动到系统托盘）。"
-            try:
-                winreg.DeleteValue(key, RUN_VALUE_NAME)
-            except FileNotFoundError:
-                pass
+                desktop_file.parent.mkdir(parents=True, exist_ok=True)
+                frozen = bool(getattr(sys, "frozen", False))
+                cmd = build_autostart_command(sys.executable, frozen=frozen)
+                workdir = Path(sys.executable).resolve().parent if frozen else Path(__file__).resolve().parents[2]
+                desktop_file.write_text(build_xdg_autostart_entry(cmd, workdir), encoding="utf-8")
+                return True, f"已开启麒麟/Linux 开机自启动：{desktop_file}"
+            desktop_file.unlink(missing_ok=True)
             return True, "已关闭开机自启动。"
-    except OSError as error:
-        return False, f"写入开机自启注册表失败：{error}"
+        except OSError as error:
+            return False, f"写入 Linux 自启动配置失败：{error}"
+
+    return False, "当前操作系统暂不支持自动配置开机自启。"
 
 
 class SingleInstanceGuard:
-    """Prevent running two instances of NetworkMonitor simultaneously on Windows."""
+    """Prevent running two instances of NetworkMonitor simultaneously on Windows or Linux."""
 
-    def __init__(self, mutex_name: str = MUTEX_NAME) -> None:
+    def __init__(self, mutex_name: str = MUTEX_NAME, lock_path: Path | None = None) -> None:
         self._mutex_name = mutex_name
         self._handle: int | None = None
+        self._lock_path = lock_path
+        self._lock_file: object | None = None
 
     def acquire(self) -> bool:
-        """Return True if this process owns the singleton mutex, False if another exists."""
-        if sys.platform != "win32":
-            return True
-        try:
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.CreateMutexW(None, False, self._mutex_name)
-            if not handle:
+        """Return True if this process owns the singleton lock, False if another exists."""
+        if sys.platform == "win32":
+            try:
+                kernel32 = ctypes.windll.kernel32
+                handle = kernel32.CreateMutexW(None, False, self._mutex_name)
+                if not handle:
+                    return True
+                last_error = kernel32.GetLastError()
+                if last_error == ERROR_ALREADY_EXISTS:
+                    kernel32.CloseHandle(handle)
+                    return False
+                self._handle = int(handle)
                 return True
-            last_error = kernel32.GetLastError()
-            if last_error == ERROR_ALREADY_EXISTS:
-                kernel32.CloseHandle(handle)
+            except Exception:
+                return True
+
+        if sys.platform.startswith("linux"):
+            try:
+                import fcntl
+
+                path = self._lock_path or Path(f"/tmp/network-monitor-{os.getuid()}.lock")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fh = path.open("w", encoding="utf-8")
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fh.write(str(os.getpid()))
+                fh.flush()
+                self._lock_file = fh
+                return True
+            except BlockingIOError:
                 return False
-            self._handle = int(handle)
-            return True
-        except Exception:
-            return True
+            except Exception:
+                return True
+
+        return True
 
     def release(self) -> None:
         if self._handle is not None and sys.platform == "win32":
@@ -83,3 +142,9 @@ class SingleInstanceGuard:
             except Exception:
                 pass
             self._handle = None
+        if self._lock_file is not None:
+            try:
+                self._lock_file.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._lock_file = None
