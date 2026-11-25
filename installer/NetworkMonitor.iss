@@ -3,7 +3,7 @@
 ; This preserves config, SQLite history, and logs across upgrades/uninstalls.
 
 #define MyAppName "网哨"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "3.0.0"
 #define MyAppPublisher "Ma Haixing"
 #define MyAppExeName "NetworkMonitor.exe"
 
@@ -18,14 +18,14 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\release
-OutputBaseFilename=NetworkMonitor-Setup-2.1.0
+OutputBaseFilename=NetworkMonitor-Setup-3.0.0
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
-VersionInfoVersion=2.1.0.0
+VersionInfoVersion=3.0.0.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription=Network Monitor Setup
 
