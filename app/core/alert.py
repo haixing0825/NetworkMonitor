@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta
 from typing import Any
 
+from app.core.ops_reports import find_down_ancestor
 from app.integrations.wechat import WeChatNotifier
 
 _CORRELATION_WINDOW_SECONDS = 60
@@ -48,19 +49,44 @@ def evaluate_performance_warnings(
             pass
 
     detail = str(result.get("detail") or "")
-    if str(target.get("check_type", "")).lower() == "snmp" and detail:
+    metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
+    if str(target.get("check_type", "")).lower() == "snmp":
         cpu_limit = max(0, int(settings.get("snmp_cpu_threshold", 90) or 0))
         mem_limit = max(0, int(settings.get("snmp_mem_threshold", 90) or 0))
         disk_limit = max(0, int(settings.get("snmp_disk_threshold", 90) or 0))
-        cpu_m = re.search(r"CPU\s*(\d+(?:\.\d+)?)\s*%", detail)
-        if cpu_limit > 0 and cpu_m and float(cpu_m.group(1)) >= cpu_limit:
-            warnings.append(f"CPU 使用率过高：{float(cpu_m.group(1)):.0f}%（阈值 {cpu_limit}%）")
-        mem_m = re.search(r"内存\s*(\d+(?:\.\d+)?)\s*%", detail)
-        if mem_limit > 0 and mem_m and float(mem_m.group(1)) >= mem_limit:
-            warnings.append(f"内存使用率过高：{float(mem_m.group(1)):.0f}%（阈值 {mem_limit}%）")
-        disk_m = re.search(r"磁盘最高\s*(\d+(?:\.\d+)?)\s*%", detail)
-        if disk_limit > 0 and disk_m and float(disk_m.group(1)) >= disk_limit:
-            warnings.append(f"磁盘使用率过高：{float(disk_m.group(1)):.0f}%（阈值 {disk_limit}%）")
+        temp_limit = max(0, int(settings.get("snmp_temp_threshold", 75) or 0))
+
+        cpu_val = metrics.get("cpu")
+        if cpu_val is None and detail:
+            cpu_m = re.search(r"CPU\s*(\d+(?:\.\d+)?)\s*%", detail)
+            cpu_val = float(cpu_m.group(1)) if cpu_m else None
+        if cpu_limit > 0 and cpu_val is not None and float(cpu_val) >= cpu_limit:
+            warnings.append(f"CPU 使用率过高：{float(cpu_val):.0f}%（阈值 {cpu_limit}%）")
+
+        mem_val = metrics.get("mem")
+        if mem_val is None and detail:
+            mem_m = re.search(r"内存\s*(\d+(?:\.\d+)?)\s*%", detail)
+            mem_val = float(mem_m.group(1)) if mem_m else None
+        if mem_limit > 0 and mem_val is not None and float(mem_val) >= mem_limit:
+            warnings.append(f"内存使用率过高：{float(mem_val):.0f}%（阈值 {mem_limit}%）")
+
+        disk_val = metrics.get("disk")
+        if disk_val is None and detail:
+            disk_m = re.search(r"磁盘最高\s*(\d+(?:\.\d+)?)\s*%", detail)
+            disk_val = float(disk_m.group(1)) if disk_m else None
+        if disk_limit > 0 and disk_val is not None and float(disk_val) >= disk_limit:
+            warnings.append(f"磁盘使用率过高：{float(disk_val):.0f}%（阈值 {disk_limit}%）")
+
+        temp_val = metrics.get("temp")
+        if temp_val is None and detail:
+            temp_m = re.search(r"温度\s*(\d+(?:\.\d+)?)\s*℃", detail)
+            temp_val = float(temp_m.group(1)) if temp_m else None
+        if temp_limit > 0 and temp_val is not None and float(temp_val) >= temp_limit:
+            warnings.append(f"设备温度过高：{float(temp_val):.0f}℃（阈值 {temp_limit}℃）")
+
+        down_ports = metrics.get("critical_ports_down")
+        if isinstance(down_ports, list) and down_ports:
+            warnings.append(f"关键端口断开：{'、'.join(str(p) for p in down_ports)}")
 
     tls_warn_days = max(0, int(settings.get("tls_expiry_warn_days", 30) or 0))
     days_left = result.get("tls_days_left")
@@ -95,7 +121,14 @@ class AlertEngine:
         self._warning_cooldowns: dict[str, datetime] = {}
         self._recent_failures: collections.deque[tuple[float, str, str]] = collections.deque()
         self._last_correlation_alert: datetime | None = None
+        self._latest_status_by_name: dict[str, str] = {}
+        self._targets_by_name: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+
+    def update_targets_topology(self, targets: list[dict[str, Any]]) -> None:
+        """Sync target definitions so parent-dependency suppression stays current."""
+        with self._lock:
+            self._targets_by_name = {str(t.get("name", "")): t.copy() for t in targets if t.get("name")}
 
     def _load_states(self) -> dict[str, dict[str, Any]]:
         """Restore failures/cooldowns without restoring a half-sent webhook flag."""
@@ -142,6 +175,20 @@ class AlertEngine:
 
     def process(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
         """Process one result, without holding state locks during webhook I/O."""
+        t_name = str(target.get("name", ""))
+        if t_name:
+            with self._lock:
+                self._latest_status_by_name[t_name] = str(result.get("status", "unknown"))
+                self._targets_by_name.setdefault(t_name, target.copy())
+                down_ancestor = (
+                    find_down_ancestor(target, self._latest_status_by_name, self._targets_by_name)
+                    if result.get("status") == "down"
+                    else None
+                )
+            if down_ancestor:
+                self.logger.info("目标 %s 因上游 %s 故障，已抑制重复告警", t_name, down_ancestor)
+                return None
+
         if is_target_muted(target):
             return None
 

@@ -91,6 +91,8 @@ class MonitorEngine:
         self.targets = targets
         self.database = database
         self.alert_engine = alert_engine
+        if hasattr(self.alert_engine, "update_targets_topology"):
+            self.alert_engine.update_targets_topology(targets)
         self.event_queue = event_queue
         self.logger = logger
         self._stop_event: threading.Event | None = None
@@ -158,6 +160,8 @@ class MonitorEngine:
         with self._lock:
             self.targets = targets
             self._next_run.clear()
+        if hasattr(self.alert_engine, "update_targets_topology"):
+            self.alert_engine.update_targets_topology(targets)
         self._wake_event.set()
 
     def check_now(self, target_name: str | None = None, check_type: str | None = None) -> int:
@@ -432,6 +436,12 @@ class MonitorEngine:
                     version=str(target.get("snmp_version", "v2c")),
                     community=str(target.get("snmp_community", "public")),
                     device_role=str(target.get("device_role", "other")),
+                    v3_user=str(target.get("snmp_v3_user", "")),
+                    v3_auth_proto=str(target.get("snmp_v3_auth_proto", "SHA")),
+                    v3_auth_key=str(target.get("snmp_v3_auth_key", "")),
+                    v3_priv_proto=str(target.get("snmp_v3_priv_proto", "AES")),
+                    v3_priv_key=str(target.get("snmp_v3_priv_key", "")),
+                    critical_ports=target.get("snmp_critical_ports", ""),
                 )
             elif check_type == "ping":
                 settings = self.alert_engine.settings

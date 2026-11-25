@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - exercised only on non-Windows hosts.
 
 from app.core.alert import is_target_muted
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
+from app.core.ops_reports import find_down_ancestor
 from app.gui.config_dialog import (
     BatchImportDialog,
     DEFAULT_GROUP,
@@ -30,8 +31,10 @@ from app.gui.config_dialog import (
     normalize_target,
 )
 from app.gui.dashboard import DashboardPanel, inspection_footer_state
+from app.gui.device_detail_dialog import DeviceDetailDialog
 from app.gui.diagnostics_dialogs import NetworkDiagDialog, TargetHistoryDialog
 from app.gui.monitor_wall import MonitorWallPanel
+from app.gui.ops_dialogs import BaselineCompareDialog, OpsReportDialog
 from app.gui.port_test_dialog import PortTestDialog
 from app.gui.snmp_dialogs import SnmpDetailDialog, SnmpDiscoveryDialog
 from app.gui.theme import PALETTE, apply_workbench_theme
@@ -165,6 +168,7 @@ class MainWindow:
         file_menu.add_separator()
         file_menu.add_command(label="导出检测历史", command=self.export_report)
         file_menu.add_command(label="导出今日巡检", command=self.export_today_inspection)
+        file_menu.add_command(label="故障归档与运维月报...", command=self.open_ops_report)
         file_menu.add_separator()
         file_menu.add_command(label="备份配置包 (ZIP)...", command=self.export_config_zip)
         file_menu.add_command(label="导入配置包 (ZIP)...", command=self.import_config_zip)
@@ -174,6 +178,7 @@ class MainWindow:
         file_menu.add_command(label="退出", command=self.exit_application)
         menu.add_cascade(label="文件", menu=file_menu)
         tools_menu = tk.Menu(menu, tearoff=False, **menu_options)
+        tools_menu.add_command(label="变更割接 · 基线快照对比...", command=self.open_baseline_compare)
         tools_menu.add_command(label="网段 SNMP 自动发现...", command=self.open_snmp_discovery)
         tools_menu.add_command(label="Ping / 路由追踪工具...", command=lambda: self.open_network_diag())
         tools_menu.add_command(label="端口测试工具", command=self.open_port_test)
@@ -503,6 +508,12 @@ class MainWindow:
         visible_count = 0
         keyword = getattr(self, "_search_text", "")
         group_filter = getattr(self, "_filter_group", "全部")
+        targets_by_name = {str(t.get("name", "")): t for t in self.targets if t.get("name")}
+        status_by_name = {
+            str(t.get("name", "")): str(self._target_view(t).get("status", "unknown"))
+            for t in self.targets
+            if t.get("name")
+        }
         for target in self.targets:
             check_type = str(target.get("check_type", "")).lower()
             if self._filter_category == "web" and check_type != "http":
@@ -533,13 +544,16 @@ class MainWindow:
                 except (TypeError, ValueError):
                     latency = str(view["latency"])
             muted = is_target_muted(target)
+            down_ancestor = find_down_ancestor(target, status_by_name, targets_by_name) if state == "down" else None
             if not enabled:
                 status_cell = "○ 已停用"
+            elif down_ancestor:
+                status_cell = "⛓ 受上游影响"
             elif muted:
                 status_cell = f"🔇 {STATUS_TEXT[state]}"
             else:
                 status_cell = f"● {STATUS_TEXT[state]}"
-            row_tag = state if enabled else "disabled"
+            row_tag = "unknown" if down_ancestor else (state if enabled else "disabled")
             self.tree.insert("", tk.END, iid=self._target_id(target), values=(
                 target["name"], group, target["address"], check_type.upper(), self._role_label(target),
                 status_cell, latency, str(view.get("check_time", "")).replace("T", " ") or "-",
@@ -894,7 +908,7 @@ class MainWindow:
     def _on_tree_double_click(self, event: tk.Event[tk.Misc]) -> None:
         item_id = self.tree.identify_row(event.y)
         if item_id:
-            self.edit_target_by_id(item_id)
+            self.open_device_detail_by_id(item_id)
 
     def _on_tree_right_click(self, event: tk.Event[tk.Misc]) -> None:
         item_id = self.tree.identify_row(event.y)
@@ -908,14 +922,9 @@ class MainWindow:
         target = self.targets[index]
         enabled = as_bool(target.get("enabled", True))
         menu = tk.Menu(self.root, tearoff=False)
-        if str(target.get("check_type", "")).lower() == "snmp":
-            menu.add_command(
-                label="查看 SNMP 详情（端口 / 带宽 / 资源）...",
-                command=lambda t=target.copy(): self.open_snmp_detail(t),
-            )
         menu.add_command(
-            label="查看历史趋势与时间线...",
-            command=lambda t=target.copy(): self.open_target_history(t),
+            label="打开设备详情中心（曲线 / 端口 / 备注）...",
+            command=lambda tid=item_id: self.open_device_detail_by_id(tid),
         )
         menu.add_separator()
         menu.add_command(
@@ -969,6 +978,7 @@ class MainWindow:
             self.root,
             existing_names=existing_names,
             available_groups=self._available_groups(),
+            available_parents=[str(t.get("name", "")) for t in self.targets],
             settings=self.settings,
             on_commit=on_commit,
         )
@@ -991,6 +1001,7 @@ class MainWindow:
             existing=existing,
             existing_names=existing_names,
             available_groups=self._available_groups(),
+            available_parents=[str(t.get("name", "")) for t in self.targets],
             settings=self.settings,
             on_commit=on_commit,
         )
@@ -1081,6 +1092,45 @@ class MainWindow:
 
     def open_snmp_detail(self, target: dict[str, Any]) -> None:
         SnmpDetailDialog(self.root, target)
+
+    def open_device_detail_by_id(self, target_id: str) -> None:
+        index = self._find_target_index(target_id)
+        if index is None:
+            return
+        target = self.targets[index]
+        host = extract_host(str(target.get("address", "")))
+
+        def on_update(edited: dict[str, Any]) -> None:
+            pos = self._find_target_index(target_id)
+            if pos is None:
+                return
+            updated = [item.copy() for item in self.targets]
+            updated[pos] = normalize_target(edited)
+            self._save_config(updated, self.settings, notify=False)
+            self.status_var.set(f"已更新目标：{edited.get('name', '')}")
+
+        DeviceDetailDialog(
+            self.root,
+            target,
+            self.database,
+            on_update_target=on_update,
+            on_check_now=self._check_single_target,
+            on_ping=lambda: self.open_network_diag(host, "ping"),
+            on_tracert=lambda: self.open_network_diag(host, "tracert"),
+            on_port_test=lambda: self.open_port_test(host),
+            on_ssh=lambda: self.open_ssh_terminal(host),
+            on_rdp=lambda: self.open_rdp_session(host),
+        )
+
+    def open_baseline_compare(self) -> None:
+        BaselineCompareDialog(
+            self.root,
+            self.database,
+            lambda: self.database.get_dashboard_snapshot(self.targets),
+        )
+
+    def open_ops_report(self) -> None:
+        OpsReportDialog(self.root, self.database, self.targets)
 
     def open_target_history(self, target: dict[str, Any]) -> None:
         TargetHistoryDialog(self.root, target, self.database)

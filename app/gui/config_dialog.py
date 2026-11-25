@@ -56,10 +56,17 @@ def normalize_target(raw: dict[str, Any]) -> dict[str, Any]:
     target.setdefault("snmp_port", 161)
     target.setdefault("snmp_version", "v2c")
     target.setdefault("snmp_community", "public")
+    target.setdefault("snmp_v3_user", "")
+    target.setdefault("snmp_v3_auth_proto", "SHA")
+    target.setdefault("snmp_v3_auth_key", "")
+    target.setdefault("snmp_v3_priv_proto", "AES")
+    target.setdefault("snmp_v3_priv_key", "")
+    target.setdefault("snmp_critical_ports", "")
     target.setdefault("http_expected_text", "")
     target.setdefault("http_timeout_seconds", 5)
     target["http_verify_tls"] = as_bool(target.get("http_verify_tls", True))
     target["notes"] = str(target.get("notes") or "").strip()
+    target["parent"] = str(target.get("parent") or "").strip()
     return target
 
 
@@ -177,6 +184,12 @@ def probe_target_once(target: dict[str, Any], settings: dict[str, Any] | None = 
             version=str(target.get("snmp_version", "v2c")),
             community=str(target.get("snmp_community", "public")),
             device_role=str(target.get("device_role", "other")),
+            v3_user=str(target.get("snmp_v3_user", "")),
+            v3_auth_proto=str(target.get("snmp_v3_auth_proto", "SHA")),
+            v3_auth_key=str(target.get("snmp_v3_auth_key", "")),
+            v3_priv_proto=str(target.get("snmp_v3_priv_proto", "AES")),
+            v3_priv_key=str(target.get("snmp_v3_priv_key", "")),
+            critical_ports=target.get("snmp_critical_ports", ""),
         )
     return {"status": "down", "latency": None, "error_msg": f"不支持的检测类型：{check_type}", "detail": ""}
 
@@ -196,6 +209,7 @@ class TargetEditDialog(tk.Toplevel):
         existing: dict[str, Any] | None = None,
         existing_names: set[str] | None = None,
         available_groups: list[str] | None = None,
+        available_parents: list[str] | None = None,
         settings: dict[str, Any] | None = None,
         on_commit: Callable[[dict[str, Any]], None],
         title: str | None = None,
@@ -208,6 +222,8 @@ class TargetEditDialog(tk.Toplevel):
         self._on_commit = on_commit
         self._testing = False
         self._groups = sorted({DEFAULT_GROUP, *(g.strip() for g in (available_groups or []) if g.strip())})
+        self_name = str(self._existing.get("name", "")).strip()
+        self._parents = ["", *sorted({p.strip() for p in (available_parents or []) if p.strip() and p.strip() != self_name})]
 
         self.title(title or ("编辑监控目标" if self._is_edit else "添加监控目标"))
         self.resizable(True, False)
@@ -236,11 +252,18 @@ class TargetEditDialog(tk.Toplevel):
         self.snmp_port_var = tk.StringVar(value=str(self._existing.get("snmp_port", 161)))
         self.snmp_community_var = tk.StringVar(value=str(self._existing.get("snmp_community", "public")))
         self.snmp_community_visible = tk.BooleanVar(value=False)
+        self.snmp_v3_user_var = tk.StringVar(value=str(self._existing.get("snmp_v3_user", "")))
+        self.snmp_v3_auth_proto_var = tk.StringVar(value=str(self._existing.get("snmp_v3_auth_proto", "SHA")))
+        self.snmp_v3_auth_key_var = tk.StringVar(value=str(self._existing.get("snmp_v3_auth_key", "")))
+        self.snmp_v3_priv_proto_var = tk.StringVar(value=str(self._existing.get("snmp_v3_priv_proto", "AES")))
+        self.snmp_v3_priv_key_var = tk.StringVar(value=str(self._existing.get("snmp_v3_priv_key", "")))
+        self.snmp_critical_ports_var = tk.StringVar(value=str(self._existing.get("snmp_critical_ports", "")))
 
         self.http_expected_text_var = tk.StringVar(value=str(self._existing.get("http_expected_text", "")))
         self.http_timeout_var = tk.StringVar(value=str(self._existing.get("http_timeout_seconds", 5)))
         self.http_verify_tls_var = tk.BooleanVar(value=as_bool(self._existing.get("http_verify_tls", True)))
         self.notes_var = tk.StringVar(value=str(self._existing.get("notes", "")))
+        self.parent_var = tk.StringVar(value=str(self._existing.get("parent", "")))
 
         self._field(frame, 0, "名称", self.name_var)
         self._field(frame, 1, "目标地址", self.address_var)
@@ -259,9 +282,11 @@ class TargetEditDialog(tk.Toplevel):
         row3 = ttk.Frame(frame)
         row3.grid(row=3, column=1, sticky="ew", pady=4)
         ttk.Label(frame, text="所属分组").grid(row=3, column=0, sticky=tk.W, padx=(0, 12), pady=4)
-        ttk.Combobox(row3, textvariable=self.group_var, values=self._groups, width=14).pack(side=tk.LEFT)
-        ttk.Label(row3, text="间隔(秒)").pack(side=tk.LEFT, padx=(16, 8))
-        ttk.Entry(row3, textvariable=self.interval_var, width=8).pack(side=tk.LEFT)
+        ttk.Combobox(row3, textvariable=self.group_var, values=self._groups, width=10).pack(side=tk.LEFT)
+        ttk.Label(row3, text="间隔(秒)").pack(side=tk.LEFT, padx=(10, 4))
+        ttk.Entry(row3, textvariable=self.interval_var, width=6).pack(side=tk.LEFT)
+        ttk.Label(row3, text="上游设备").pack(side=tk.LEFT, padx=(10, 4))
+        ttk.Combobox(row3, textvariable=self.parent_var, values=self._parents, state="readonly", width=13).pack(side=tk.LEFT)
 
         switches = ttk.Frame(frame)
         switches.grid(row=4, column=1, sticky="w", pady=(6, 4))
@@ -274,14 +299,34 @@ class TargetEditDialog(tk.Toplevel):
         snmp_top = ttk.Frame(self.snmp_frame)
         snmp_top.grid(row=0, column=0, columnspan=3, sticky="ew", pady=3)
         ttk.Label(snmp_top, text="版本").pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Combobox(snmp_top, textvariable=self.snmp_version_var, values=("v1", "v2c"), state="readonly", width=8).pack(side=tk.LEFT)
+        ttk.Combobox(snmp_top, textvariable=self.snmp_version_var, values=("v1", "v2c", "v3"), state="readonly", width=8).pack(side=tk.LEFT)
         ttk.Label(snmp_top, text="端口").pack(side=tk.LEFT, padx=(16, 8))
         ttk.Entry(snmp_top, textvariable=self.snmp_port_var, width=8).pack(side=tk.LEFT)
-        community_entry = self._field(self.snmp_frame, 1, "Community", self.snmp_community_var, show="*")
+
+        self.snmp_v2_box = ttk.Frame(self.snmp_frame)
+        self.snmp_v2_box.columnconfigure(1, weight=1)
+        community_entry = self._field(self.snmp_v2_box, 0, "Community", self.snmp_community_var, show="*")
         ttk.Checkbutton(
-            self.snmp_frame, text="显示", variable=self.snmp_community_visible,
+            self.snmp_v2_box, text="显示", variable=self.snmp_community_visible,
             command=lambda: community_entry.configure(show="" if self.snmp_community_visible.get() else "*"),
-        ).grid(row=1, column=2, sticky=tk.W, padx=(6, 0), pady=3)
+        ).grid(row=0, column=2, sticky=tk.W, padx=(6, 0), pady=3)
+
+        self.snmp_v3_box = ttk.Frame(self.snmp_frame)
+        self.snmp_v3_box.columnconfigure(1, weight=1)
+        self._field(self.snmp_v3_box, 0, "v3 用户名", self.snmp_v3_user_var)
+        v3_auth = ttk.Frame(self.snmp_v3_box)
+        v3_auth.grid(row=1, column=0, columnspan=2, sticky="ew", pady=3)
+        ttk.Label(v3_auth, text="认证").pack(side=tk.LEFT)
+        ttk.Combobox(v3_auth, textvariable=self.snmp_v3_auth_proto_var, values=("SHA", "SHA256", "MD5", "NONE"), state="readonly", width=8).pack(side=tk.LEFT, padx=(6, 8))
+        ttk.Entry(v3_auth, textvariable=self.snmp_v3_auth_key_var, show="*", width=22).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        v3_priv = ttk.Frame(self.snmp_v3_box)
+        v3_priv.grid(row=2, column=0, columnspan=2, sticky="ew", pady=3)
+        ttk.Label(v3_priv, text="加密").pack(side=tk.LEFT)
+        ttk.Combobox(v3_priv, textvariable=self.snmp_v3_priv_proto_var, values=("AES", "DES", "NONE"), state="readonly", width=8).pack(side=tk.LEFT, padx=(6, 8))
+        ttk.Entry(v3_priv, textvariable=self.snmp_v3_priv_key_var, show="*", width=22).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self._field(self.snmp_frame, 2, "关键端口(逗号分隔)", self.snmp_critical_ports_var)
+        self.snmp_version_var.trace_add("write", self._sync_visibility)
 
         self.http_frame = ttk.LabelFrame(frame, text="网页巡检参数", padding=10)
         self.http_frame.columnconfigure(1, weight=1)
@@ -321,8 +366,14 @@ class TargetEditDialog(tk.Toplevel):
         ctype = self.check_type_var.get()
         if ctype == "snmp":
             self.snmp_frame.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+            if self.snmp_version_var.get() == "v3":
+                self.snmp_v2_box.grid_remove()
+                self.snmp_v3_box.grid(row=1, column=0, columnspan=3, sticky="ew", pady=3)
+            else:
+                self.snmp_v3_box.grid_remove()
+                self.snmp_v2_box.grid(row=1, column=0, columnspan=3, sticky="ew", pady=3)
             self.http_frame.grid_remove()
-            self.hint_label.configure(text="SNMP 填写设备管理 IP；点“测试连接”可即时验证并自动读取设备名")
+            self.hint_label.configure(text="SNMP 填写管理 IP；支持 v1/v2c/v3 及交换机关键端口（如 GE0/0/24）精确监控")
         elif ctype == "http":
             self.snmp_frame.grid_remove()
             self.http_frame.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
@@ -348,9 +399,16 @@ class TargetEditDialog(tk.Toplevel):
             "alert_enabled": self.alert_enabled_var.get(),
             "snmp_version": self.snmp_version_var.get(),
             "snmp_community": self.snmp_community_var.get().strip(),
+            "snmp_v3_user": self.snmp_v3_user_var.get().strip(),
+            "snmp_v3_auth_proto": self.snmp_v3_auth_proto_var.get().strip(),
+            "snmp_v3_auth_key": self.snmp_v3_auth_key_var.get().strip(),
+            "snmp_v3_priv_proto": self.snmp_v3_priv_proto_var.get().strip(),
+            "snmp_v3_priv_key": self.snmp_v3_priv_key_var.get().strip(),
+            "snmp_critical_ports": self.snmp_critical_ports_var.get().strip(),
             "http_expected_text": self.http_expected_text_var.get().strip(),
             "http_verify_tls": self.http_verify_tls_var.get(),
             "notes": self.notes_var.get().strip(),
+            "parent": self.parent_var.get().strip(),
         }
         if require_name and not value["name"]:
             raise ValueError("名称不能为空。")
@@ -367,7 +425,10 @@ class TargetEditDialog(tk.Toplevel):
                 raise ValueError("SNMP 端口必须是数字。") from None
             if not 1 <= port_value <= 65535:
                 raise ValueError("SNMP 端口必须在 1-65535 范围内。")
-            if not value["snmp_community"]:
+            if value["snmp_version"] == "v3":
+                if not value["snmp_v3_user"]:
+                    raise ValueError("SNMPv3 用户名不能为空。")
+            elif not value["snmp_community"]:
                 raise ValueError("SNMP Community 字符串不能为空。")
             value["snmp_port"] = port_value
         else:
@@ -576,6 +637,7 @@ class SettingsDialog(tk.Toplevel):
         self.snmp_cpu_var = tk.StringVar(value=str(self.settings.get("snmp_cpu_threshold", 90)))
         self.snmp_mem_var = tk.StringVar(value=str(self.settings.get("snmp_mem_threshold", 90)))
         self.snmp_disk_var = tk.StringVar(value=str(self.settings.get("snmp_disk_threshold", 90)))
+        self.snmp_temp_var = tk.StringVar(value=str(self.settings.get("snmp_temp_threshold", 75)))
         self.tls_warn_days_var = tk.StringVar(value=str(self.settings.get("tls_expiry_warn_days", 30)))
 
         self.ping_count_var = tk.StringVar(value=str(self.settings.get("ping_count", 1)))
@@ -615,9 +677,11 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(res_row, text="内存").pack(side=tk.LEFT)
         ttk.Entry(res_row, textvariable=self.snmp_mem_var, width=5).pack(side=tk.LEFT, padx=(4, 10))
         ttk.Label(res_row, text="磁盘").pack(side=tk.LEFT)
-        ttk.Entry(res_row, textvariable=self.snmp_disk_var, width=5).pack(side=tk.LEFT, padx=(4, 10))
-        ttk.Label(res_row, text="证书到期(天)").pack(side=tk.LEFT)
-        ttk.Entry(res_row, textvariable=self.tls_warn_days_var, width=5).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Entry(res_row, textvariable=self.snmp_disk_var, width=4).pack(side=tk.LEFT, padx=(4, 8))
+        ttk.Label(res_row, text="温度(℃)").pack(side=tk.LEFT)
+        ttk.Entry(res_row, textvariable=self.snmp_temp_var, width=4).pack(side=tk.LEFT, padx=(4, 8))
+        ttk.Label(res_row, text="证书(天)").pack(side=tk.LEFT)
+        ttk.Entry(res_row, textvariable=self.tls_warn_days_var, width=4).pack(side=tk.LEFT, padx=(4, 0))
 
         ttk.Separator(alert_tab, orient=tk.HORIZONTAL).grid(row=6, column=0, columnspan=3, sticky="ew", pady=8)
         ttk.Checkbutton(alert_tab, text="故障恢复时发送通知", variable=self.recovery_var).grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=2)
@@ -712,6 +776,7 @@ class SettingsDialog(tk.Toplevel):
             snmp_cpu = int(self.snmp_cpu_var.get())
             snmp_mem = int(self.snmp_mem_var.get())
             snmp_disk = int(self.snmp_disk_var.get())
+            snmp_temp = int(self.snmp_temp_var.get())
             tls_warn_days = int(self.tls_warn_days_var.get())
         except ValueError:
             messagebox.showerror("输入错误", "数值字段必须是整数。", parent=self)
@@ -728,8 +793,8 @@ class SettingsDialog(tk.Toplevel):
         if slow_threshold < 0 or correlation_threshold < 0 or tls_warn_days < 0:
             messagebox.showerror("输入错误", "阈值不能为负数。", parent=self)
             return
-        if not (0 <= snmp_cpu <= 100 and 0 <= snmp_mem <= 100 and 0 <= snmp_disk <= 100):
-            messagebox.showerror("输入错误", "SNMP 资源预警阈值必须在 0-100 之间（0 表示关闭）。", parent=self)
+        if not (0 <= snmp_cpu <= 100 and 0 <= snmp_mem <= 100 and 0 <= snmp_disk <= 100 and 0 <= snmp_temp <= 150):
+            messagebox.showerror("输入错误", "SNMP 百分比阈值需在 0-100 之间，温度阈值需在 0-150 之间（0 表示关闭）。", parent=self)
             return
         report_time = self.daily_report_time_var.get().strip()
         try:
@@ -766,6 +831,7 @@ class SettingsDialog(tk.Toplevel):
             "snmp_cpu_threshold": snmp_cpu,
             "snmp_mem_threshold": snmp_mem,
             "snmp_disk_threshold": snmp_disk,
+            "snmp_temp_threshold": snmp_temp,
             "tls_expiry_warn_days": tls_warn_days,
             "startup_view": STARTUP_VIEW_VALUES.get(self.startup_view_var.get(), "wall"),
             "autostart_enabled": new_autostart,

@@ -1,11 +1,24 @@
 """SQLite storage for monitor history, daily inspections, and dashboard data."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+
+def _decode_metrics(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
 
 class MonitorDatabase:
@@ -65,6 +78,8 @@ class MonitorDatabase:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(check_history)")}
             if "detail" not in columns:
                 connection.execute("ALTER TABLE check_history ADD COLUMN detail TEXT")
+            if "metrics_json" not in columns:
+                connection.execute("ALTER TABLE check_history ADD COLUMN metrics_json TEXT")
 
             connection.execute(
                 """
@@ -121,6 +136,15 @@ class MonitorDatabase:
                 CREATE TABLE IF NOT EXISTS app_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS incident_notes (
+                    incident_id TEXT PRIMARY KEY,
+                    resolution TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
@@ -205,16 +229,46 @@ class MonitorDatabase:
         finally:
             connection.close()
 
+    def load_incident_notes(self) -> dict[str, str]:
+        """Load operator resolution notes keyed by '<target_key>|<started_at>'."""
+        connection = self._connect()
+        try:
+            rows = connection.execute("SELECT incident_id, resolution FROM incident_notes").fetchall()
+            return {str(r[0]): str(r[1]) for r in rows}
+        finally:
+            connection.close()
+
+    def save_incident_note(self, incident_id: str, resolution: str) -> None:
+        """Persist an operator's post-mortem note for a specific outage incident."""
+        connection = self._connect()
+        try:
+            connection.execute(
+                """INSERT INTO incident_notes (incident_id, resolution, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(incident_id) DO UPDATE SET
+                    resolution = excluded.resolution,
+                    updated_at = excluded.updated_at""",
+                (incident_id, resolution.strip(), self._timestamp()),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
     def save_result(self, target: dict[str, Any], result: dict[str, Any]) -> None:
+        metrics = dict(result.get("metrics") or {}) if isinstance(result.get("metrics"), dict) else {}
+        if result.get("tls_days_left") is not None and "tls_days_left" not in metrics:
+            metrics["tls_days_left"] = result["tls_days_left"]
+        metrics_json = json.dumps(metrics, ensure_ascii=False, separators=(",", ":")) if metrics else ""
         connection = self._connect()
         try:
             connection.execute(
                 """INSERT INTO check_history
-                (target_name, target_addr, check_type, status, latency, error_msg, check_time, detail)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (target_name, target_addr, check_type, status, latency, error_msg, check_time, detail, metrics_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     target["name"], target["address"], target["check_type"], result["status"],
-                    result.get("latency"), result.get("error_msg", ""), result["check_time"], result.get("detail", ""),
+                    result.get("latency"), result.get("error_msg", ""), result["check_time"],
+                    result.get("detail", ""), metrics_json,
                 ),
             )
             connection.commit()
@@ -430,7 +484,7 @@ class MonitorDatabase:
                         GROUP BY target_name, target_addr, check_type
                     )
                     SELECT history.target_name, history.target_addr, history.check_type, history.status,
-                        history.latency, history.error_msg, history.check_time, history.detail
+                        history.latency, history.error_msg, history.check_time, history.detail, history.metrics_json
                     FROM check_history AS history
                     JOIN latest ON latest.id = history.id""",
                     target_parameters,
@@ -438,7 +492,7 @@ class MonitorDatabase:
                 history_by_key = {
                     f"{row[0]}|{row[1]}|{row[2]}": {
                         "status": row[3], "latency": row[4], "error_msg": row[5] or "", "check_time": row[6],
-                        "detail": row[7] or "",
+                        "detail": row[7] or "", "metrics": _decode_metrics(row[8]),
                     }
                     for row in latest_rows
                 }
@@ -490,6 +544,7 @@ class MonitorDatabase:
                 "error_msg": history.get("error_msg", "") if history else "",
                 "check_time": history.get("check_time", "") if history else "",
                 "detail": history.get("detail", "") if history else "",
+                "metrics": history.get("metrics", {}) if history else {},
             }
             target_rows.append(row)
             if display_status == "down":
@@ -632,7 +687,7 @@ class MonitorDatabase:
         connection = self._connect()
         try:
             rows = connection.execute(
-                """SELECT status, latency, error_msg, detail, check_time
+                """SELECT status, latency, error_msg, detail, check_time, metrics_json
                 FROM check_history
                 WHERE target_name = ? AND target_addr = ? AND check_type = ? AND check_time >= ?
                 ORDER BY check_time DESC LIMIT ?""",
@@ -646,6 +701,7 @@ class MonitorDatabase:
                     "error_msg": str(r[2] or ""),
                     "detail": str(r[3] or ""),
                     "check_time": str(r[4] or ""),
+                    "metrics": _decode_metrics(r[5]),
                 }
                 for r in rows
             ]

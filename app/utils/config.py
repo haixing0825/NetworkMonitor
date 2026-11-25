@@ -80,6 +80,7 @@ DEFAULT_SETTINGS = {
     "snmp_cpu_threshold": 90,
     "snmp_mem_threshold": 90,
     "snmp_disk_threshold": 90,
+    "snmp_temp_threshold": 75,
     # HTTPS certificate expiry warning window in days (0 = disabled)
     "tls_expiry_warn_days": 30,
 }
@@ -198,8 +199,9 @@ def export_config_bundle(
     if redact_secrets:
         safe_settings["wechat_webhook"] = ""
         for item in safe_targets:
-            if "snmp_community" in item:
-                item["snmp_community"] = ""
+            for key in ("snmp_community", "snmp_v3_auth_key", "snmp_v3_priv_key"):
+                if key in item:
+                    item[key] = ""
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("targets.json", json.dumps(safe_targets, ensure_ascii=False, indent=2))
         zf.writestr("settings.json", json.dumps(safe_settings, ensure_ascii=False, indent=2))
