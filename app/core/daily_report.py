@@ -5,6 +5,8 @@ import re
 from datetime import datetime
 from typing import Any
 
+from app.core.assets import collect_warranty_warnings
+
 _MAX_EXCEPTIONS = 20
 _WECOM_LIMIT = 4000
 
@@ -131,6 +133,17 @@ def build_daily_report(
         lines.append("")
         lines.append("## 资源与证书提醒")
         lines.extend(notices[:15])
+
+    warranty_warn_days = max(0, int(settings.get("warranty_warn_days", 30) or 0))
+    warranty_items = collect_warranty_warnings(
+        snapshot.get("targets", []), warn_days=warranty_warn_days, today=ts.date(),
+    )
+    if warranty_items:
+        lines.append("")
+        lines.append("## 资产维保到期提醒")
+        for item in warranty_items[:15]:
+            loc = f"（{item['location']}）" if item.get("location") else ""
+            lines.append(f"> 🗓 **{item['name']}**{loc}：{item['label']}")
 
     lines.append("")
     lines.append(f"*由网哨自动生成于 {date_str} {time_str}*")

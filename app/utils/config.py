@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 
+CONFIG_VERSION = 2
+
 DEFAULT_TARGETS = [
     {
         "name": "内网网关示例",
@@ -29,6 +31,10 @@ DEFAULT_TARGETS = [
         "http_expected_text": "",
         "http_timeout_seconds": 5,
         "http_verify_tls": True,
+        "asset_tag": "",
+        "location": "",
+        "owner": "",
+        "warranty_until": "",
     },
     {
         "name": "公共 DNS 示例",
@@ -45,11 +51,27 @@ DEFAULT_TARGETS = [
         "http_expected_text": "",
         "http_timeout_seconds": 5,
         "http_verify_tls": True,
+        "asset_tag": "",
+        "location": "",
+        "owner": "",
+        "warranty_until": "",
     },
 ]
 
 DEFAULT_SETTINGS = {
+    "config_version": CONFIG_VERSION,
+    "wechat_enabled": True,
     "wechat_webhook": "",
+    "dingtalk_enabled": False,
+    "dingtalk_webhook": "",
+    "dingtalk_secret": "",
+    "feishu_enabled": False,
+    "feishu_webhook": "",
+    "feishu_secret": "",
+    "custom_webhook_enabled": False,
+    "custom_webhook_url": "",
+    "custom_webhook_headers": "",
+    "custom_webhook_template": "",
     "failure_threshold": 3,
     "cooldown_minutes": 5,
     "send_recovery_notification": True,
@@ -62,7 +84,7 @@ DEFAULT_SETTINGS = {
     "history_retention_days": 30,
     "ping_count": 1,
     "ping_timeout_ms": 2000,
-    # Daily WeCom inspection report (C08)
+    # Daily inspection report (C08)
     "daily_report_enabled": True,
     "daily_report_time": "08:00",
     # Slow-response / degraded warning (C07); 0 = disabled
@@ -83,7 +105,56 @@ DEFAULT_SETTINGS = {
     "snmp_temp_threshold": 75,
     # HTTPS certificate expiry warning window in days (0 = disabled)
     "tls_expiry_warn_days": 30,
+    # Asset warranty expiry warning window in days (0 = disabled)
+    "warranty_warn_days": 30,
 }
+
+REDACTED_SETTING_KEYS = (
+    "wechat_webhook",
+    "dingtalk_webhook",
+    "dingtalk_secret",
+    "feishu_webhook",
+    "feishu_secret",
+    "custom_webhook_url",
+    "custom_webhook_headers",
+)
+
+REDACTED_TARGET_KEYS = (
+    "snmp_community",
+    "snmp_v3_auth_key",
+    "snmp_v3_priv_key",
+)
+
+
+def migrate_settings_dict(saved: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Upgrade a loaded settings dict to CONFIG_VERSION with backward-compatible defaults."""
+    raw_ver = saved.get("config_version")
+    try:
+        current_ver = int(raw_ver) if raw_ver is not None else 1
+    except (TypeError, ValueError):
+        current_ver = 1
+    merged = deepcopy(DEFAULT_SETTINGS)
+    merged.update(saved)
+    migrated = current_ver < CONFIG_VERSION
+    if migrated:
+        # Preserve legacy WeCom behavior: if upgrading from v1 without explicit toggle, keep enabled.
+        if "wechat_enabled" not in saved:
+            merged["wechat_enabled"] = True
+        merged["config_version"] = CONFIG_VERSION
+    return merged, migrated
+
+
+def migrate_targets_list(raw_targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Populate v3.1+ optional asset ledger defaults on older target lists without losing fields."""
+    upgraded: list[dict[str, Any]] = []
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            continue
+        target = dict(item)
+        for field in ("asset_tag", "location", "owner", "warranty_until"):
+            target.setdefault(field, "")
+        upgraded.append(target)
+    return upgraded
 
 
 def application_root() -> Path:
@@ -105,6 +176,7 @@ class ConfigManager:
         self.config_dir = self.root / "config"
         self.targets_path = self.config_dir / "targets.json"
         self.settings_path = self.config_dir / "settings.json"
+        self.topology_layout_path = self.config_dir / "topology_layout.json"
 
     def ensure_files(self) -> None:
         """Create all runtime folders and default configuration files if absent."""
@@ -114,6 +186,19 @@ class ConfigManager:
             self.save_targets(deepcopy(DEFAULT_TARGETS))
         if not self.settings_path.exists():
             self.save_settings(deepcopy(DEFAULT_SETTINGS))
+
+    def _backup_before_migration(self, from_ver: int, to_ver: int) -> Path | None:
+        """Snapshot existing config files into config/backups/ before an in-place upgrade."""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_dir = self.config_dir / "backups" / f"pre-migrate-v{from_ver}-to-v{to_ver}-{stamp}"
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            for candidate in (self.settings_path, self.targets_path, self.topology_layout_path):
+                if candidate.exists():
+                    shutil.copy2(candidate, backup_dir / candidate.name)
+            return backup_dir
+        except OSError:
+            return None
 
     def load_targets(self) -> list[dict[str, Any]]:
         self.ensure_files()
@@ -126,15 +211,51 @@ class ConfigManager:
     def load_settings(self) -> dict[str, Any]:
         self.ensure_files()
         saved = self._read_json(self.settings_path, {})
-        settings = deepcopy(DEFAULT_SETTINGS)
-        if isinstance(saved, dict):
-            settings.update(saved)
+        if not isinstance(saved, dict):
+            return deepcopy(DEFAULT_SETTINGS)
+        old_ver_raw = saved.get("config_version")
+        try:
+            old_ver = int(old_ver_raw) if old_ver_raw is not None else 1
+        except (TypeError, ValueError):
+            old_ver = 1
+        settings, migrated = migrate_settings_dict(saved)
+        if migrated:
+            self._backup_before_migration(old_ver, CONFIG_VERSION)
+            self._write_json(self.settings_path, settings)
         return settings
 
     def save_settings(self, settings: dict[str, Any]) -> None:
         merged = deepcopy(DEFAULT_SETTINGS)
         merged.update(settings)
+        merged["config_version"] = CONFIG_VERSION
         self._write_json(self.settings_path, merged)
+
+    def load_topology_layout(self) -> dict[str, dict[str, float]]:
+        """Load persisted drag-and-drop node coordinates keyed by target name."""
+        if not self.topology_layout_path.exists():
+            return {}
+        raw = self._read_json(self.topology_layout_path, {})
+        if not isinstance(raw, dict):
+            return {}
+        positions: dict[str, dict[str, float]] = {}
+        for name, coords in raw.items():
+            if not isinstance(coords, dict):
+                continue
+            try:
+                positions[str(name)] = {"x": float(coords["x"]), "y": float(coords["y"])}
+            except (KeyError, TypeError, ValueError):
+                continue
+        return positions
+
+    def save_topology_layout(self, positions: dict[str, dict[str, float]]) -> None:
+        """Persist custom topology node coordinates atomically."""
+        cleaned: dict[str, dict[str, float]] = {}
+        for name, coords in positions.items():
+            try:
+                cleaned[str(name)] = {"x": round(float(coords["x"]), 1), "y": round(float(coords["y"]), 1)}
+            except (KeyError, TypeError, ValueError):
+                continue
+        self._write_json(self.topology_layout_path, cleaned)
 
     @staticmethod
     def _read_json(path: Path, fallback: Any) -> Any:
@@ -192,19 +313,24 @@ def export_config_bundle(
     settings: dict[str, Any],
     *,
     redact_secrets: bool = False,
+    topology_layout: dict[str, dict[str, float]] | None = None,
 ) -> None:
-    """Export targets and settings into a portable ZIP archive."""
+    """Export targets, settings, and optional topology layout into a portable ZIP archive."""
     safe_targets = deepcopy(targets)
     safe_settings = deepcopy(settings)
     if redact_secrets:
-        safe_settings["wechat_webhook"] = ""
+        for key in REDACTED_SETTING_KEYS:
+            if key in safe_settings:
+                safe_settings[key] = ""
         for item in safe_targets:
-            for key in ("snmp_community", "snmp_v3_auth_key", "snmp_v3_priv_key"):
+            for key in REDACTED_TARGET_KEYS:
                 if key in item:
                     item[key] = ""
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("targets.json", json.dumps(safe_targets, ensure_ascii=False, indent=2))
         zf.writestr("settings.json", json.dumps(safe_settings, ensure_ascii=False, indent=2))
+        if topology_layout:
+            zf.writestr("topology_layout.json", json.dumps(topology_layout, ensure_ascii=False, indent=2))
 
 
 def import_config_bundle(source: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -217,6 +343,5 @@ def import_config_bundle(source: Path) -> tuple[list[dict[str, Any]], dict[str, 
         raw_settings = json.loads(zf.read("settings.json").decode("utf-8"))
     if not isinstance(raw_targets, list) or not isinstance(raw_settings, dict):
         raise ValueError("配置包内容格式无效。")
-    merged_settings = deepcopy(DEFAULT_SETTINGS)
-    merged_settings.update(raw_settings)
-    return raw_targets, merged_settings
+    merged_settings, _migrated = migrate_settings_dict(raw_settings)
+    return migrate_targets_list(raw_targets), merged_settings

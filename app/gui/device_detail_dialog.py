@@ -7,6 +7,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 from app.core import snmp_check
+from app.core.assets import validate_warranty_date, warranty_days_left
 from app.core.snmp_check import parse_critical_ports
 from app.utils.database import MonitorDatabase, extract_status_transitions
 
@@ -79,7 +80,13 @@ class DeviceDetailDialog(tk.Toplevel):
             info_col, text=str(self.target.get("name", "-")), font=("Microsoft YaHei UI", 14, "bold"),
         ).pack(anchor="w")
         parent_str = f" · 上游：{self.target['parent']}" if self.target.get("parent") else ""
-        meta = f"{self.target.get('address', '-')} · {str(self.target.get('check_type', '')).upper()} · 分组：{self.target.get('group', '默认')}{parent_str}"
+        asset_bits = [
+            f"资产：{self.target['asset_tag']}" if self.target.get("asset_tag") else "",
+            f"位置：{self.target['location']}" if self.target.get("location") else "",
+            f"负责人：{self.target['owner']}" if self.target.get("owner") else "",
+        ]
+        asset_suffix = (" · " + " / ".join(bit for bit in asset_bits if bit)) if any(asset_bits) else ""
+        meta = f"{self.target.get('address', '-')} · {str(self.target.get('check_type', '')).upper()} · 分组：{self.target.get('group', '默认')}{parent_str}{asset_suffix}"
         ttk.Label(info_col, text=meta, foreground="#68778C").pack(anchor="w", pady=(2, 0))
 
         btn_bar = ttk.Frame(header)
@@ -220,24 +227,59 @@ class DeviceDetailDialog(tk.Toplevel):
     def _build_notes_tab(self) -> None:
         tab = ttk.Frame(self.notebook, padding=12)
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(1, weight=1)
-        self.notebook.add(tab, text="运维备注与档案")
+        tab.rowconfigure(2, weight=1)
+        self.notebook.add(tab, text="资产台账与运维备注")
+
+        asset_box = ttk.LabelFrame(tab, text="设备资产台账（可选）", padding=10)
+        asset_box.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        asset_box.columnconfigure(1, weight=1)
+        asset_box.columnconfigure(3, weight=1)
+
+        self.asset_tag_var = tk.StringVar(value=str(self.target.get("asset_tag", "")))
+        self.location_var = tk.StringVar(value=str(self.target.get("location", "")))
+        self.owner_var = tk.StringVar(value=str(self.target.get("owner", "")))
+        self.warranty_var = tk.StringVar(value=str(self.target.get("warranty_until", "")))
+
+        ttk.Label(asset_box, text="资产编号").grid(row=0, column=0, sticky=tk.W, padx=(0, 8), pady=4)
+        ttk.Entry(asset_box, textvariable=self.asset_tag_var).grid(row=0, column=1, sticky="ew", padx=(0, 14), pady=4)
+        ttk.Label(asset_box, text="机房/机柜/U位").grid(row=0, column=2, sticky=tk.W, padx=(0, 8), pady=4)
+        ttk.Entry(asset_box, textvariable=self.location_var).grid(row=0, column=3, sticky="ew", pady=4)
+
+        ttk.Label(asset_box, text="负责人/联系").grid(row=1, column=0, sticky=tk.W, padx=(0, 8), pady=4)
+        ttk.Entry(asset_box, textvariable=self.owner_var).grid(row=1, column=1, sticky="ew", padx=(0, 14), pady=4)
+        ttk.Label(asset_box, text="维保到期(YYYY-MM-DD)").grid(row=1, column=2, sticky=tk.W, padx=(0, 8), pady=4)
+        ttk.Entry(asset_box, textvariable=self.warranty_var).grid(row=1, column=3, sticky="ew", pady=4)
+
+        days = warranty_days_left(self.target.get("warranty_until"))
+        if days is not None:
+            w_text = f"维保状态：已过保 {abs(days)} 天" if days < 0 else f"维保状态：剩余 {days} 天"
+            w_color = "#D14343" if days <= 30 else "#16854B"
+            ttk.Label(asset_box, text=w_text, foreground=w_color).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
         ttk.Label(
-            tab, text="记录设备机柜位置、资产号、管理入口提示或历史排障经验（保存后即时生效，支持在主列表搜索）：",
+            tab, text="运维备注（记录管理入口、上联口信息或排障经验，保存后支持在主列表搜索）：",
             foreground="#68778C",
-        ).grid(row=0, column=0, sticky="w", pady=(0, 8))
-        self.notes_text = tk.Text(tab, height=12, wrap=tk.WORD)
-        self.notes_text.grid(row=1, column=0, sticky="nsew")
+        ).grid(row=1, column=0, sticky="w", pady=(0, 6))
+        self.notes_text = tk.Text(tab, height=10, wrap=tk.WORD)
+        self.notes_text.grid(row=2, column=0, sticky="nsew")
         self.notes_text.insert("1.0", str(self.target.get("notes", "")))
         btn_row = ttk.Frame(tab)
-        btn_row.grid(row=2, column=0, sticky="e", pady=(10, 0))
-        ttk.Button(btn_row, text="保存备注", command=self._save_notes, style="Primary.TButton").pack(side=tk.RIGHT)
+        btn_row.grid(row=3, column=0, sticky="e", pady=(10, 0))
+        ttk.Button(btn_row, text="保存档案与备注", command=self._save_notes, style="Primary.TButton").pack(side=tk.RIGHT)
 
     def _save_notes(self) -> None:
+        try:
+            warranty = validate_warranty_date(self.warranty_var.get())
+        except ValueError as error:
+            messagebox.showerror("日期格式错误", str(error), parent=self)
+            return
+        self.target["asset_tag"] = self.asset_tag_var.get().strip()
+        self.target["location"] = self.location_var.get().strip()
+        self.target["owner"] = self.owner_var.get().strip()
+        self.target["warranty_until"] = warranty
         self.target["notes"] = self.notes_text.get("1.0", tk.END).strip()
         self._on_update_target(self.target.copy())
-        messagebox.showinfo("已保存", "设备运维备注已保存。", parent=self)
+        messagebox.showinfo("已保存", "设备资产档案与运维备注已保存。", parent=self)
 
     def _load_history(self) -> None:
         hours = self._hours_var.get()

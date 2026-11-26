@@ -8,6 +8,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+SCHEMA_VERSION = 3
+
 
 def _decode_metrics(raw: Any) -> dict[str, Any]:
     if not raw:
@@ -39,9 +41,45 @@ class MonitorDatabase:
         connection.execute("PRAGMA busy_timeout = 5000")
         return connection
 
+    def _backup_before_migration(self, connection: sqlite3.Connection, from_ver: int) -> Path | None:
+        """Create a consistent SQLite backup copy before upgrading an older schema."""
+        backup_dir = self.db_path.parent / "backups"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_path = backup_dir / f"{self.db_path.name}.pre-v{SCHEMA_VERSION}-from-v{from_ver}-{stamp}.bak"
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            dest = sqlite3.connect(backup_path, timeout=5.0)
+            try:
+                connection.backup(dest)
+            finally:
+                dest.close()
+            return backup_path
+        except Exception:
+            return None
+
+    def get_schema_version(self) -> int:
+        """Return the current SQLite PRAGMA user_version integer."""
+        connection = self._connect()
+        try:
+            row = connection.execute("PRAGMA user_version").fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            connection.close()
+
     def initialize(self) -> None:
         connection = self._connect()
         try:
+            existing_tables = {
+                str(r[0])
+                for r in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            cur_ver_row = connection.execute("PRAGMA user_version").fetchone()
+            current_version = int(cur_ver_row[0]) if cur_ver_row else 0
+            if existing_tables and current_version < SCHEMA_VERSION:
+                self._backup_before_migration(connection, current_version)
+
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute(
                 """
@@ -149,6 +187,14 @@ class MonitorDatabase:
                 )
                 """
             )
+            if current_version < SCHEMA_VERSION:
+                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                connection.execute(
+                    """INSERT INTO app_state (key, value, updated_at)
+                    VALUES ('schema_version', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
+                    (str(SCHEMA_VERSION), self._timestamp()),
+                )
             connection.commit()
         finally:
             connection.close()
@@ -545,6 +591,10 @@ class MonitorDatabase:
                 "check_time": history.get("check_time", "") if history else "",
                 "detail": history.get("detail", "") if history else "",
                 "metrics": history.get("metrics", {}) if history else {},
+                "asset_tag": str(target.get("asset_tag") or ""),
+                "location": str(target.get("location") or ""),
+                "owner": str(target.get("owner") or ""),
+                "warranty_until": str(target.get("warranty_until") or ""),
             }
             target_rows.append(row)
             if display_status == "down":

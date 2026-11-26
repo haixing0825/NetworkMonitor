@@ -19,8 +19,10 @@ except ImportError:  # pragma: no cover - exercised only on non-Windows hosts.
     winsound = None
 
 from app.core.alert import is_target_muted
+from app.core.assets import collect_warranty_warnings, export_asset_ledger_csv
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
 from app.core.ops_reports import find_down_ancestor
+from app.core.topology import apply_lldp_suggestions
 from app.gui.config_dialog import (
     BatchImportDialog,
     DEFAULT_GROUP,
@@ -38,8 +40,9 @@ from app.gui.ops_dialogs import BaselineCompareDialog, OpsReportDialog
 from app.gui.port_test_dialog import PortTestDialog
 from app.gui.snmp_dialogs import SnmpDetailDialog, SnmpDiscoveryDialog
 from app.gui.theme import PALETTE, apply_workbench_theme
+from app.gui.topology_panel import LldpDiscoveryDialog, TopologyPanel
 from app.gui.tray import TrayIcon
-from app.utils.config import export_config_bundle, import_config_bundle
+from app.utils.config import ConfigManager, export_config_bundle, import_config_bundle
 from app.utils.database import MonitorDatabase
 from app.version import build_about_message, resource_path
 
@@ -61,10 +64,15 @@ class MainWindow:
         event_queue: queue.Queue[dict[str, Any]],
         save_config: Callable[[list[dict[str, Any]], dict[str, Any]], None],
         logger: Any,
+        config_manager: ConfigManager | None = None,
     ) -> None:
         self.root, self.targets, self.settings = root, targets, settings
         self.database, self.monitor, self.event_queue = database, monitor, event_queue
         self.save_config, self.logger = save_config, logger
+        self.config_manager = config_manager
+        self._topology_positions: dict[str, dict[str, float]] = (
+            config_manager.load_topology_layout() if config_manager is not None else {}
+        )
         self._closing = False
         self._filter_state: str | None = None
         self._filter_category: str | None = None
@@ -179,6 +187,7 @@ class MainWindow:
         file_menu.add_separator()
         file_menu.add_command(label="导出检测历史", command=self.export_report)
         file_menu.add_command(label="导出今日巡检", command=self.export_today_inspection)
+        file_menu.add_command(label="导出资产台账 (CSV)...", command=self.export_asset_ledger)
         file_menu.add_command(label="故障归档与运维月报...", command=self.open_ops_report)
         file_menu.add_separator()
         file_menu.add_command(label="备份配置包 (ZIP)...", command=self.export_config_zip)
@@ -189,6 +198,9 @@ class MainWindow:
         file_menu.add_command(label="退出", command=self.exit_application)
         menu.add_cascade(label="文件", menu=file_menu)
         tools_menu = tk.Menu(menu, tearoff=False, **menu_options)
+        tools_menu.add_command(label="网络拓扑图", command=self.show_topology)
+        tools_menu.add_command(label="LLDP 拓扑邻居发现...", command=self.open_lldp_discovery)
+        tools_menu.add_separator()
         tools_menu.add_command(label="变更割接 · 基线快照对比...", command=self.open_baseline_compare)
         tools_menu.add_command(label="网段 SNMP 自动发现...", command=self.open_snmp_discovery)
         tools_menu.add_command(label="Ping / 路由追踪工具...", command=lambda: self.open_network_diag())
@@ -240,6 +252,7 @@ class MainWindow:
         ).pack(fill=tk.X)
         self._add_nav_item(sidebar, "wall", "监控大屏", self.show_monitor_wall)
         self._add_nav_item(sidebar, "overview", "概览", self.show_dashboard)
+        self._add_nav_item(sidebar, "topology", "网络拓扑", self.show_topology)
         self._add_nav_item(sidebar, "targets", "监控目标", self.show_targets)
 
         self._nav_group(sidebar, "快捷视图")
@@ -300,7 +313,13 @@ class MainWindow:
             on_retry_failures=self.retry_inspection_failures,
             on_export_today=self.export_today_inspection,
         )
-        self._pages = {"overview": self.dashboard, "targets": self.list_tab}
+        self.topology_panel = TopologyPanel(
+            self.workspace,
+            on_open_target_detail=self._open_target_detail_by_name,
+            on_save_layout=self._save_topology_layout,
+            on_open_lldp=self.open_lldp_discovery,
+        )
+        self._pages = {"overview": self.dashboard, "topology": self.topology_panel, "targets": self.list_tab}
         for page in self._pages.values():
             page.grid(row=0, column=0, sticky="nsew")
             page.grid_remove()
@@ -544,7 +563,9 @@ class MainWindow:
             if keyword:
                 haystack = " ".join([
                     str(target.get("name", "")), str(target.get("address", "")),
-                    group, str(target.get("notes", "")), str(view.get("detail", "")), str(view.get("error_msg", "")),
+                    group, str(target.get("notes", "")),
+                    str(target.get("asset_tag", "")), str(target.get("location", "")), str(target.get("owner", "")),
+                    str(view.get("detail", "")), str(view.get("error_msg", "")),
                 ]).lower()
                 if keyword not in haystack:
                     continue
@@ -571,7 +592,12 @@ class MainWindow:
                 view.get("error_msg", ""), view.get("detail", ""),
             ), tags=(row_tag,))
             visible_count += 1
-        self.target_count_var.set(f"{visible_count} 个目标")
+        warranty_warn_days = max(0, int(self.settings.get("warranty_warn_days", 30) or 0))
+        warranty_alerts = collect_warranty_warnings(self.targets, warn_days=warranty_warn_days)
+        count_label = f"{visible_count} 个目标"
+        if warranty_alerts:
+            count_label += f" · ⚠ {len(warranty_alerts)} 台维保临期/过保"
+        self.target_count_var.set(count_label)
         self.target_filter_var.set(self._target_filter_label())
         for item_id in selected:
             if self.tree.exists(item_id):
@@ -595,6 +621,13 @@ class MainWindow:
             storage_error = self._storage_error_message()
             self.dashboard.refresh(snapshot, self.monitor.is_running, storage_error)
             self.monitor_wall.refresh(snapshot, self.monitor.is_running, storage_error)
+            if hasattr(self, "topology_panel"):
+                self.topology_panel.refresh(
+                    self.targets,
+                    snapshot,
+                    saved_positions=self._topology_positions,
+                    slow_threshold_ms=int(self.settings.get("slow_warning_threshold_ms", 0) or 0),
+                )
             self._render_inspection_footer(snapshot["today_inspection"])
             update_tray = getattr(getattr(self, "tray", None), "update_status", None)
             if callable(update_tray):
@@ -709,6 +742,35 @@ class MainWindow:
     def show_dashboard(self) -> None:
         self._refresh_dashboard()
         self._show_page("overview", "overview")
+
+    def show_topology(self) -> None:
+        self._refresh_dashboard()
+        self._show_page("topology", "topology")
+
+    def _save_topology_layout(self, positions: dict[str, dict[str, float]]) -> None:
+        self._topology_positions = {k: dict(v) for k, v in positions.items()}
+        if self.config_manager is not None:
+            try:
+                self.config_manager.save_topology_layout(self._topology_positions)
+            except Exception:
+                self.logger.exception("保存拓扑布局坐标失败")
+
+    def _open_target_detail_by_name(self, target_name: str) -> None:
+        target = next((item for item in self.targets if item.get("name") == target_name), None)
+        if target is not None:
+            self.open_device_detail_by_id(self._target_id(target))
+
+    def open_lldp_discovery(self) -> None:
+        def on_apply(selected: list[dict[str, Any]]) -> None:
+            updated, applied = apply_lldp_suggestions(self.targets, selected)
+            if applied:
+                self._save_config(updated, self.settings, notify=False)
+                self.status_var.set(f"已应用 {applied} 条 LLDP 拓扑连线")
+                messagebox.showinfo("LLDP 应用完成", f"已更新 {applied} 台设备的上游依赖与上联口备注。", parent=self.root)
+            else:
+                messagebox.showinfo("提示", "未应用新连线（可能形成环路或目标不存在）。", parent=self.root)
+
+        LldpDiscoveryDialog(self.root, self.targets, on_apply=on_apply)
 
     def _filter_targets_by_status(self, state: str | None, nav_key: str = "targets") -> None:
         self._filter_state = state
@@ -1216,7 +1278,7 @@ class MainWindow:
     def export_config_zip(self) -> None:
         redact = messagebox.askyesno(
             "配置脱敏选项",
-            "是否在导出时清除企业微信 Webhook 和 SNMP Community 等敏感凭据？\n（选“否”将保留完整配置用于本机迁移）",
+            "是否在导出时清除各类 Webhook（企业微信/钉钉/飞书/自定义）密钥与 SNMP 凭据？\n（选“否”将保留完整配置用于本机迁移）",
             parent=self.root,
         )
         destination = filedialog.asksaveasfilename(
@@ -1229,7 +1291,13 @@ class MainWindow:
         if not destination:
             return
         try:
-            export_config_bundle(Path(destination), self.targets, self.settings, redact_secrets=redact)
+            export_config_bundle(
+                Path(destination),
+                self.targets,
+                self.settings,
+                redact_secrets=redact,
+                topology_layout=self._topology_positions,
+            )
             messagebox.showinfo("备份完成", f"配置包已保存至：\n{destination}", parent=self.root)
         except OSError as error:
             self.logger.exception("导出配置包失败")
@@ -1321,6 +1389,25 @@ class MainWindow:
         self._render_targets()
         if notify:
             messagebox.showinfo("配置已保存", "系统设置已保存。", parent=self.root)
+
+    def export_asset_ledger(self) -> None:
+        destination = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="导出资产台账 (CSV)",
+            defaultextension=".csv",
+            filetypes=[("CSV 文件", "*.csv")],
+            initialfile=f"network_monitor_assets_{datetime.now().strftime('%Y%m%d')}.csv",
+        )
+        if not destination:
+            return
+        try:
+            count = export_asset_ledger_csv(
+                Path(destination), self.targets, snapshot=self._last_snapshot,
+            )
+            messagebox.showinfo("导出完成", f"已导出 {count} 条设备资产台账至：\n{destination}", parent=self.root)
+        except OSError as error:
+            self.logger.exception("导出资产台账失败")
+            messagebox.showerror("导出失败", str(error), parent=self.root)
 
     def export_report(self) -> None:
         destination = filedialog.asksaveasfilename(

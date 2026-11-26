@@ -5,7 +5,7 @@
 <h1 align="center">网哨 · 桌面网络监控系统 (NetworkMonitor)</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.0.0-0EA5E9?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v3.1.0-0EA5E9?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Kylin%20OS%20V10-10B981?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-6366F1?style=flat-square" alt="License" />
   <img src="https://img.shields.io/badge/Author-%E6%B5%B7%E6%98%9F%20(Haixing)-F59E0B?style=flat-square" alt="Author" />
@@ -23,6 +23,14 @@
 - **现代深色监控大屏（纯原生 Tkinter Canvas）**：
   - 圆角 KPI 卡片 + 环形可用率仪表盘（Donut Gauge）+ 24 小时状态热力图。
   - 节点卡片内置 **SNMP CPU/内存水位条**与**交换机端口占比条**，支持分页与自动轮播（`F11` 全屏，`Esc` 返回工作台）。
+- **交互式网络拓扑图 & LLDP 邻居发现**：
+  - 纯原生 Tkinter Canvas 渲染，自动基于「上游设备」关系生成分层拓扑；支持鼠标拖拽保存布局（`config/topology_layout.json`）、画布平移/缩放、一键自动排版与实时状态/受上游影响染色，双击节点直达「设备详情中心」。
+  - 内置 **SNMP LLDP 邻居扫描**（`lldpRemTable`），一键发现交换机物理互联并经确认后写入上游依赖与上联口备注。
+- **多渠道 Webhook 告警扩展**：
+  - 除 **企业微信机器人** 外，原生支持 **钉钉机器人**（可选 HMAC-SHA256 加签）、**飞书机器人**（可选签名校验与交互卡片）及 **自定义 JSON Webhook**（自定义 Headers 与模板变量 `{{title}}`/`{{content}}`/`{{level}}`/`{{target}}`），各渠道独立开关、独立测试与日志脱敏。
+- **设备资产台账 & 离线平滑升级**：
+  - 支持记录资产编号、机房/机柜/U 位、负责人及维保到期日，提供维保临期预警（工作台提示 + 每日巡检报告）及 **UTF-8 BOM CSV 一键导出**。
+  - 配置与 SQLite 数据库内置版本号检查，升级迁移前自动在 `backups/` 目录留存带时间戳备份。
 - **统一设备详情中心 & 运维闭环**：
   - 双击任意设备打开「设备详情中心」：支持切换 `1h / 6h / 24h` 的 **延迟 / CPU / 内存 / 温度多指标曲线**、实时端口带宽与**一键勾选关键端口**、状态跳变时间线、多行运维备注档案，以及 `Ping / 路由追踪 / 端口测试 / SSH / RDP` 快捷排障栏。
   - **上游依赖根因抑制**：配置目标「上游设备」后，上游断网自动抑制下游连坐告警并标注 `受上游影响`。

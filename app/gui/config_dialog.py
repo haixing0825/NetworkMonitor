@@ -10,8 +10,9 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from app.core import http_check, ping_check, snmp_check, tcp_check
+from app.core.assets import validate_warranty_date
 from app.core.desktop_alert import as_bool
-from app.integrations.wechat import WeChatNotifier
+from app.integrations.notifiers import parse_custom_headers, render_custom_payload, test_single_channel
 from app.utils.autostart import set_autostart
 
 DEVICE_ROLE_LABELS = {"switch": "交换机", "server": "服务器", "other": "其他"}
@@ -67,6 +68,10 @@ def normalize_target(raw: dict[str, Any]) -> dict[str, Any]:
     target["http_verify_tls"] = as_bool(target.get("http_verify_tls", True))
     target["notes"] = str(target.get("notes") or "").strip()
     target["parent"] = str(target.get("parent") or "").strip()
+    target["asset_tag"] = str(target.get("asset_tag") or "").strip()
+    target["location"] = str(target.get("location") or "").strip()
+    target["owner"] = str(target.get("owner") or "").strip()
+    target["warranty_until"] = str(target.get("warranty_until") or "").strip()
     return target
 
 
@@ -264,6 +269,10 @@ class TargetEditDialog(tk.Toplevel):
         self.http_verify_tls_var = tk.BooleanVar(value=as_bool(self._existing.get("http_verify_tls", True)))
         self.notes_var = tk.StringVar(value=str(self._existing.get("notes", "")))
         self.parent_var = tk.StringVar(value=str(self._existing.get("parent", "")))
+        self.asset_tag_var = tk.StringVar(value=str(self._existing.get("asset_tag", "")))
+        self.location_var = tk.StringVar(value=str(self._existing.get("location", "")))
+        self.owner_var = tk.StringVar(value=str(self._existing.get("owner", "")))
+        self.warranty_until_var = tk.StringVar(value=str(self._existing.get("warranty_until", "")))
 
         self._field(frame, 0, "名称", self.name_var)
         self._field(frame, 1, "目标地址", self.address_var)
@@ -291,8 +300,21 @@ class TargetEditDialog(tk.Toplevel):
         switches = ttk.Frame(frame)
         switches.grid(row=4, column=1, sticky="w", pady=(6, 4))
         ttk.Checkbutton(switches, text="启用监控", variable=self.enabled_var).pack(side=tk.LEFT, padx=(0, 16))
-        ttk.Checkbutton(switches, text="启用告警（企业微信 / 本机）", variable=self.alert_enabled_var).pack(side=tk.LEFT)
+        ttk.Checkbutton(switches, text="启用告警（Webhook / 本机）", variable=self.alert_enabled_var).pack(side=tk.LEFT)
         self._field(frame, 5, "运维备注(可选)", self.notes_var)
+
+        asset_frame = ttk.LabelFrame(frame, text="资产台账（可选）", padding=8)
+        asset_frame.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        asset_frame.columnconfigure(1, weight=1)
+        asset_frame.columnconfigure(3, weight=1)
+        ttk.Label(asset_frame, text="资产编号").grid(row=0, column=0, sticky=tk.W, padx=(0, 6), pady=3)
+        ttk.Entry(asset_frame, textvariable=self.asset_tag_var, width=16).grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=3)
+        ttk.Label(asset_frame, text="机房/机柜/U位").grid(row=0, column=2, sticky=tk.W, padx=(0, 6), pady=3)
+        ttk.Entry(asset_frame, textvariable=self.location_var, width=16).grid(row=0, column=3, sticky="ew", pady=3)
+        ttk.Label(asset_frame, text="负责人").grid(row=1, column=0, sticky=tk.W, padx=(0, 6), pady=3)
+        ttk.Entry(asset_frame, textvariable=self.owner_var, width=16).grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=3)
+        ttk.Label(asset_frame, text="维保到期(YYYY-MM-DD)").grid(row=1, column=2, sticky=tk.W, padx=(0, 6), pady=3)
+        ttk.Entry(asset_frame, textvariable=self.warranty_until_var, width=16).grid(row=1, column=3, sticky="ew", pady=3)
 
         self.snmp_frame = ttk.LabelFrame(frame, text="SNMP 参数", padding=10)
         self.snmp_frame.columnconfigure(1, weight=1)
@@ -337,7 +359,7 @@ class TargetEditDialog(tk.Toplevel):
         ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=3)
 
         self.hint_label = ttk.Label(frame, foreground="#68778C")
-        self.hint_label.grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
+        self.hint_label.grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
 
         self.test_result_var = tk.StringVar(value="")
         self.test_result_label = tk.Label(
@@ -349,7 +371,7 @@ class TargetEditDialog(tk.Toplevel):
         self._sync_visibility()
 
         footer = ttk.Frame(frame)
-        footer.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        footer.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         self.test_button = ttk.Button(footer, text="测试连接", command=self._run_test, style="Secondary.TButton")
         self.test_button.pack(side=tk.LEFT)
         ttk.Button(footer, text="取消", command=self.destroy, style="Secondary.TButton").pack(side=tk.RIGHT)
@@ -365,7 +387,7 @@ class TargetEditDialog(tk.Toplevel):
     def _sync_visibility(self, *_args: object) -> None:
         ctype = self.check_type_var.get()
         if ctype == "snmp":
-            self.snmp_frame.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+            self.snmp_frame.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(8, 0))
             if self.snmp_version_var.get() == "v3":
                 self.snmp_v2_box.grid_remove()
                 self.snmp_v3_box.grid(row=1, column=0, columnspan=3, sticky="ew", pady=3)
@@ -376,7 +398,7 @@ class TargetEditDialog(tk.Toplevel):
             self.hint_label.configure(text="SNMP 填写管理 IP；支持 v1/v2c/v3 及交换机关键端口（如 GE0/0/24）精确监控")
         elif ctype == "http":
             self.snmp_frame.grid_remove()
-            self.http_frame.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+            self.http_frame.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(8, 0))
             self.hint_label.configure(text="填写完整 URL，如 https://192.168.1.254/login")
         elif ctype == "tcp":
             self.snmp_frame.grid_remove()
@@ -409,6 +431,10 @@ class TargetEditDialog(tk.Toplevel):
             "http_verify_tls": self.http_verify_tls_var.get(),
             "notes": self.notes_var.get().strip(),
             "parent": self.parent_var.get().strip(),
+            "asset_tag": self.asset_tag_var.get().strip(),
+            "location": self.location_var.get().strip(),
+            "owner": self.owner_var.get().strip(),
+            "warranty_until": validate_warranty_date(self.warranty_until_var.get()),
         }
         if require_name and not value["name"]:
             raise ValueError("名称不能为空。")
@@ -460,7 +486,7 @@ class TargetEditDialog(tk.Toplevel):
         self.test_button.configure(state=tk.DISABLED, text="测试中...")
         self.test_result_var.set("正在探测目标连通性，请稍候...")
         self.test_result_label.configure(background="#EEF3F8", foreground="#172033")
-        self.test_result_label.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.test_result_label.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(10, 0))
 
         def worker() -> None:
             result = probe_target_once(probe_target, self._settings)
@@ -604,9 +630,10 @@ class SettingsDialog(tk.Toplevel):
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
-        self.minsize(560, 440)
+        self.minsize(640, 520)
         self.settings = settings.copy()
         self.on_save = on_save
+        self._channel_test_buttons: dict[str, ttk.Button] = {}
         self._build_widgets()
 
     def _build_widgets(self) -> None:
@@ -616,16 +643,34 @@ class SettingsDialog(tk.Toplevel):
         notebook = ttk.Notebook(body)
         notebook.pack(fill=tk.BOTH, expand=True)
 
+        channel_tab = ttk.Frame(notebook, padding=12)
         alert_tab = ttk.Frame(notebook, padding=14)
         probe_tab = ttk.Frame(notebook, padding=14)
         general_tab = ttk.Frame(notebook, padding=14)
-        notebook.add(alert_tab, text="告警与通知")
+        notebook.add(channel_tab, text="通知渠道")
+        notebook.add(alert_tab, text="告警策略")
         notebook.add(probe_tab, text="检测参数")
         notebook.add(general_tab, text="报告与启动")
 
         # --- Variables ---
+        self.wechat_enabled_var = tk.BooleanVar(value=as_bool(self.settings.get("wechat_enabled", True)))
         self.webhook_var = tk.StringVar(value=str(self.settings.get("wechat_webhook", "")))
         self._webhook_visible_var = tk.BooleanVar(value=False)
+
+        self.dingtalk_enabled_var = tk.BooleanVar(value=as_bool(self.settings.get("dingtalk_enabled", False)))
+        self.dingtalk_webhook_var = tk.StringVar(value=str(self.settings.get("dingtalk_webhook", "")))
+        self.dingtalk_secret_var = tk.StringVar(value=str(self.settings.get("dingtalk_secret", "")))
+        self._dingtalk_visible_var = tk.BooleanVar(value=False)
+
+        self.feishu_enabled_var = tk.BooleanVar(value=as_bool(self.settings.get("feishu_enabled", False)))
+        self.feishu_webhook_var = tk.StringVar(value=str(self.settings.get("feishu_webhook", "")))
+        self.feishu_secret_var = tk.StringVar(value=str(self.settings.get("feishu_secret", "")))
+        self._feishu_visible_var = tk.BooleanVar(value=False)
+
+        self.custom_enabled_var = tk.BooleanVar(value=as_bool(self.settings.get("custom_webhook_enabled", False)))
+        self.custom_url_var = tk.StringVar(value=str(self.settings.get("custom_webhook_url", "")))
+        self.custom_headers_var = tk.StringVar(value=str(self.settings.get("custom_webhook_headers", "")))
+
         self.threshold_var = tk.StringVar(value=str(self.settings.get("failure_threshold", 3)))
         self.cooldown_var = tk.StringVar(value=str(self.settings.get("cooldown_minutes", 5)))
         self.recovery_var = tk.BooleanVar(value=as_bool(self.settings.get("send_recovery_notification", True)))
@@ -639,6 +684,7 @@ class SettingsDialog(tk.Toplevel):
         self.snmp_disk_var = tk.StringVar(value=str(self.settings.get("snmp_disk_threshold", 90)))
         self.snmp_temp_var = tk.StringVar(value=str(self.settings.get("snmp_temp_threshold", 75)))
         self.tls_warn_days_var = tk.StringVar(value=str(self.settings.get("tls_expiry_warn_days", 30)))
+        self.warranty_warn_days_var = tk.StringVar(value=str(self.settings.get("warranty_warn_days", 30)))
 
         self.ping_count_var = tk.StringVar(value=str(self.settings.get("ping_count", 1)))
         self.ping_timeout_var = tk.StringVar(value=str(self.settings.get("ping_timeout_ms", 2000)))
@@ -654,21 +700,84 @@ class SettingsDialog(tk.Toplevel):
         )
         self.autostart_var = tk.BooleanVar(value=as_bool(self.settings.get("autostart_enabled", False)))
 
-        # --- Tab 1: 告警与通知 ---
-        alert_tab.columnconfigure(1, weight=1)
-        self._webhook_entry = self._field(alert_tab, 0, "企业微信 Webhook", self.webhook_var, show="*")
-        webhook_btns = ttk.Frame(alert_tab)
-        webhook_btns.grid(row=0, column=2, sticky=tk.W, padx=(6, 0))
-        ttk.Checkbutton(
-            webhook_btns, text="显示", variable=self._webhook_visible_var, command=self._toggle_webhook_visibility,
-        ).pack(side=tk.LEFT)
-        self.test_webhook_btn = ttk.Button(webhook_btns, text="测试", command=self._test_webhook, width=5)
-        self.test_webhook_btn.pack(side=tk.LEFT, padx=(4, 0))
+        # --- Tab 1: 通知渠道（企业微信 / 钉钉 / 飞书 / 自定义 JSON Webhook）---
+        channel_tab.columnconfigure(0, weight=1)
 
-        self._field(alert_tab, 1, "连续失败阈值(次)", self.threshold_var, width=12)
-        self._field(alert_tab, 2, "重复告警冷却(分钟)", self.cooldown_var, width=12)
-        self._field(alert_tab, 3, "慢响应阈值(毫秒,0=关闭)", self.slow_threshold_var, width=12)
-        self._field(alert_tab, 4, "关联告警阈值(台,0=关闭)", self.correlation_threshold_var, width=12)
+        # 企业微信
+        wx_box = ttk.LabelFrame(channel_tab, text="企业微信机器人", padding=8)
+        wx_box.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        wx_box.columnconfigure(1, weight=1)
+        ttk.Checkbutton(wx_box, text="启用企业微信推送", variable=self.wechat_enabled_var).grid(row=0, column=0, columnspan=2, sticky=tk.W)
+        self._webhook_entry = self._field(wx_box, 1, "Webhook URL", self.webhook_var, show="*")
+        wx_btns = ttk.Frame(wx_box)
+        wx_btns.grid(row=1, column=2, sticky=tk.W, padx=(6, 0))
+        ttk.Checkbutton(wx_btns, text="显示", variable=self._webhook_visible_var, command=self._toggle_webhook_visibility).pack(side=tk.LEFT)
+        self.test_webhook_btn = ttk.Button(wx_btns, text="测试", command=lambda: self._test_channel("wechat"), width=5)
+        self.test_webhook_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self._channel_test_buttons["wechat"] = self.test_webhook_btn
+
+        # 钉钉
+        dd_box = ttk.LabelFrame(channel_tab, text="钉钉群机器人", padding=8)
+        dd_box.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        dd_box.columnconfigure(1, weight=1)
+        ttk.Checkbutton(dd_box, text="启用钉钉推送", variable=self.dingtalk_enabled_var).grid(row=0, column=0, columnspan=2, sticky=tk.W)
+        self._dd_url_entry = self._field(dd_box, 1, "Webhook URL", self.dingtalk_webhook_var, show="*")
+        dd_btns = ttk.Frame(dd_box)
+        dd_btns.grid(row=1, column=2, sticky=tk.W, padx=(6, 0))
+        ttk.Checkbutton(
+            dd_btns, text="显示", variable=self._dingtalk_visible_var,
+            command=lambda: self._toggle_entries(self._dingtalk_visible_var, self._dd_url_entry, self._dd_sec_entry),
+        ).pack(side=tk.LEFT)
+        dd_test_btn = ttk.Button(dd_btns, text="测试", command=lambda: self._test_channel("dingtalk"), width=5)
+        dd_test_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self._channel_test_buttons["dingtalk"] = dd_test_btn
+        self._dd_sec_entry = self._field(dd_box, 2, "加签 Secret(可选)", self.dingtalk_secret_var, show="*")
+
+        # 飞书
+        fs_box = ttk.LabelFrame(channel_tab, text="飞书群机器人", padding=8)
+        fs_box.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        fs_box.columnconfigure(1, weight=1)
+        ttk.Checkbutton(fs_box, text="启用飞书推送", variable=self.feishu_enabled_var).grid(row=0, column=0, columnspan=2, sticky=tk.W)
+        self._fs_url_entry = self._field(fs_box, 1, "Webhook URL", self.feishu_webhook_var, show="*")
+        fs_btns = ttk.Frame(fs_box)
+        fs_btns.grid(row=1, column=2, sticky=tk.W, padx=(6, 0))
+        ttk.Checkbutton(
+            fs_btns, text="显示", variable=self._feishu_visible_var,
+            command=lambda: self._toggle_entries(self._feishu_visible_var, self._fs_url_entry, self._fs_sec_entry),
+        ).pack(side=tk.LEFT)
+        fs_test_btn = ttk.Button(fs_btns, text="测试", command=lambda: self._test_channel("feishu"), width=5)
+        fs_test_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self._channel_test_buttons["feishu"] = fs_test_btn
+        self._fs_sec_entry = self._field(fs_box, 2, "签名 Secret(可选)", self.feishu_secret_var, show="*")
+
+        # 自定义 JSON Webhook
+        cu_box = ttk.LabelFrame(channel_tab, text="自定义 JSON Webhook（内网告警平台对接）", padding=8)
+        cu_box.grid(row=3, column=0, sticky="ew")
+        cu_box.columnconfigure(1, weight=1)
+        cu_top = ttk.Frame(cu_box)
+        cu_top.grid(row=0, column=0, columnspan=3, sticky="ew")
+        ttk.Checkbutton(cu_top, text="启用自定义 Webhook", variable=self.custom_enabled_var).pack(side=tk.LEFT)
+        cu_test_btn = ttk.Button(cu_top, text="测试", command=lambda: self._test_channel("custom"), width=5)
+        cu_test_btn.pack(side=tk.RIGHT)
+        self._channel_test_buttons["custom"] = cu_test_btn
+        self._field(cu_box, 1, "目标 URL", self.custom_url_var)
+        self._field(cu_box, 2, "Headers(可选)", self.custom_headers_var)
+        ttk.Label(cu_box, text="JSON 模板(可选)").grid(row=3, column=0, sticky=tk.NW, padx=(0, 12), pady=4)
+        self.custom_template_text = tk.Text(cu_box, height=3, width=38)
+        self.custom_template_text.grid(row=3, column=1, columnspan=2, sticky="ew", pady=4)
+        self.custom_template_text.insert("1.0", str(self.settings.get("custom_webhook_template", "")))
+        ttk.Label(
+            cu_box, text="模板留空用默认结构；支持变量：{{title}} {{content}} {{level}} {{target}} {{timestamp}}",
+            foreground="#68778C",
+        ).grid(row=4, column=0, columnspan=3, sticky=tk.W)
+
+        # --- Tab 2: 告警策略 ---
+        alert_tab.columnconfigure(1, weight=1)
+        self._field(alert_tab, 0, "连续失败阈值(次)", self.threshold_var, width=12)
+        self._field(alert_tab, 1, "重复告警冷却(分钟)", self.cooldown_var, width=12)
+        self._field(alert_tab, 2, "慢响应阈值(毫秒,0=关闭)", self.slow_threshold_var, width=12)
+        self._field(alert_tab, 3, "关联告警阈值(台,0=关闭)", self.correlation_threshold_var, width=12)
+        self._field(alert_tab, 4, "资产维保临期提醒(天,0=关闭)", self.warranty_warn_days_var, width=12)
 
         res_row = ttk.Frame(alert_tab)
         res_row.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(6, 2))
@@ -686,10 +795,10 @@ class SettingsDialog(tk.Toplevel):
         ttk.Separator(alert_tab, orient=tk.HORIZONTAL).grid(row=6, column=0, columnspan=3, sticky="ew", pady=8)
         ttk.Checkbutton(alert_tab, text="故障恢复时发送通知", variable=self.recovery_var).grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=2)
         ttk.Checkbutton(alert_tab, text="启用本机声光告警", variable=self.desktop_alert_var).grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=2)
-        ttk.Checkbutton(alert_tab, text="播放 Windows 系统告警提示音", variable=self.desktop_sound_var).grid(row=9, column=0, columnspan=2, sticky=tk.W, padx=(20, 0), pady=2)
+        ttk.Checkbutton(alert_tab, text="播放系统告警提示音", variable=self.desktop_sound_var).grid(row=9, column=0, columnspan=2, sticky=tk.W, padx=(20, 0), pady=2)
         ttk.Checkbutton(alert_tab, text="闪烁窗口标题并弹出托盘气泡", variable=self.desktop_flash_var).grid(row=10, column=0, columnspan=2, sticky=tk.W, padx=(20, 0), pady=2)
 
-        # --- Tab 2: 检测参数 ---
+        # --- Tab 3: 检测参数 ---
         probe_tab.columnconfigure(1, weight=1)
         self._field(probe_tab, 0, "Ping 发包数量(1-10)", self.ping_count_var, width=12)
         self._field(probe_tab, 1, "Ping 单包超时(毫秒,100-10000)", self.ping_timeout_var, width=12)
@@ -702,10 +811,10 @@ class SettingsDialog(tk.Toplevel):
             probe_tab, text="提示：TCP/HTTP/SNMP 的单独参数请在目标编辑页中配置。", foreground="#68778C",
         ).grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(12, 0))
 
-        # --- Tab 3: 报告与启动 ---
+        # --- Tab 4: 报告与启动 ---
         general_tab.columnconfigure(1, weight=1)
         ttk.Checkbutton(
-            general_tab, text="每日定时发送巡检报告到企业微信", variable=self.daily_report_var,
+            general_tab, text="每日定时发送巡检报告到已启用的通知渠道", variable=self.daily_report_var,
         ).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=(4, 6))
         self._field(general_tab, 1, "报告发送时间(HH:MM)", self.daily_report_time_var, width=12)
         ttk.Separator(general_tab, orient=tk.HORIZONTAL).grid(row=2, column=0, columnspan=2, sticky="ew", pady=12)
@@ -717,7 +826,7 @@ class SettingsDialog(tk.Toplevel):
             general_tab, text="下次启动生效；运行中随时可通过侧边栏或 F11/Esc 切换大屏。", foreground="#68778C",
         ).grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
         ttk.Checkbutton(
-            general_tab, text="开机自动启动（静默运行到系统托盘，仅打包 EXE 生效）", variable=self.autostart_var,
+            general_tab, text="开机自动启动（静默运行到系统托盘，仅打包程序生效）", variable=self.autostart_var,
         ).grid(row=5, column=0, columnspan=2, sticky=tk.W, pady=(12, 0))
 
         actions = ttk.Frame(body)
@@ -729,40 +838,62 @@ class SettingsDialog(tk.Toplevel):
     def _field(
         parent: tk.Misc, row: int, label: str, variable: tk.StringVar, *, show: str | None = None, width: int = 34,
     ) -> ttk.Entry:
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky=tk.W, padx=(0, 12), pady=5)
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky=tk.W, padx=(0, 12), pady=4)
         entry = ttk.Entry(parent, textvariable=variable, width=width, show=show or "")
-        entry.grid(row=row, column=1, sticky=tk.EW if width > 15 else tk.W, pady=5)
+        entry.grid(row=row, column=1, sticky=tk.EW if width > 15 else tk.W, pady=4)
         return entry
+
+    @staticmethod
+    def _toggle_entries(flag: tk.BooleanVar, *entries: ttk.Entry) -> None:
+        show_char = "" if flag.get() else "*"
+        for entry in entries:
+            entry.configure(show=show_char)
 
     def _toggle_webhook_visibility(self) -> None:
         self._webhook_entry.configure(show="" if self._webhook_visible_var.get() else "*")
 
-    def _test_webhook(self) -> None:
-        url = self.webhook_var.get().strip()
-        if not url:
-            messagebox.showwarning("提示", "请先填写企业微信 Webhook 地址。", parent=self)
-            return
-        self.test_webhook_btn.configure(state=tk.DISABLED)
+    def _collect_channel_draft(self) -> dict[str, Any]:
+        return {
+            "wechat_enabled": self.wechat_enabled_var.get(),
+            "wechat_webhook": self.webhook_var.get().strip(),
+            "dingtalk_enabled": self.dingtalk_enabled_var.get(),
+            "dingtalk_webhook": self.dingtalk_webhook_var.get().strip(),
+            "dingtalk_secret": self.dingtalk_secret_var.get().strip(),
+            "feishu_enabled": self.feishu_enabled_var.get(),
+            "feishu_webhook": self.feishu_webhook_var.get().strip(),
+            "feishu_secret": self.feishu_secret_var.get().strip(),
+            "custom_webhook_enabled": self.custom_enabled_var.get(),
+            "custom_webhook_url": self.custom_url_var.get().strip(),
+            "custom_webhook_headers": self.custom_headers_var.get().strip(),
+            "custom_webhook_template": self.custom_template_text.get("1.0", tk.END).strip(),
+        }
+
+    def _test_channel(self, channel: str) -> None:
+        draft = self._collect_channel_draft()
+        btn = self._channel_test_buttons.get(channel)
+        if btn is not None:
+            btn.configure(state=tk.DISABLED)
 
         def worker() -> None:
-            notifier = WeChatNotifier(url, logging.getLogger("webhook-test"))
-            ok = notifier.send_markdown("# <font color=\"info\">网哨测试通知</font>\n> 企业微信机器人连接测试成功。")
+            ok, msg = test_single_channel(channel, draft, logging.getLogger("webhook-test"))
             try:
-                self.after(0, lambda: self._on_webhook_test_done(ok))
+                self.after(0, lambda: self._on_channel_test_done(channel, ok, msg))
             except tk.TclError:
                 pass
 
-        threading.Thread(target=worker, name="webhook-test", daemon=True).start()
+        threading.Thread(target=worker, name=f"webhook-test-{channel}", daemon=True).start()
 
-    def _on_webhook_test_done(self, ok: bool) -> None:
+    def _on_channel_test_done(self, channel: str, ok: bool, message: str) -> None:
+        btn = self._channel_test_buttons.get(channel)
         try:
-            self.test_webhook_btn.configure(state=tk.NORMAL)
+            if btn is not None:
+                btn.configure(state=tk.NORMAL)
         except tk.TclError:
             return
         if ok:
-            messagebox.showinfo("测试成功", "测试消息已发送到企业微信群。", parent=self)
+            messagebox.showinfo("测试成功", message, parent=self)
         else:
-            messagebox.showerror("测试失败", "发送失败，请检查 Webhook 地址和网络连通性。", parent=self)
+            messagebox.showerror("测试失败", message, parent=self)
 
     def _save(self) -> None:
         try:
@@ -778,6 +909,7 @@ class SettingsDialog(tk.Toplevel):
             snmp_disk = int(self.snmp_disk_var.get())
             snmp_temp = int(self.snmp_temp_var.get())
             tls_warn_days = int(self.tls_warn_days_var.get())
+            warranty_warn_days = int(self.warranty_warn_days_var.get())
         except ValueError:
             messagebox.showerror("输入错误", "数值字段必须是整数。", parent=self)
             return
@@ -790,12 +922,26 @@ class SettingsDialog(tk.Toplevel):
         if not 1 <= retention_days <= 365:
             messagebox.showerror("输入错误", "历史保留天数必须在 1-365 范围内。", parent=self)
             return
-        if slow_threshold < 0 or correlation_threshold < 0 or tls_warn_days < 0:
-            messagebox.showerror("输入错误", "阈值不能为负数。", parent=self)
+        if slow_threshold < 0 or correlation_threshold < 0 or tls_warn_days < 0 or warranty_warn_days < 0:
+            messagebox.showerror("输入错误", "阈值或提醒天数不能为负数。", parent=self)
             return
         if not (0 <= snmp_cpu <= 100 and 0 <= snmp_mem <= 100 and 0 <= snmp_disk <= 100 and 0 <= snmp_temp <= 150):
             messagebox.showerror("输入错误", "SNMP 百分比阈值需在 0-100 之间，温度阈值需在 0-150 之间（0 表示关闭）。", parent=self)
             return
+
+        channel_draft = self._collect_channel_draft()
+        if channel_draft["custom_webhook_enabled"]:
+            try:
+                parse_custom_headers(channel_draft["custom_webhook_headers"])
+                if channel_draft["custom_webhook_template"]:
+                    render_custom_payload(
+                        channel_draft["custom_webhook_template"],
+                        {"title": "t", "content": "c", "level": "info", "target": "x", "timestamp": "2026-01-01T00:00:00"},
+                    )
+            except ValueError as error:
+                messagebox.showerror("自定义 Webhook 配置错误", str(error), parent=self)
+                return
+
         report_time = self.daily_report_time_var.get().strip()
         try:
             parts = report_time.split(":")
@@ -812,8 +958,8 @@ class SettingsDialog(tk.Toplevel):
             if not ok:
                 messagebox.showwarning("开机自启提示", msg, parent=self)
 
+        self.settings.update(channel_draft)
         self.settings.update({
-            "wechat_webhook": self.webhook_var.get().strip(),
             "failure_threshold": max(1, threshold),
             "cooldown_minutes": max(0, cooldown),
             "send_recovery_notification": self.recovery_var.get(),
@@ -833,6 +979,7 @@ class SettingsDialog(tk.Toplevel):
             "snmp_disk_threshold": snmp_disk,
             "snmp_temp_threshold": snmp_temp,
             "tls_expiry_warn_days": tls_warn_days,
+            "warranty_warn_days": warranty_warn_days,
             "startup_view": STARTUP_VIEW_VALUES.get(self.startup_view_var.get(), "wall"),
             "autostart_enabled": new_autostart,
         })

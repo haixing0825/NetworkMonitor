@@ -14,7 +14,7 @@ if __package__ in (None, ""):
 from app.core.alert import AlertEngine
 from app.core.monitor import MonitorEngine
 from app.gui.main_window import MainWindow
-from app.integrations.wechat import WeChatNotifier
+from app.integrations.notifiers import MultiChannelNotifier
 from app.utils.autostart import SingleInstanceGuard, parse_launch_args
 from app.utils.config import ConfigManager
 from app.utils.database import MonitorDatabase
@@ -58,7 +58,7 @@ def run(argv: list[str] | None = None) -> None:
 
         targets = config.load_targets()
         event_queue: queue.Queue[dict] = queue.Queue()
-        notifier = WeChatNotifier(str(settings.get("wechat_webhook", "")), logger)
+        notifier = MultiChannelNotifier(settings, logger)
         alert_engine = AlertEngine(settings, notifier, logger, state_store=database)
         monitor = MonitorEngine(targets, database, alert_engine, event_queue, logger)
 
@@ -67,12 +67,14 @@ def run(argv: list[str] | None = None) -> None:
             config.save_settings(new_settings)
             monitor.update_targets(new_targets)
             alert_engine.settings = new_settings
-            notifier.webhook_url = str(new_settings.get("wechat_webhook", "")).strip()
+            notifier.update_settings(new_settings)
             logger.setLevel(str(new_settings.get("log_level", "INFO")).upper())
             logger.info("配置已更新")
 
         root = tk.Tk()
-        window = MainWindow(root, targets, settings, database, monitor, event_queue, save_config, logger)
+        window = MainWindow(
+            root, targets, settings, database, monitor, event_queue, save_config, logger, config_manager=config,
+        )
         monitor.start()
         window.sync_monitor_state()
         if launch_flags["autostart"]:

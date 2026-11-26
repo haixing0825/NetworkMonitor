@@ -59,6 +59,14 @@ HR_STORAGE_USED_BASE = "1.3.6.1.2.1.25.2.3.1.6"
 HR_STORAGE_RAM_TYPE = "1.3.6.1.2.1.25.2.1.2"
 HR_STORAGE_FIXED_DISK_TYPE = "1.3.6.1.2.1.25.2.1.4"
 
+# IEEE 802.1AB LLDP-MIB (1.0.8802.1.1.2)
+LLDP_LOC_PORT_ID_BASE = "1.0.8802.1.1.2.1.3.7.1.3"
+LLDP_LOC_PORT_DESC_BASE = "1.0.8802.1.1.2.1.3.7.1.4"
+LLDP_REM_CHASSIS_ID_BASE = "1.0.8802.1.1.2.1.4.1.1.5"
+LLDP_REM_PORT_ID_BASE = "1.0.8802.1.1.2.1.4.1.1.7"
+LLDP_REM_PORT_DESC_BASE = "1.0.8802.1.1.2.1.4.1.1.8"
+LLDP_REM_SYS_NAME_BASE = "1.0.8802.1.1.2.1.4.1.1.9"
+
 _MAX_WALK_STEPS = 512
 _END_MARKERS = (EndOfMibView, NoSuchInstance, NoSuchObject)
 _IF_STATUS_LABELS = {
@@ -776,3 +784,278 @@ def discover_snmp_devices(
     if result_queue is not None:
         result_queue.put({"done": True})
     return found
+
+
+def _snmp_text(value: Any) -> str:
+    """Decode an SNMP value into a clean printable string."""
+    if value is None:
+        return ""
+    if hasattr(value, "prettyPrint"):
+        text = str(value.prettyPrint()).strip()
+    else:
+        text = str(value).strip()
+    return text.strip("\x00").strip()
+
+
+def parse_lldp_neighbors(
+    loc_port_ids: list[tuple[tuple[int, ...], Any]],
+    loc_port_descs: list[tuple[tuple[int, ...], Any]],
+    rem_sys_names: list[tuple[tuple[int, ...], Any]],
+    rem_port_ids: list[tuple[tuple[int, ...], Any]],
+    rem_port_descs: list[tuple[tuple[int, ...], Any]],
+    rem_chassis_ids: list[tuple[tuple[int, ...], Any]] | None = None,
+) -> list[dict[str, str]]:
+    """Combine walked LLDP local/remote columns into structured neighbor records.
+
+    LLDP remote entries are indexed by ``(timeMark, localPortNum, remIndex)``,
+    i.e. the last three OID arcs.
+    """
+    local_ports: dict[int, str] = {}
+    for oid_tuple, val in loc_port_ids:
+        if oid_tuple:
+            txt = _snmp_text(val)
+            if txt:
+                local_ports[oid_tuple[-1]] = txt
+    for oid_tuple, val in loc_port_descs:
+        if oid_tuple:
+            txt = _snmp_text(val)
+            if txt:
+                local_ports[oid_tuple[-1]] = txt
+
+    entries: dict[tuple[int, int, int], dict[str, str]] = {}
+
+    def _slot(oid_tuple: tuple[int, ...]) -> dict[str, str] | None:
+        if len(oid_tuple) < 3:
+            return None
+        key = (oid_tuple[-3], oid_tuple[-2], oid_tuple[-1])
+        local_num = key[1]
+        return entries.setdefault(
+            key,
+            {
+                "local_port": local_ports.get(local_num, f"Port-{local_num}"),
+                "remote_sys_name": "",
+                "remote_port": "",
+                "remote_chassis": "",
+            },
+        )
+
+    for oid_tuple, val in rem_sys_names:
+        slot = _slot(oid_tuple)
+        if slot is not None:
+            slot["remote_sys_name"] = _snmp_text(val)
+    for oid_tuple, val in rem_port_ids:
+        slot = _slot(oid_tuple)
+        if slot is not None and not slot["remote_port"]:
+            slot["remote_port"] = _snmp_text(val)
+    for oid_tuple, val in rem_port_descs:
+        slot = _slot(oid_tuple)
+        txt = _snmp_text(val)
+        if slot is not None and txt:
+            slot["remote_port"] = txt
+    for oid_tuple, val in (rem_chassis_ids or []):
+        slot = _slot(oid_tuple)
+        if slot is not None:
+            slot["remote_chassis"] = _snmp_text(val)
+
+    return [
+        item
+        for item in entries.values()
+        if item["remote_sys_name"] or item["remote_chassis"]
+    ]
+
+
+async def _fetch_lldp_neighbors_async(
+    address: str,
+    port: int,
+    version: str,
+    community: str,
+    timeout: float,
+    *,
+    v3_user: str = "",
+    v3_auth_proto: str = "SHA",
+    v3_auth_key: str = "",
+    v3_priv_proto: str = "AES",
+    v3_priv_key: str = "",
+) -> dict[str, Any]:
+    with _safe_engine_construction():
+        engine = SnmpEngine()
+    try:
+        auth = build_snmp_auth(
+            version=version,
+            community=community,
+            v3_user=v3_user,
+            v3_auth_proto=v3_auth_proto,
+            v3_auth_key=v3_auth_key,
+            v3_priv_proto=v3_priv_proto,
+            v3_priv_key=v3_priv_key,
+        )
+        transport = UdpTransportTarget((address, port), timeout=timeout, retries=0)
+        context = ContextData()
+        sys_name_val = await _get_one(engine, auth, transport, context, SYS_NAME_OID)
+        sys_name = _snmp_text(sys_name_val)
+        rem_sys_names = await _walk_column(engine, auth, transport, context, LLDP_REM_SYS_NAME_BASE)
+        if not rem_sys_names:
+            return {"ok": True, "sys_name": sys_name, "neighbors": []}
+        loc_port_ids = await _walk_column(engine, auth, transport, context, LLDP_LOC_PORT_ID_BASE)
+        loc_port_descs = await _walk_column(engine, auth, transport, context, LLDP_LOC_PORT_DESC_BASE)
+        rem_port_ids = await _walk_column(engine, auth, transport, context, LLDP_REM_PORT_ID_BASE)
+        rem_port_descs = await _walk_column(engine, auth, transport, context, LLDP_REM_PORT_DESC_BASE)
+        rem_chassis = await _walk_column(engine, auth, transport, context, LLDP_REM_CHASSIS_ID_BASE)
+        neighbors = parse_lldp_neighbors(
+            loc_port_ids, loc_port_descs, rem_sys_names, rem_port_ids, rem_port_descs, rem_chassis,
+        )
+        return {"ok": True, "sys_name": sys_name, "neighbors": neighbors}
+    except Exception as error:
+        return {"ok": False, "sys_name": "", "neighbors": [], "error": _redact(str(error), community, v3_auth_key, v3_priv_key)}
+    finally:
+        engine.closeDispatcher()
+
+
+def fetch_lldp_neighbors(
+    address: str,
+    *,
+    port: int = 161,
+    version: str = "v2c",
+    community: str = "public",
+    timeout: float = 2.0,
+    v3_user: str = "",
+    v3_auth_proto: str = "SHA",
+    v3_auth_key: str = "",
+    v3_priv_proto: str = "AES",
+    v3_priv_key: str = "",
+) -> dict[str, Any]:
+    """Query one SNMP target's LLDP neighbor table (1.0.8802.1.1.2.1.4.1.1)."""
+    try:
+        return asyncio.run(
+            _fetch_lldp_neighbors_async(
+                address,
+                port,
+                version,
+                community,
+                timeout,
+                v3_user=v3_user,
+                v3_auth_proto=v3_auth_proto,
+                v3_auth_key=v3_auth_key,
+                v3_priv_proto=v3_priv_proto,
+                v3_priv_key=v3_priv_key,
+            )
+        )
+    except Exception as error:  # pragma: no cover
+        return {"ok": False, "sys_name": "", "neighbors": [], "error": _redact(str(error), community, v3_auth_key, v3_priv_key)}
+
+
+def match_lldp_suggestions(
+    targets: list[dict[str, Any]],
+    lldp_results: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Match scanned LLDP neighbors against managed targets and propose uplink links.
+
+    Returns suggestions without modifying targets; items where the child already
+    has a manually set ``parent`` are flagged with ``has_existing_parent=True``.
+    """
+    alias_to_target: dict[str, str] = {}
+    targets_by_name: dict[str, dict[str, Any]] = {}
+    for target in targets:
+        name = str(target.get("name") or "").strip()
+        if not name:
+            continue
+        targets_by_name[name] = target
+        alias_to_target[name.lower()] = name
+        addr = str(target.get("address") or "").strip().lower()
+        if addr:
+            alias_to_target[addr] = name
+        scanned = lldp_results.get(name) or {}
+        sys_name = str(scanned.get("sys_name") or "").strip()
+        if sys_name:
+            alias_to_target[sys_name.lower()] = name
+            short_sys = sys_name.split(".")[0].strip().lower()
+            if short_sys:
+                alias_to_target.setdefault(short_sys, name)
+
+    def _resolve_peer(remote_sys_name: str) -> str | None:
+        raw = str(remote_sys_name or "").strip()
+        if not raw:
+            return None
+        low = raw.lower()
+        if low in alias_to_target:
+            return alias_to_target[low]
+        short = low.split(".")[0].strip()
+        if short in alias_to_target:
+            return alias_to_target[short]
+        for alias, target_name in alias_to_target.items():
+            if len(alias) >= 4 and (alias in low or low in alias):
+                return target_name
+        return None
+
+    seen_pairs: set[tuple[str, str]] = set()
+    suggestions: list[dict[str, Any]] = []
+    for child_name, payload in lldp_results.items():
+        child_target = targets_by_name.get(child_name)
+        if not child_target:
+            continue
+        existing_parent = str(child_target.get("parent") or "").strip()
+        for nb in payload.get("neighbors", []):
+            peer_name = _resolve_peer(str(nb.get("remote_sys_name") or ""))
+            if not peer_name or peer_name == child_name:
+                continue
+            pair_key = (child_name, peer_name)
+            if pair_key in seen_pairs:
+                continue
+            seen_pairs.add(pair_key)
+            # Avoid proposing an exact reverse edge when the peer already points to child_name.
+            peer_parent = str((targets_by_name.get(peer_name) or {}).get("parent") or "").strip()
+            if peer_parent == child_name:
+                continue
+            suggestions.append(
+                {
+                    "child": child_name,
+                    "suggested_parent": peer_name,
+                    "local_port": str(nb.get("local_port") or "-"),
+                    "remote_port": str(nb.get("remote_port") or "-"),
+                    "remote_sys_name": str(nb.get("remote_sys_name") or peer_name),
+                    "existing_parent": existing_parent,
+                    "has_existing_parent": bool(existing_parent and existing_parent != peer_name),
+                    "already_bound": existing_parent == peer_name,
+                }
+            )
+    suggestions.sort(key=lambda item: (item["already_bound"], item["has_existing_parent"], item["child"], item["suggested_parent"]))
+    return suggestions
+
+
+def discover_lldp_links(
+    targets: list[dict[str, Any]],
+    *,
+    timeout: float = 2.0,
+    max_workers: int = 8,
+) -> tuple[list[dict[str, Any]], int]:
+    """Concurrently scan managed SNMP targets for LLDP neighbors and return (suggestions, scanned_count)."""
+    snmp_targets = [
+        t for t in targets
+        if str(t.get("check_type", "")).lower() == "snmp" and t.get("enabled", True) and str(t.get("address", "")).strip()
+    ]
+    if not snmp_targets:
+        return [], 0
+
+    results: dict[str, dict[str, Any]] = {}
+
+    def _worker(target: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        res = fetch_lldp_neighbors(
+            str(target["address"]).strip(),
+            port=int(target.get("snmp_port", 161)),
+            version=str(target.get("snmp_version", "v2c")),
+            community=str(target.get("snmp_community", "public")),
+            timeout=timeout,
+            v3_user=str(target.get("snmp_v3_user", "")),
+            v3_auth_proto=str(target.get("snmp_v3_auth_proto", "SHA")),
+            v3_auth_key=str(target.get("snmp_v3_auth_key", "")),
+            v3_priv_proto=str(target.get("snmp_v3_priv_proto", "AES")),
+            v3_priv_key=str(target.get("snmp_v3_priv_key", "")),
+        )
+        return str(target.get("name", "")), res
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(snmp_targets)), thread_name_prefix="lldp-scan") as pool:
+        for name, res in pool.map(_worker, snmp_targets):
+            if name:
+                results[name] = res
+
+    return match_lldp_suggestions(targets, results), len(snmp_targets)
