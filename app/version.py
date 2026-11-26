@@ -7,7 +7,7 @@ from pathlib import Path
 
 APP_NAME = "网哨"
 APP_EN_NAME = "NetworkMonitor"
-APP_VERSION = "3.2.0"
+APP_VERSION = "4.0.0"
 APP_AUTHOR = "海星 (Haixing)"
 APP_AUTHOR_SHORT = "海星"
 APP_COPYRIGHT = f"Copyright (c) 2026 {APP_AUTHOR}"

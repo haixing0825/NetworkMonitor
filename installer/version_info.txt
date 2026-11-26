@@ -4,8 +4,8 @@
 # Right-click NetworkMonitor.exe -> Properties -> Details displays this attribution.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 2, 0, 0),
-    prodvers=(3, 2, 0, 0),
+    filevers=(4, 0, 0, 0),
+    prodvers=(4, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -21,12 +21,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', '海星 (Haixing)'),
             StringStruct('FileDescription', '网哨 (NetworkMonitor) - 桌面网络监控与运维工作台'),
-            StringStruct('FileVersion', '3.2.0.0'),
+            StringStruct('FileVersion', '4.0.0.0'),
             StringStruct('InternalName', 'NetworkMonitor'),
             StringStruct('LegalCopyright', 'Copyright (c) 2026 海星 (Haixing). Apache-2.0 License.'),
             StringStruct('OriginalFilename', 'NetworkMonitor.exe'),
             StringStruct('ProductName', '网哨 (NetworkMonitor)'),
-            StringStruct('ProductVersion', '3.2.0'),
+            StringStruct('ProductVersion', '4.0.0'),
           ],
         )
       ]

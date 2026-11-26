@@ -72,6 +72,8 @@ def normalize_target(raw: dict[str, Any]) -> dict[str, Any]:
     target["location"] = str(target.get("location") or "").strip()
     target["owner"] = str(target.get("owner") or "").strip()
     target["warranty_until"] = str(target.get("warranty_until") or "").strip()
+    target["ssh_credential_id"] = str(target.get("ssh_credential_id") or "").strip()
+    target["ssh_vendor"] = str(target.get("ssh_vendor") or "auto").strip().lower() or "auto"
     return target
 
 
@@ -435,6 +437,8 @@ class TargetEditDialog(tk.Toplevel):
             "location": self.location_var.get().strip(),
             "owner": self.owner_var.get().strip(),
             "warranty_until": validate_warranty_date(self.warranty_until_var.get()),
+            "ssh_credential_id": str(self._existing.get("ssh_credential_id", "")),
+            "ssh_vendor": str(self._existing.get("ssh_vendor", "auto")),
         }
         if require_name and not value["name"]:
             raise ValueError("名称不能为空。")
@@ -698,6 +702,12 @@ class SettingsDialog(tk.Toplevel):
 
         self.daily_report_var = tk.BooleanVar(value=as_bool(self.settings.get("daily_report_enabled", True)))
         self.daily_report_time_var = tk.StringVar(value=str(self.settings.get("daily_report_time", "08:00")))
+        self.config_backup_var = tk.BooleanVar(value=as_bool(self.settings.get("config_backup_enabled", False)))
+        self.config_backup_time_var = tk.StringVar(value=str(self.settings.get("config_backup_time", "02:30")))
+        self.web_enabled_var = tk.BooleanVar(value=as_bool(self.settings.get("web_dashboard_enabled", False)))
+        self.web_host_var = tk.StringVar(value=str(self.settings.get("web_dashboard_host", "127.0.0.1")))
+        self.web_port_var = tk.StringVar(value=str(self.settings.get("web_dashboard_port", 8765)))
+        self.web_pass_var = tk.StringVar(value=str(self.settings.get("web_dashboard_password", "")))
         self.startup_view_var = tk.StringVar(
             value=STARTUP_VIEW_LABELS.get(str(self.settings.get("startup_view", "wall")), STARTUP_VIEW_LABELS["wall"])
         )
@@ -822,23 +832,43 @@ class SettingsDialog(tk.Toplevel):
             probe_tab, text="提示：TCP/HTTP/SNMP 的单独参数请在目标编辑页中配置。", foreground="#68778C",
         ).grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(12, 0))
 
-        # --- Tab 4: 报告与启动 ---
+        # --- Tab 4: 报告、共享与启动 ---
         general_tab.columnconfigure(1, weight=1)
         ttk.Checkbutton(
             general_tab, text="每日定时发送巡检报告到已启用的通知渠道", variable=self.daily_report_var,
-        ).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=(4, 6))
+        ).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=(2, 4))
         self._field(general_tab, 1, "报告发送时间(HH:MM)", self.daily_report_time_var, width=12)
-        ttk.Separator(general_tab, orient=tk.HORIZONTAL).grid(row=2, column=0, columnspan=2, sticky="ew", pady=12)
-        ttk.Label(general_tab, text="启动时默认进入").grid(row=3, column=0, sticky=tk.W, padx=(0, 12), pady=6)
+
+        ttk.Checkbutton(
+            general_tab, text="每日定时执行已绑定交换机只读配置备份", variable=self.config_backup_var,
+        ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(6, 4))
+        self._field(general_tab, 3, "配置备份时间(HH:MM)", self.config_backup_time_var, width=12)
+
+        ttk.Separator(general_tab, orient=tk.HORIZONTAL).grid(row=4, column=0, columnspan=2, sticky="ew", pady=8)
+        ttk.Checkbutton(
+            general_tab, text="启用内置局域网只读 Web 大屏（默认关闭，纯离线无外链）", variable=self.web_enabled_var,
+        ).grid(row=5, column=0, columnspan=2, sticky=tk.W, pady=(2, 4))
+        web_row = ttk.Frame(general_tab)
+        web_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=2)
+        ttk.Label(web_row, text="监听地址").pack(side=tk.LEFT)
+        ttk.Entry(web_row, textvariable=self.web_host_var, width=14).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(web_row, text="端口").pack(side=tk.LEFT)
+        ttk.Entry(web_row, textvariable=self.web_port_var, width=7).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(web_row, text="访问密码/PIN(可选)").pack(side=tk.LEFT)
+        ttk.Entry(web_row, textvariable=self.web_pass_var, show="*", width=14).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Label(
+            general_tab, text="提示：127.0.0.1 仅本机可访问；填写 0.0.0.0 允许局域网大屏机/同事浏览器只读访问。",
+            foreground="#68778C",
+        ).grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=(2, 4))
+
+        ttk.Separator(general_tab, orient=tk.HORIZONTAL).grid(row=8, column=0, columnspan=2, sticky="ew", pady=8)
+        ttk.Label(general_tab, text="启动时默认进入").grid(row=9, column=0, sticky=tk.W, padx=(0, 12), pady=4)
         ttk.Combobox(
             general_tab, textvariable=self.startup_view_var, values=tuple(STARTUP_VIEW_LABELS.values()), state="readonly", width=18,
-        ).grid(row=3, column=1, sticky=tk.W, pady=6)
-        ttk.Label(
-            general_tab, text="下次启动生效；运行中随时可通过侧边栏或 F11/Esc 切换大屏。", foreground="#68778C",
-        ).grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
+        ).grid(row=9, column=1, sticky=tk.W, pady=4)
         ttk.Checkbutton(
             general_tab, text="开机自动启动（静默运行到系统托盘，仅打包程序生效）", variable=self.autostart_var,
-        ).grid(row=5, column=0, columnspan=2, sticky=tk.W, pady=(12, 0))
+        ).grid(row=10, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
 
         actions = ttk.Frame(body)
         actions.pack(fill=tk.X, pady=(12, 0))
@@ -956,12 +986,22 @@ class SettingsDialog(tk.Toplevel):
                 return
 
         report_time = self.daily_report_time_var.get().strip()
+        backup_time = self.config_backup_time_var.get().strip()
+        for label_t, raw_t in (("报告时间", report_time), ("配置备份时间", backup_time)):
+            try:
+                parts = raw_t.split(":")
+                if len(parts) != 2 or not (0 <= int(parts[0]) <= 23 and 0 <= int(parts[1]) <= 59):
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("输入错误", f"{label_t}格式应为 HH:MM。", parent=self)
+                return
+
         try:
-            parts = report_time.split(":")
-            if len(parts) != 2 or not (0 <= int(parts[0]) <= 23 and 0 <= int(parts[1]) <= 59):
+            web_port = int(self.web_port_var.get())
+            if not 1 <= web_port <= 65535:
                 raise ValueError
         except ValueError:
-            messagebox.showerror("输入错误", "报告时间格式应为 HH:MM。", parent=self)
+            messagebox.showerror("输入错误", "Web 大屏端口必须在 1-65535 范围内。", parent=self)
             return
 
         previous_autostart = as_bool(self.settings.get("autostart_enabled", False))
@@ -985,6 +1025,12 @@ class SettingsDialog(tk.Toplevel):
             "ping_timeout_ms": ping_timeout_ms,
             "daily_report_enabled": self.daily_report_var.get(),
             "daily_report_time": report_time,
+            "config_backup_enabled": self.config_backup_var.get(),
+            "config_backup_time": backup_time,
+            "web_dashboard_enabled": self.web_enabled_var.get(),
+            "web_dashboard_host": self.web_host_var.get().strip() or "127.0.0.1",
+            "web_dashboard_port": web_port,
+            "web_dashboard_password": self.web_pass_var.get().strip(),
             "slow_warning_threshold_ms": max(0, slow_threshold),
             "correlation_alert_threshold": max(0, correlation_threshold),
             "snmp_cpu_threshold": snmp_cpu,

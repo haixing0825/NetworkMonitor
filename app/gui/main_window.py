@@ -34,6 +34,7 @@ from app.gui.config_dialog import (
 )
 from app.gui.dashboard import DashboardPanel, inspection_footer_state
 from app.gui.device_detail_dialog import DeviceDetailDialog
+from app.gui.config_backup_dialog import SwitchConfigBackupDialog
 from app.gui.diagnostics_dialogs import NetworkDiagDialog, TargetHistoryDialog
 from app.gui.locator_dialog import EndpointLocatorDialog
 from app.gui.monitor_wall import MonitorWallPanel
@@ -67,11 +68,13 @@ class MainWindow:
         save_config: Callable[[list[dict[str, Any]], dict[str, Any]], None],
         logger: Any,
         config_manager: ConfigManager | None = None,
+        web_server: Any | None = None,
     ) -> None:
         self.root, self.targets, self.settings = root, targets, settings
         self.database, self.monitor, self.event_queue = database, monitor, event_queue
         self.save_config, self.logger = save_config, logger
         self.config_manager = config_manager
+        self.web_server = web_server
         self._topology_positions: dict[str, dict[str, float]] = (
             config_manager.load_topology_layout() if config_manager is not None else {}
         )
@@ -204,6 +207,8 @@ class MainWindow:
         tools_menu.add_command(label="LLDP 拓扑邻居发现...", command=self.open_lldp_discovery)
         tools_menu.add_command(label="IP / MAC 终端定位...", command=self.open_endpoint_locator)
         tools_menu.add_command(label="自定义 SNMP OID 模板...", command=self.open_custom_oid_profiles)
+        tools_menu.add_command(label="交换机配置备份与 Diff 归档...", command=self.open_switch_config_backup)
+        tools_menu.add_command(label="打开局域网只读 Web 大屏", command=self.open_web_dashboard)
         tools_menu.add_separator()
         tools_menu.add_command(label="变更割接 · 基线快照对比...", command=self.open_baseline_compare)
         tools_menu.add_command(label="网段 SNMP 自动发现...", command=self.open_snmp_discovery)
@@ -791,6 +796,34 @@ class MainWindow:
             else ConfigManager().custom_oid_profiles_path
         )
         CustomOidProfileDialog(self.root, profiles_path, targets=self.targets)
+
+    def open_switch_config_backup(self) -> None:
+        cfg = self.config_manager or ConfigManager()
+
+        def on_update_targets(updated: list[dict[str, Any]]) -> None:
+            self._save_config(updated, self.settings, notify=False)
+
+        SwitchConfigBackupDialog(
+            self.root,
+            self.targets,
+            credentials_path=cfg.ssh_credentials_path,
+            backup_root=cfg.config_backups_dir,
+            on_update_targets=on_update_targets,
+        )
+
+    def open_web_dashboard(self) -> None:
+        if not as_bool(self.settings.get("web_dashboard_enabled", False)):
+            if messagebox.askyesno(
+                "局域网只读 Web 大屏未启用",
+                "内置局域网只读 Web 大屏默认处于关闭状态。\n是否打开「系统设置 → 报告与启动」进行启用与端口/密码配置？",
+                parent=self.root,
+            ):
+                self.open_config()
+            return
+        host = str(self.settings.get("web_dashboard_host", "127.0.0.1") or "127.0.0.1").strip()
+        open_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+        port = int(self.settings.get("web_dashboard_port", 8765) or 8765)
+        webbrowser.open(f"http://{open_host}:{port}/")
 
     def _filter_targets_by_status(self, state: str | None, nav_key: str = "targets") -> None:
         self._filter_state = state
@@ -1491,6 +1524,11 @@ class MainWindow:
         if self._closing:
             return
         self._closing = True
+        if self.web_server is not None:
+            try:
+                self.web_server.stop()
+            except Exception:
+                pass
         self.monitor.shutdown()
         self.tray.stop()
         self.root.destroy()

@@ -5,7 +5,7 @@
 <h1 align="center">网哨 · 桌面网络监控系统 (NetworkMonitor)</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.2.0-0EA5E9?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v4.0.0-0EA5E9?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Kylin%20OS%20V10-10B981?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-6366F1?style=flat-square" alt="License" />
   <img src="https://img.shields.io/badge/Author-%E6%B5%B7%E6%98%9F%20(Haixing)-F59E0B?style=flat-square" alt="Author" />
@@ -20,6 +20,12 @@
   - **TCP**：端口连通性检测（支持 IPv4 / `[IPv6]:端口`）。
   - **HTTP(S) 网页巡检**：支持页面关键字匹配、单目标超时、自签名证书跳过校验，以及 **HTTPS 证书到期天数自动检测与提前预警**。
   - **SNMP（v1/v2c/v3）深度监控**：内置 **14 套主流与国产信创厂商 OID 模板**（华为 VRP / 华为 iBMC / 华三 / 思科 / 锐捷 / 中兴 / 迈普 / 深信服 / 奇安信网神 / 启明星辰 / 天融信 / 山石网科 / 迪普 / 浪潮曙光 BMC）+ **可视化自定义 OID 模板（`config/custom_oid_profiles.json`）与在线探测测试**；支持运行时长（`sysUpTime`）、交换机端口 UP/DOWN、**实时进/出带宽（Mbps）**、**端口错包/丢包增量告警**、**风扇/电源硬件健康**、**光模块 DDM 收发光功率预警**、**关键端口精准告警**、服务器 CPU / 内存 / 磁盘分区使用率，结构化 `metrics_json` 落库。
+- **内置局域网只读 Web 大屏（纯 Python 标准库）**：
+  - 默认关闭；开启后支持自定义监听地址、端口与可选访问密码/PIN（Cookie Session 鉴权）。
+  - 100% 离线自包含（零外部 CDN），严格只读，支持局域网大屏机/浏览器实时查看 NOC 大屏、交互式网络拓扑图（共享本地布局坐标）、设备状态列表与近 7 天故障事件。
+- **交换机配置定时备份与 Diff 归档（严格只读）**：
+  - 基于纯 Python `paramiko`（兼容老旧交换机 SSH KEX/Cipher 算法），支持创建本机加密保存的可复用「只读 SSH 凭据模板」并按设备绑定。
+  - 内置主流/国产厂商只读配置拉取命令模板与写命令安全拦截，支持手动与每日定时备份，仅在配置实质变更时于 `data/config_backups/` 生成新快照，并提供彩色可视化 Diff 对比视图。
 - **IP / MAC 终端定位排障工具**：
   - 输入终端 IP 或 MAC，并发扫描已纳管三层设备 ARP 表（`ipNetToMediaTable`）与二层交换机 MAC 转发表（`dot1qTpFdbTable`/`dot1dTpFdbTable`），自动过滤 Trunk / LLDP 上联口与高 MAC 数聚合口，精准定位终端所在的接入交换机、物理接口、VLAN、速率与机柜位置。
 - **现代深色监控大屏（纯原生 Tkinter Canvas）**：

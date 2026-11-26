@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 
 DEFAULT_TARGETS = [
     {
@@ -110,6 +110,14 @@ DEFAULT_SETTINGS = {
     "tls_expiry_warn_days": 30,
     # Asset warranty expiry warning window in days (0 = disabled)
     "warranty_warn_days": 30,
+    # Built-in LAN read-only Web dashboard (v4.0, disabled by default)
+    "web_dashboard_enabled": False,
+    "web_dashboard_host": "127.0.0.1",
+    "web_dashboard_port": 8765,
+    "web_dashboard_password": "",
+    # Scheduled read-only switch config backup (v4.0, disabled by default)
+    "config_backup_enabled": False,
+    "config_backup_time": "02:30",
 }
 
 REDACTED_SETTING_KEYS = (
@@ -120,6 +128,7 @@ REDACTED_SETTING_KEYS = (
     "feishu_secret",
     "custom_webhook_url",
     "custom_webhook_headers",
+    "web_dashboard_password",
 )
 
 REDACTED_TARGET_KEYS = (
@@ -181,6 +190,8 @@ class ConfigManager:
         self.settings_path = self.config_dir / "settings.json"
         self.topology_layout_path = self.config_dir / "topology_layout.json"
         self.custom_oid_profiles_path = self.config_dir / "custom_oid_profiles.json"
+        self.ssh_credentials_path = self.config_dir / "ssh_credentials.json"
+        self.config_backups_dir = self.root / "data" / "config_backups"
 
     def ensure_files(self) -> None:
         """Create all runtime folders and default configuration files if absent."""

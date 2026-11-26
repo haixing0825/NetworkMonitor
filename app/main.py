@@ -12,8 +12,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.core.alert import AlertEngine
+from app.core.config_backup import backup_targets_batch
 from app.core.monitor import MonitorEngine
 from app.core.snmp_profiles import load_custom_profiles, set_custom_profiles
+from app.core.ssh_credentials import load_ssh_credentials
+from app.core.web_server import ReadOnlyWebDashboardServer
 from app.gui.main_window import MainWindow
 from app.integrations.notifiers import MultiChannelNotifier
 from app.utils.autostart import SingleInstanceGuard, parse_launch_args
@@ -62,7 +65,41 @@ def run(argv: list[str] | None = None) -> None:
         event_queue: queue.Queue[dict] = queue.Queue()
         notifier = MultiChannelNotifier(settings, logger)
         alert_engine = AlertEngine(settings, notifier, logger, state_store=database)
-        monitor = MonitorEngine(targets, database, alert_engine, event_queue, logger)
+
+        def run_scheduled_config_backup() -> None:
+            creds = {c["id"]: c for c in load_ssh_credentials(config.ssh_credentials_path)}
+            if not creds:
+                return
+            results = backup_targets_batch(
+                monitor.targets, creds, config.config_dir, config.config_backups_dir,
+            )
+            ok_cnt = sum(1 for r in results if r.get("ok"))
+            chg_cnt = sum(1 for r in results if r.get("ok") and r.get("changed"))
+            if results:
+                logger.info("定时交换机配置备份完成：共 %d 台，成功 %d 台，有变更 %d 台", len(results), ok_cnt, chg_cnt)
+
+        monitor = MonitorEngine(
+            targets, database, alert_engine, event_queue, logger, config_backup_callback=run_scheduled_config_backup,
+        )
+
+        window_holder: list[MainWindow] = []
+
+        def web_state_provider() -> dict:
+            win = window_holder[0] if window_holder else None
+            cur_targets = list(win.targets) if win else list(monitor.targets)
+            cur_settings = dict(win.settings) if win else dict(alert_engine.settings)
+            cur_positions = dict(win._topology_positions) if win else config.load_topology_layout()
+            snap = database.get_dashboard_snapshot(cur_targets)
+            return {
+                "targets": cur_targets,
+                "settings": cur_settings,
+                "snapshot": snap,
+                "database": database,
+                "topology_positions": cur_positions,
+                "monitoring_running": monitor.is_running,
+            }
+
+        web_server = ReadOnlyWebDashboardServer(get_state=web_state_provider, logger=logger)
 
         def save_config(new_targets: list[dict], new_settings: dict) -> None:
             config.save_targets(new_targets)
@@ -70,13 +107,17 @@ def run(argv: list[str] | None = None) -> None:
             monitor.update_targets(new_targets)
             alert_engine.settings = new_settings
             notifier.update_settings(new_settings)
+            web_server.apply_settings(new_settings)
             logger.setLevel(str(new_settings.get("log_level", "INFO")).upper())
             logger.info("配置已更新")
 
         root = tk.Tk()
         window = MainWindow(
-            root, targets, settings, database, monitor, event_queue, save_config, logger, config_manager=config,
+            root, targets, settings, database, monitor, event_queue, save_config, logger,
+            config_manager=config, web_server=web_server,
         )
+        window_holder.append(window)
+        web_server.apply_settings(settings)
         monitor.start()
         window.sync_monitor_state()
         if launch_flags["autostart"]:

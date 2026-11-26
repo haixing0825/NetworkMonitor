@@ -4,7 +4,7 @@
 set -euo pipefail
 
 APP_NAME="network-monitor"
-APP_VERSION="3.2.0"
+APP_VERSION="4.0.0"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
 

@@ -24,6 +24,7 @@ CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
 INSPECTION_RUN_KEY = "_inspection_run_id"
 REPORT_CHECK_INTERVAL_SECONDS = 30
 LAST_REPORT_DATE_KEY = "last_daily_report_date"
+LAST_BACKUP_DATE_KEY = "last_config_backup_date"
 WAKE_JUMP_THRESHOLD_SECONDS = 30.0
 WAKE_GRACE_SECONDS = 20.0
 
@@ -87,6 +88,7 @@ class MonitorEngine:
         alert_engine: AlertEngine,
         event_queue: queue.Queue[dict[str, Any]],
         logger: logging.Logger,
+        config_backup_callback: Any | None = None,
     ) -> None:
         self.targets = targets
         self.database = database
@@ -95,6 +97,7 @@ class MonitorEngine:
             self.alert_engine.update_targets_topology(targets)
         self.event_queue = event_queue
         self.logger = logger
+        self._config_backup_callback = config_backup_callback
         self._stop_event: threading.Event | None = None
         self._wake_event = threading.Event()
         self._lock = threading.Lock()
@@ -105,6 +108,8 @@ class MonitorEngine:
         self._last_inspection_run_id: str | None = None
         self._last_report_date: date | None = None
         self._report_suppressed_today: bool = False
+        self._last_backup_date: date | None = None
+        self._backup_suppressed_today: bool = False
         self._next_report_check: float = 0.0
         # A bounded pool keeps slow HTTP checks from delaying unrelated targets.
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor-check")
@@ -315,6 +320,7 @@ class MonitorEngine:
             if now >= self._next_report_check:
                 self._next_report_check = now + REPORT_CHECK_INTERVAL_SECONDS
                 self._check_daily_report_due()
+                self._check_config_backup_due()
             if now >= resume_grace_until:
                 with self._lock:
                     due_targets = []
@@ -368,6 +374,24 @@ class MonitorEngine:
         # back-fill a report at startup, wait for tomorrow's window instead.
         self._report_suppressed_today = now > due
 
+        raw_bk = state.get(LAST_BACKUP_DATE_KEY, "")
+        last_bk: date | None = None
+        if raw_bk:
+            try:
+                last_bk = date.fromisoformat(raw_bk)
+            except ValueError:
+                last_bk = None
+        self._last_backup_date = last_bk
+        if last_bk == now.date():
+            self._backup_suppressed_today = True
+        else:
+            bk_parsed = _parse_report_time(str(self.alert_engine.settings.get("config_backup_time", "02:30")))
+            if bk_parsed is None:
+                self._backup_suppressed_today = False
+            else:
+                bk_due = now.replace(hour=bk_parsed[0], minute=bk_parsed[1], second=0, microsecond=0)
+                self._backup_suppressed_today = now > bk_due
+
     def _send_daily_report(self) -> None:
         """Build and send the daily WeCom report; never raise into the scheduler."""
         try:
@@ -419,6 +443,38 @@ class MonitorEngine:
             # after a successful send.
             self._report_suppressed_today = True
             self._executor.submit(self._send_daily_report)
+
+    def _run_scheduled_config_backup(self) -> None:
+        if not callable(self._config_backup_callback):
+            return
+        try:
+            self._config_backup_callback()
+            today_iso = date.today().isoformat()
+            self._last_backup_date = date.today()
+            self._backup_suppressed_today = True
+            try:
+                self.database.save_app_state(LAST_BACKUP_DATE_KEY, today_iso)
+            except Exception:
+                self.logger.exception("保存配置定时备份日期失败")
+        except Exception:
+            self.logger.exception("定时交换机配置备份执行失败")
+
+    def _check_config_backup_due(self) -> None:
+        if not callable(self._config_backup_callback):
+            return
+        settings = self.alert_engine.settings
+        wall_now = datetime.now()
+        if self._last_backup_date != wall_now.date() and self._backup_suppressed_today:
+            self._backup_suppressed_today = False
+        if should_send_daily_report(
+            wall_now,
+            str(settings.get("config_backup_time", "02:30")),
+            self._last_backup_date,
+            self._backup_suppressed_today,
+            bool(settings.get("config_backup_enabled", False)),
+        ):
+            self._backup_suppressed_today = True
+            self._executor.submit(self._run_scheduled_config_backup)
 
     def _check_target(self, task_target: dict[str, Any], stop_event: threading.Event | None) -> None:
         """Execute one network check; internal persistence failures never change it to down."""
