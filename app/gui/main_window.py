@@ -41,16 +41,11 @@ from app.gui.theme import PALETTE, apply_workbench_theme
 from app.gui.tray import TrayIcon
 from app.utils.config import export_config_bundle, import_config_bundle
 from app.utils.database import MonitorDatabase
+from app.version import build_about_message, resource_path
 
 
 STATUS_TEXT = {"up": "正常", "down": "异常", "unknown": "未知"}
-ABOUT_MESSAGE = (
-    "网哨 · 网络监控工具\n"
-    "本机个人运维工作台\n\n"
-    "功能：连通性监控、网页巡检、设备状态检测、断网声光告警\n\n"
-    "开发与维护：马海兴\n"
-    "联系电话：19995372230"
-)
+ABOUT_MESSAGE = build_about_message()
 
 
 class MainWindow:
@@ -104,8 +99,24 @@ class MainWindow:
         self._render_targets()
         self._poll_events()
 
+    def _apply_window_icon(self) -> None:
+        """Apply custom bundled application icon on Windows and Linux/Kylin desktops."""
+        try:
+            ico_path = resource_path("assets/app_icon.ico")
+            if sys.platform == "win32" and ico_path.exists():
+                self.root.iconbitmap(default=str(ico_path))
+                return
+            png_path = resource_path("assets/app_icon.png")
+            if png_path.exists():
+                icon_img = tk.PhotoImage(file=str(png_path))
+                self.root.iconphoto(True, icon_img)
+                self._window_icon_ref = icon_img
+        except Exception:
+            pass
+
     def _build_window(self) -> None:
         self.root.title("网哨 · 个人运维工作台")
+        self._apply_window_icon()
         self.root.minsize(860, 560)
         self._fit_window_to_screen()
         self.root.protocol("WM_DELETE_WINDOW", self.minimize_to_tray)

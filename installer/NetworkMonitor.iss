@@ -4,7 +4,8 @@
 
 #define MyAppName "网哨"
 #define MyAppVersion "3.0.0"
-#define MyAppPublisher "Ma Haixing"
+#define MyAppPublisher "海星 (Haixing)"
+#define MyAppURL "https://github.com/mhx2604696547/NetworkMonitor"
 #define MyAppExeName "NetworkMonitor.exe"
 
 [Setup]
@@ -12,6 +13,10 @@ AppId={{F0B52C4F-EB6C-4A1D-A4E4-1D1F367EC971}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}
+AppUpdatesURL={#MyAppURL}
+SetupIconFile=..\assets\app_icon.ico
 DefaultDirName={localappdata}\NetworkMonitor
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes

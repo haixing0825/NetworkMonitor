@@ -402,8 +402,8 @@ class DesktopAlertUiBridgeTests(unittest.TestCase):
             window.show_about()
 
         show_info.assert_called_once_with("关于", ABOUT_MESSAGE, parent=window.root)
-        self.assertIn("马海兴", ABOUT_MESSAGE)
-        self.assertIn("19995372230", ABOUT_MESSAGE)
+        self.assertIn("海星", ABOUT_MESSAGE)
+        self.assertIn("Apache-2.0", ABOUT_MESSAGE)
 
     def test_disabling_an_alerting_target_clears_its_desktop_alarm(self) -> None:
         target = {"name": "核心交换机", "address": "10.0.0.1", "check_type": "ping", "alert_enabled": False}

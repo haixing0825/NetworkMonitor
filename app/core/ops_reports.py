@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from app.utils.database import MonitorDatabase, extract_status_transitions
+from app.version import APP_AUTHOR, APP_COPYRIGHT, APP_NAME, APP_VERSION
 
 BASELINE_STATE_KEY = "maintenance_baseline_json"
 
@@ -271,6 +272,10 @@ def render_html_ops_report(data: dict[str, Any]) -> str:
     <thead><tr><th>目标</th><th>开始时间</th><th>恢复时间</th><th>持续时长</th><th>错误信息</th><th>处理结论 / 备注</th></tr></thead>
     <tbody>{incident_rows}</tbody>
   </table>
+  <div style="margin-top:24px;padding-top:12px;border-top:1px solid #E2E8F0;color:#64748B;font-size:12px;display:flex;justify-content:space-between;">
+    <span>由 {esc(APP_NAME)} v{esc(APP_VERSION)} (by {esc(APP_AUTHOR)}) 本地离线生成</span>
+    <span>{esc(APP_COPYRIGHT)}</span>
+  </div>
 </div>
 </body>
 </html>"""

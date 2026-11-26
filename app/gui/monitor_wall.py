@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Callable
 
+from app.version import APP_AUTHOR_SHORT, APP_NAME, APP_VERSION
+
 
 WALL_COLORS = {
     "background": "#070B14",
@@ -565,7 +567,7 @@ class MonitorWallPanel(tk.Frame):
             foreground=WALL_COLORS["muted"], font=("Microsoft YaHei UI", 9),
         ).pack(side=tk.LEFT)
         tk.Label(
-            footer, text="F11 全屏 / 退出全屏 · Esc 返回工作台",
+            footer, text=f"{APP_NAME} v{APP_VERSION} · by {APP_AUTHOR_SHORT}  |  F11 全屏 / 退出全屏 · Esc 返回工作台",
             background=WALL_COLORS["header"], foreground=WALL_COLORS["dim"], font=("Microsoft YaHei UI", 9),
         ).pack(side=tk.RIGHT)
 

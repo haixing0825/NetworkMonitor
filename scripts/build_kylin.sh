@@ -47,6 +47,9 @@ if command -v dpkg-deb >/dev/null 2>&1; then
 
     cp dist/NetworkMonitor "${PKG_DIR}/opt/${APP_NAME}/NetworkMonitor"
     chmod 755 "${PKG_DIR}/opt/${APP_NAME}/NetworkMonitor"
+    if [ -f "assets/app_icon.png" ]; then
+        cp assets/app_icon.png "${PKG_DIR}/opt/${APP_NAME}/app_icon.png"
+    fi
 
     cat > "${PKG_DIR}/usr/local/bin/${APP_NAME}" <<'EOF'
 #!/usr/bin/env bash
@@ -61,6 +64,7 @@ Version=1.0
 Name=网哨 (NetworkMonitor)
 Comment=本地网络监控与运维工作台
 Exec=/opt/network-monitor/NetworkMonitor
+Icon=/opt/network-monitor/app_icon.png
 Path=/opt/network-monitor
 Terminal=false
 Categories=Network;Monitor;System;
@@ -73,7 +77,8 @@ Section: net
 Priority: optional
 Architecture: ${ARCH}
 Depends: libc6, iputils-ping
-Maintainer: Ma Haixing
+Maintainer: 海星 (Haixing)
+Homepage: https://github.com/mhx2604696547/NetworkMonitor
 Description: 网哨 (NetworkMonitor) - 桌面网络监控与运维工作台
  支持 Ping/TCP/HTTP(S)/SNMP 实时监测、深色监控大屏、交换机端口与服务器资源采集。
 EOF

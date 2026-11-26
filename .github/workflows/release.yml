@@ -69,6 +69,9 @@ jobs:
           mkdir -p "${PKG_DIR}/DEBIAN" "${PKG_DIR}/opt/network-monitor" "${PKG_DIR}/usr/local/bin" "${PKG_DIR}/usr/share/applications"
           cp dist/NetworkMonitor "${PKG_DIR}/opt/network-monitor/NetworkMonitor"
           chmod 755 "${PKG_DIR}/opt/network-monitor/NetworkMonitor"
+          if [ -f "assets/app_icon.png" ]; then
+            cp assets/app_icon.png "${PKG_DIR}/opt/network-monitor/app_icon.png"
+          fi
           printf '#!/usr/bin/env bash\nexec /opt/network-monitor/NetworkMonitor "$@"\n' > "${PKG_DIR}/usr/local/bin/network-monitor"
           chmod 755 "${PKG_DIR}/usr/local/bin/network-monitor"
           cat > "${PKG_DIR}/usr/share/applications/network-monitor.desktop" <<'EOF'
@@ -78,6 +81,7 @@ jobs:
           Name=网哨 (NetworkMonitor)
           Comment=本地网络监控与运维工作台
           Exec=/opt/network-monitor/NetworkMonitor
+          Icon=/opt/network-monitor/app_icon.png
           Path=/opt/network-monitor
           Terminal=false
           Categories=Network;Monitor;System;
@@ -89,7 +93,8 @@ jobs:
           Priority: optional
           Architecture: ${ARCH}
           Depends: libc6, iputils-ping
-          Maintainer: Ma Haixing
+          Maintainer: 海星 (Haixing)
+          Homepage: https://github.com/mhx2604696547/NetworkMonitor
           Description: 网哨 (NetworkMonitor) - 桌面网络监控与运维工作台
            支持 Ping/TCP/HTTP(S)/SNMP 实时监测、深色监控大屏、交换机端口带宽与服务器资源采集。
           EOF

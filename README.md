@@ -1,6 +1,17 @@
-# 网哨 · Windows 桌面网络监控系统 (NetworkMonitor)
+<p align="center">
+  <img src="assets/app_icon.png" alt="网哨 Logo" width="88" />
+</p>
 
-一款轻量、免部署服务器的 **Windows 本地网络监控与个人运维工作台**。支持 Ping / TCP / HTTP(S) / SNMP 实时监测、深色 NOC 监控大屏、SNMP 交换机端口与服务器资源深度采集、网段自动发现、历史趋势曲线、内置排障工具箱，以及企业微信机器人告警与每日巡检报告。
+<h1 align="center">网哨 · 桌面网络监控系统 (NetworkMonitor)</h1>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Version-v3.0.0-0EA5E9?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Kylin%20OS%20V10-10B981?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/License-Apache--2.0-6366F1?style=flat-square" alt="License" />
+  <img src="https://img.shields.io/badge/Author-%E6%B5%B7%E6%98%9F%20(Haixing)-F59E0B?style=flat-square" alt="Author" />
+</p>
+
+一款轻量、免部署服务器、100% 纯内网离线可用的 **跨平台桌面网络监控与个人运维工作台**（支持 Windows 10/11 与银河麒麟 V10 `x86_64` / `arm64`）。支持 Ping / TCP / HTTP(S) / SNMP 实时监测、深色 NOC 监控大屏、SNMP 交换机端口与服务器资源深度采集、网段自动发现、历史趋势曲线、内置排障工具箱，以及企业微信机器人告警与每日巡检报告。
 
 ## 核心亮点
 
@@ -115,3 +126,11 @@ python -m unittest discover -s tests -v
 
 - 企业微信 Webhook `key` 与 SNMP `community` 均不会写入日志，异常信息自动脱敏。
 - 通过「文件 → 备份配置包 (ZIP)」导出配置时，可选择自动清除 Webhook 与 Community 敏感字段，便于安全分享或迁移。
+- 公开源码不包含任何个人敏感联系方式；如需在内部自用版本「关于」弹窗中显示维护人联系方式，可在启动或打包环境中通过 `NETMON_CONTACT` 环境变量按需注入。
+
+## 作者与版权声明
+
+- **作者 / 维护者**：海星 (Haixing)
+- **项目主页**：[github.com/mhx2604696547/NetworkMonitor](https://github.com/mhx2604696547/NetworkMonitor)
+- **开源协议**：本项目采用 [Apache License 2.0](LICENSE) 开源协议，二次分发或衍生作品请保留 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 中的原作者署名与版权声明。
+- `Copyright (c) 2026 海星 (Haixing)`
