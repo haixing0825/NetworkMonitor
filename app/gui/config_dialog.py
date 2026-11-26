@@ -683,6 +683,9 @@ class SettingsDialog(tk.Toplevel):
         self.snmp_mem_var = tk.StringVar(value=str(self.settings.get("snmp_mem_threshold", 90)))
         self.snmp_disk_var = tk.StringVar(value=str(self.settings.get("snmp_disk_threshold", 90)))
         self.snmp_temp_var = tk.StringVar(value=str(self.settings.get("snmp_temp_threshold", 75)))
+        self.snmp_port_err_var = tk.StringVar(value=str(self.settings.get("snmp_port_error_threshold", 10)))
+        self.snmp_ddm_low_var = tk.StringVar(value=str(self.settings.get("snmp_ddm_low_rx_dbm", -20.0)))
+        self.snmp_hw_alert_var = tk.BooleanVar(value=as_bool(self.settings.get("snmp_hardware_alert_enabled", True)))
         self.tls_warn_days_var = tk.StringVar(value=str(self.settings.get("tls_expiry_warn_days", 30)))
         self.warranty_warn_days_var = tk.StringVar(value=str(self.settings.get("warranty_warn_days", 30)))
 
@@ -792,11 +795,19 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(res_row, text="证书(天)").pack(side=tk.LEFT)
         ttk.Entry(res_row, textvariable=self.tls_warn_days_var, width=4).pack(side=tk.LEFT, padx=(4, 0))
 
-        ttk.Separator(alert_tab, orient=tk.HORIZONTAL).grid(row=6, column=0, columnspan=3, sticky="ew", pady=8)
-        ttk.Checkbutton(alert_tab, text="故障恢复时发送通知", variable=self.recovery_var).grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=2)
-        ttk.Checkbutton(alert_tab, text="启用本机声光告警", variable=self.desktop_alert_var).grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=2)
-        ttk.Checkbutton(alert_tab, text="播放系统告警提示音", variable=self.desktop_sound_var).grid(row=9, column=0, columnspan=2, sticky=tk.W, padx=(20, 0), pady=2)
-        ttk.Checkbutton(alert_tab, text="闪烁窗口标题并弹出托盘气泡", variable=self.desktop_flash_var).grid(row=10, column=0, columnspan=2, sticky=tk.W, padx=(20, 0), pady=2)
+        link_row = ttk.Frame(alert_tab)
+        link_row.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        ttk.Label(link_row, text="端口错/丢包增量阈值(0=关)").pack(side=tk.LEFT)
+        ttk.Entry(link_row, textvariable=self.snmp_port_err_var, width=5).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Label(link_row, text="光模块低收光(dBm,0=关)").pack(side=tk.LEFT)
+        ttk.Entry(link_row, textvariable=self.snmp_ddm_low_var, width=6).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Checkbutton(link_row, text="风扇/电源硬件故障告警", variable=self.snmp_hw_alert_var).pack(side=tk.LEFT)
+
+        ttk.Separator(alert_tab, orient=tk.HORIZONTAL).grid(row=7, column=0, columnspan=3, sticky="ew", pady=8)
+        ttk.Checkbutton(alert_tab, text="故障恢复时发送通知", variable=self.recovery_var).grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=2)
+        ttk.Checkbutton(alert_tab, text="启用本机声光告警", variable=self.desktop_alert_var).grid(row=9, column=0, columnspan=2, sticky=tk.W, pady=2)
+        ttk.Checkbutton(alert_tab, text="播放系统告警提示音", variable=self.desktop_sound_var).grid(row=10, column=0, columnspan=2, sticky=tk.W, padx=(20, 0), pady=2)
+        ttk.Checkbutton(alert_tab, text="闪烁窗口标题并弹出托盘气泡", variable=self.desktop_flash_var).grid(row=11, column=0, columnspan=2, sticky=tk.W, padx=(20, 0), pady=2)
 
         # --- Tab 3: 检测参数 ---
         probe_tab.columnconfigure(1, weight=1)
@@ -908,10 +919,12 @@ class SettingsDialog(tk.Toplevel):
             snmp_mem = int(self.snmp_mem_var.get())
             snmp_disk = int(self.snmp_disk_var.get())
             snmp_temp = int(self.snmp_temp_var.get())
+            snmp_port_err = int(self.snmp_port_err_var.get())
+            snmp_ddm_low = float(self.snmp_ddm_low_var.get())
             tls_warn_days = int(self.tls_warn_days_var.get())
             warranty_warn_days = int(self.warranty_warn_days_var.get())
         except ValueError:
-            messagebox.showerror("输入错误", "数值字段必须是整数。", parent=self)
+            messagebox.showerror("输入错误", "数值字段必须是有效数字。", parent=self)
             return
         if not 1 <= ping_count <= 10:
             messagebox.showerror("输入错误", "Ping 包数量必须在 1-10 范围内。", parent=self)
@@ -978,6 +991,9 @@ class SettingsDialog(tk.Toplevel):
             "snmp_mem_threshold": snmp_mem,
             "snmp_disk_threshold": snmp_disk,
             "snmp_temp_threshold": snmp_temp,
+            "snmp_port_error_threshold": max(0, snmp_port_err),
+            "snmp_ddm_low_rx_dbm": snmp_ddm_low,
+            "snmp_hardware_alert_enabled": self.snmp_hw_alert_var.get(),
             "tls_expiry_warn_days": tls_warn_days,
             "warranty_warn_days": warranty_warn_days,
             "startup_view": STARTUP_VIEW_VALUES.get(self.startup_view_var.get(), "wall"),

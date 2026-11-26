@@ -13,6 +13,7 @@ if __package__ in (None, ""):
 
 from app.core.alert import AlertEngine
 from app.core.monitor import MonitorEngine
+from app.core.snmp_profiles import load_custom_profiles, set_custom_profiles
 from app.gui.main_window import MainWindow
 from app.integrations.notifiers import MultiChannelNotifier
 from app.utils.autostart import SingleInstanceGuard, parse_launch_args
@@ -49,6 +50,7 @@ def run(argv: list[str] | None = None) -> None:
     try:
         config = ConfigManager()
         config.ensure_files()
+        set_custom_profiles(load_custom_profiles(config.custom_oid_profiles_path))
         settings = config.load_settings()
         logger = setup_logging(config.root / "logs", str(settings.get("log_level", "INFO")))
         database = MonitorDatabase(config.root / "data" / "monitor.db")

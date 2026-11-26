@@ -5,7 +5,7 @@
 <h1 align="center">网哨 · 桌面网络监控系统 (NetworkMonitor)</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.1.0-0EA5E9?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v3.2.0-0EA5E9?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Kylin%20OS%20V10-10B981?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-6366F1?style=flat-square" alt="License" />
   <img src="https://img.shields.io/badge/Author-%E6%B5%B7%E6%98%9F%20(Haixing)-F59E0B?style=flat-square" alt="Author" />
@@ -19,7 +19,9 @@
   - **Ping**：支持自定义发包数与单包超时，多包自动统计丢包率。
   - **TCP**：端口连通性检测（支持 IPv4 / `[IPv6]:端口`）。
   - **HTTP(S) 网页巡检**：支持页面关键字匹配、单目标超时、自签名证书跳过校验，以及 **HTTPS 证书到期天数自动检测与提前预警**。
-  - **SNMP（v1/v2c/v3）深度监控**：内置 **华为 VRP / 华三 Comware / 思科 IOS / 锐捷 RGOS** 厂商 OID 模板（自动采集交换机 CPU/内存/温度），支持运行时长（`sysUpTime`）、交换机端口 UP/DOWN 与**实时进/出带宽（Mbps）**、**关键端口精准告警**、服务器 CPU / 内存 / 磁盘分区使用率，结构化 `metrics_json` 落库。
+  - **SNMP（v1/v2c/v3）深度监控**：内置 **14 套主流与国产信创厂商 OID 模板**（华为 VRP / 华为 iBMC / 华三 / 思科 / 锐捷 / 中兴 / 迈普 / 深信服 / 奇安信网神 / 启明星辰 / 天融信 / 山石网科 / 迪普 / 浪潮曙光 BMC）+ **可视化自定义 OID 模板（`config/custom_oid_profiles.json`）与在线探测测试**；支持运行时长（`sysUpTime`）、交换机端口 UP/DOWN、**实时进/出带宽（Mbps）**、**端口错包/丢包增量告警**、**风扇/电源硬件健康**、**光模块 DDM 收发光功率预警**、**关键端口精准告警**、服务器 CPU / 内存 / 磁盘分区使用率，结构化 `metrics_json` 落库。
+- **IP / MAC 终端定位排障工具**：
+  - 输入终端 IP 或 MAC，并发扫描已纳管三层设备 ARP 表（`ipNetToMediaTable`）与二层交换机 MAC 转发表（`dot1qTpFdbTable`/`dot1dTpFdbTable`），自动过滤 Trunk / LLDP 上联口与高 MAC 数聚合口，精准定位终端所在的接入交换机、物理接口、VLAN、速率与机柜位置。
 - **现代深色监控大屏（纯原生 Tkinter Canvas）**：
   - 圆角 KPI 卡片 + 环形可用率仪表盘（Donut Gauge）+ 24 小时状态热力图。
   - 节点卡片内置 **SNMP CPU/内存水位条**与**交换机端口占比条**，支持分页与自动轮播（`F11` 全屏，`Esc` 返回工作台）。

@@ -103,6 +103,9 @@ DEFAULT_SETTINGS = {
     "snmp_mem_threshold": 90,
     "snmp_disk_threshold": 90,
     "snmp_temp_threshold": 75,
+    "snmp_port_error_threshold": 10,
+    "snmp_ddm_low_rx_dbm": -20.0,
+    "snmp_hardware_alert_enabled": True,
     # HTTPS certificate expiry warning window in days (0 = disabled)
     "tls_expiry_warn_days": 30,
     # Asset warranty expiry warning window in days (0 = disabled)
@@ -177,6 +180,7 @@ class ConfigManager:
         self.targets_path = self.config_dir / "targets.json"
         self.settings_path = self.config_dir / "settings.json"
         self.topology_layout_path = self.config_dir / "topology_layout.json"
+        self.custom_oid_profiles_path = self.config_dir / "custom_oid_profiles.json"
 
     def ensure_files(self) -> None:
         """Create all runtime folders and default configuration files if absent."""

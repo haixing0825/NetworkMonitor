@@ -46,8 +46,10 @@ IF_SPEED_BASE = "1.3.6.1.2.1.2.2.1.5"
 IF_ADMIN_STATUS_BASE = "1.3.6.1.2.1.2.2.1.7"
 IF_OPER_STATUS_BASE = "1.3.6.1.2.1.2.2.1.8"
 IF_IN_OCTETS_BASE = "1.3.6.1.2.1.2.2.1.10"
+IF_IN_DISCARDS_BASE = "1.3.6.1.2.1.2.2.1.13"
 IF_IN_ERRORS_BASE = "1.3.6.1.2.1.2.2.1.14"
 IF_OUT_OCTETS_BASE = "1.3.6.1.2.1.2.2.1.16"
+IF_OUT_DISCARDS_BASE = "1.3.6.1.2.1.2.2.1.19"
 IF_OUT_ERRORS_BASE = "1.3.6.1.2.1.2.2.1.20"
 
 HR_PROCESSOR_LOAD_BASE = "1.3.6.1.2.1.25.3.3.1.2"
@@ -196,7 +198,9 @@ def guess_device_role(sys_descr: str, sys_name: str = "") -> str:
     haystack = f"{sys_descr} {sys_name}".lower()
     switch_keywords = (
         "switch", "cisco ios", "nx-os", "huawei", "vrp", "h3c", "comware",
-        "ruijie", "juniper", "arista", "mikrotik", "fortigate", "firewall", "router",
+        "ruijie", "rgos", "zte", "zxr10", "maipu", "sangfor", "hillstone",
+        "topsec", "qianxin", "legendsec", "venustech", "dptech",
+        "juniper", "arista", "mikrotik", "fortigate", "firewall", "router",
     )
     if any(word in haystack for word in switch_keywords):
         return "switch"
@@ -371,16 +375,216 @@ def evaluate_critical_ports(
     return states, down_ports
 
 
+_PORT_COUNTER_LOCK = threading.Lock()
+_PORT_COUNTER_CACHE: dict[tuple[str, int], tuple[float, dict[int, tuple[int, int, int, int]]]] = {}
+
+
+def _counter32_delta(prev_val: int, curr_val: int) -> int:
+    delta = curr_val - prev_val
+    if delta < 0:
+        delta += 2 ** 32
+    return delta
+
+
+def compute_port_error_deltas(
+    prev_map: dict[int, tuple[int, int, int, int]],
+    curr_map: dict[int, tuple[int, int, int, int]],
+    elapsed_seconds: float,
+    descrs_by_idx: dict[int, str],
+) -> dict[str, Any]:
+    """Compute per-interface error & discard deltas and rates between two poll snapshots."""
+    if not prev_map or not curr_map or elapsed_seconds <= 0:
+        return {"errors_delta": 0, "discards_delta": 0, "hotspots": []}
+    total_err = 0
+    total_disc = 0
+    hotspots: list[dict[str, Any]] = []
+    for idx in set(prev_map) & set(curr_map):
+        p_in_e, p_out_e, p_in_d, p_out_d = prev_map[idx]
+        c_in_e, c_out_e, c_in_d, c_out_d = curr_map[idx]
+        d_err = _counter32_delta(p_in_e, c_in_e) + _counter32_delta(p_out_e, c_out_e)
+        d_disc = _counter32_delta(p_in_d, c_in_d) + _counter32_delta(p_out_d, c_out_d)
+        # Ignore implausible single-poll spikes caused by device reboot/counter reset.
+        if d_err > 10_000_000 or d_disc > 10_000_000:
+            continue
+        total_err += d_err
+        total_disc += d_disc
+        combined = d_err + d_disc
+        if combined > 0:
+            rate_min = round(combined * 60.0 / elapsed_seconds, 1)
+            hotspots.append({
+                "index": idx,
+                "port": descrs_by_idx.get(idx, f"if-{idx}"),
+                "errors_delta": d_err,
+                "discards_delta": d_disc,
+                "delta": combined,
+                "rate_per_min": rate_min,
+            })
+    hotspots.sort(key=lambda item: (-item["delta"], item["port"]))
+    return {"errors_delta": total_err, "discards_delta": total_disc, "hotspots": hotspots[:10]}
+
+
+def evaluate_hardware_statuses(
+    raw_rows: list[tuple[tuple[int, ...], Any]],
+    ok_values: tuple[int, ...],
+    component_label: str,
+) -> dict[str, Any] | None:
+    """Evaluate walked fan/PSU integer status codes against expected normal codes."""
+    if not raw_rows:
+        return None
+    ok_set = set(ok_values or (1,))
+    total = 0
+    ok_count = 0
+    faults: list[str] = []
+    for oid_tuple, raw_val in raw_rows:
+        try:
+            code = int(raw_val)
+        except (ValueError, TypeError):
+            continue
+        total += 1
+        if code in ok_set:
+            ok_count += 1
+        else:
+            slot = oid_tuple[-1] if oid_tuple else total
+            faults.append(f"{component_label}#{slot}(状态码 {code})")
+    if total == 0:
+        return None
+    return {
+        "component": component_label,
+        "total": total,
+        "ok": ok_count,
+        "fault_count": len(faults),
+        "faults": faults,
+    }
+
+
+def parse_ddm_power_values(
+    raw_rows: list[tuple[tuple[int, ...], Any]],
+    *,
+    scale: float = 0.01,
+) -> dict[int, float]:
+    """Convert raw vendor DDM integer readings into dBm, discarding invalid sentinels."""
+    result: dict[int, float] = {}
+    factor = float(scale or 0.01)
+    for oid_tuple, raw_val in raw_rows:
+        if not oid_tuple:
+            continue
+        try:
+            num = int(raw_val)
+        except (ValueError, TypeError):
+            continue
+        # Common vendor sentinel values for 'no transceiver / unsupported' (e.g. -2147483648, 2147483647, -40000)
+        if abs(num) > 100_000:
+            continue
+        dbm = round(num * factor, 2)
+        if -45.0 <= dbm <= 15.0:
+            result[oid_tuple[-1]] = dbm
+    return result
+
+
+def summarize_optical_ddm(
+    rx_map: dict[int, float],
+    tx_map: dict[int, float],
+    *,
+    low_rx_dbm: float = -20.0,
+    name_map: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """Combine Rx/Tx dBm readings into structured optical health data."""
+    indices = sorted(set(rx_map) | set(tx_map))
+    names = name_map or {}
+    channels: list[dict[str, Any]] = []
+    low_ports: list[dict[str, Any]] = []
+    rx_values: list[float] = []
+    for idx in indices:
+        rx = rx_map.get(idx)
+        tx = tx_map.get(idx)
+        port_name = names.get(idx, f"Opt-{idx}")
+        is_low = rx is not None and rx <= low_rx_dbm
+        item = {
+            "index": idx,
+            "name": port_name,
+            "rx_dbm": rx,
+            "tx_dbm": tx,
+            "low_rx": is_low,
+        }
+        channels.append(item)
+        if rx is not None:
+            rx_values.append(rx)
+        if is_low:
+            low_ports.append(item)
+    return {
+        "channels": channels,
+        "min_rx_dbm": min(rx_values) if rx_values else None,
+        "low_optical_ports": low_ports,
+    }
+
+
+async def _fetch_hardware_and_ddm(
+    engine: Any,
+    auth: Any,
+    transport: Any,
+    context: Any,
+    profile: dict[str, Any],
+    *,
+    descrs_by_idx: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """Gracefully collect vendor fan/PSU health and optical DDM Rx/Tx power."""
+    fan_summary: dict[str, Any] | None = None
+    for oid in profile.get("fan_status_oids", ()):
+        rows = await _walk_column(engine, auth, transport, context, oid)
+        fan_summary = evaluate_hardware_statuses(rows, tuple(profile.get("fan_ok_values", (1,))), "风扇")
+        if fan_summary is not None:
+            break
+
+    psu_summary: dict[str, Any] | None = None
+    for oid in profile.get("psu_status_oids", ()):
+        rows = await _walk_column(engine, auth, transport, context, oid)
+        psu_summary = evaluate_hardware_statuses(rows, tuple(profile.get("psu_ok_values", (1,))), "电源")
+        if psu_summary is not None:
+            break
+
+    ddm_scale = float(profile.get("ddm_scale", 0.01) or 0.01)
+    rx_map: dict[int, float] = {}
+    for oid in profile.get("ddm_rx_oids", ()):
+        rows = await _walk_column(engine, auth, transport, context, oid)
+        rx_map = parse_ddm_power_values(rows, scale=ddm_scale)
+        if rx_map:
+            break
+    tx_map: dict[int, float] = {}
+    for oid in profile.get("ddm_tx_oids", ()):
+        rows = await _walk_column(engine, auth, transport, context, oid)
+        tx_map = parse_ddm_power_values(rows, scale=ddm_scale)
+        if tx_map:
+            break
+
+    ddm_summary = summarize_optical_ddm(rx_map, tx_map, name_map=descrs_by_idx) if (rx_map or tx_map) else {
+        "channels": [], "min_rx_dbm": None, "low_optical_ports": [],
+    }
+    issues: list[str] = []
+    if fan_summary and fan_summary["faults"]:
+        issues.extend(fan_summary["faults"])
+    if psu_summary and psu_summary["faults"]:
+        issues.extend(psu_summary["faults"])
+
+    return {
+        "fan": fan_summary,
+        "psu": psu_summary,
+        "hardware_issues": issues,
+        "ddm": ddm_summary,
+    }
+
+
 async def _fetch_interface_table(
     engine: Any, auth: Any, transport: Any, context: Any, *, sample_bandwidth: bool = False,
 ) -> list[dict[str, Any]]:
-    """Walk interface names, speeds, errors, admin/oper statuses, and optional live bandwidth."""
+    """Walk interface names, speeds, errors, discards, admin/oper statuses, and optional live bandwidth."""
     descrs = {oid[-1]: val.prettyPrint() for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
     oper_raw = await _walk_column(engine, auth, transport, context, IF_OPER_STATUS_BASE)
     admin_raw = {oid[-1]: val for oid, val in await _walk_column(engine, auth, transport, context, IF_ADMIN_STATUS_BASE)}
     speed_raw = {oid[-1]: val for oid, val in await _walk_column(engine, auth, transport, context, IF_SPEED_BASE)}
     in_err_raw = {oid[-1]: val for oid, val in await _walk_column(engine, auth, transport, context, IF_IN_ERRORS_BASE)}
     out_err_raw = {oid[-1]: val for oid, val in await _walk_column(engine, auth, transport, context, IF_OUT_ERRORS_BASE)}
+    in_disc_raw = {oid[-1]: val for oid, val in await _walk_column(engine, auth, transport, context, IF_IN_DISCARDS_BASE)}
+    out_disc_raw = {oid[-1]: val for oid, val in await _walk_column(engine, auth, transport, context, IF_OUT_DISCARDS_BASE)}
 
     in_rates: dict[int, float | None] = {}
     out_rates: dict[int, float | None] = {}
@@ -417,6 +621,11 @@ async def _fetch_interface_table(
             if idx in raw_map:
                 with contextlib.suppress(ValueError, TypeError):
                     errors += max(0, int(raw_map[idx]))
+        discards = 0
+        for raw_map in (in_disc_raw, out_disc_raw):
+            if idx in raw_map:
+                with contextlib.suppress(ValueError, TypeError):
+                    discards += max(0, int(raw_map[idx]))
         interfaces.append({
             "index": idx,
             "name": descrs.get(idx, f"if-{idx}"),
@@ -427,6 +636,7 @@ async def _fetch_interface_table(
             "in_mbps": in_rates.get(idx),
             "out_mbps": out_rates.get(idx),
             "errors": errors,
+            "discards": discards,
         })
     return interfaces
 
@@ -508,6 +718,7 @@ async def _check_async(
                 metrics["ports_up"] = sum(1 for s in statuses if s == 1)
                 metrics["ports_down"] = sum(1 for s in statuses if s == 2)
 
+            descrs: dict[int, str] = {}
             wanted_ports = parse_critical_ports(critical_ports)
             if wanted_ports:
                 descrs = {oid[-1]: val.prettyPrint() for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
@@ -517,7 +728,35 @@ async def _check_async(
                     metrics["critical_ports_down"] = down_ports
                     detail_parts.append(f"关键口异常：{'、'.join(down_ports)}")
 
-            # Collect switch-level CPU/Mem/Temp via vendor OID profile when matched.
+            # Collect port error/discard delta rates on real SNMP agents (full 4-OID response).
+            if len(var_binds) >= 4 and oper_by_idx:
+                in_err_map = {oid[-1]: int(v) for oid, v in await _walk_column(engine, auth, transport, context, IF_IN_ERRORS_BASE) if str(v).isdigit()}
+                out_err_map = {oid[-1]: int(v) for oid, v in await _walk_column(engine, auth, transport, context, IF_OUT_ERRORS_BASE) if str(v).isdigit()}
+                in_disc_map = {oid[-1]: int(v) for oid, v in await _walk_column(engine, auth, transport, context, IF_IN_DISCARDS_BASE) if str(v).isdigit()}
+                out_disc_map = {oid[-1]: int(v) for oid, v in await _walk_column(engine, auth, transport, context, IF_OUT_DISCARDS_BASE) if str(v).isdigit()}
+                curr_counters = {
+                    idx: (in_err_map.get(idx, 0), out_err_map.get(idx, 0), in_disc_map.get(idx, 0), out_disc_map.get(idx, 0))
+                    for idx in oper_by_idx
+                }
+                now_mono = time.monotonic()
+                cache_key = (address, port)
+                with _PORT_COUNTER_LOCK:
+                    prev_entry = _PORT_COUNTER_CACHE.get(cache_key)
+                    _PORT_COUNTER_CACHE[cache_key] = (now_mono, curr_counters)
+                if prev_entry is not None:
+                    prev_ts, prev_counters = prev_entry
+                    if not descrs and any(curr_counters.get(i) != prev_counters.get(i) for i in curr_counters):
+                        descrs = {oid[-1]: val.prettyPrint() for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
+                    delta_info = compute_port_error_deltas(prev_counters, curr_counters, now_mono - prev_ts, descrs)
+                    metrics["port_errors_delta"] = delta_info["errors_delta"]
+                    metrics["port_discards_delta"] = delta_info["discards_delta"]
+                    if delta_info["hotspots"]:
+                        metrics["port_error_hotspots"] = delta_info["hotspots"]
+                        total_bad = delta_info["errors_delta"] + delta_info["discards_delta"]
+                        if total_bad > 0:
+                            detail_parts.append(f"错/丢包 +{total_bad}")
+
+            # Collect switch-level CPU/Mem/Temp, fan/PSU hardware status, and optical DDM via vendor profile.
             if profile["id"] != "generic":
                 sw_cpu = await _fetch_vendor_metric(engine, auth, transport, context, profile["cpu_oids"], min_val=0, max_val=100)
                 sw_mem = await _fetch_vendor_metric(engine, auth, transport, context, profile["mem_oids"], min_val=0, max_val=100)
@@ -532,6 +771,16 @@ async def _check_async(
                     metrics["temp"] = sw_temp
                     detail_parts.append(f"温度 {sw_temp:.0f}℃")
 
+                hw_ddm = await _fetch_hardware_and_ddm(engine, auth, transport, context, profile, descrs_by_idx=descrs)
+                if hw_ddm["hardware_issues"]:
+                    metrics["hardware_issues"] = hw_ddm["hardware_issues"]
+                    detail_parts.append(f"硬件异常({len(hw_ddm['hardware_issues'])})")
+                if hw_ddm["ddm"]["min_rx_dbm"] is not None:
+                    metrics["min_rx_dbm"] = hw_ddm["ddm"]["min_rx_dbm"]
+                if hw_ddm["ddm"]["low_optical_ports"]:
+                    metrics["low_optical_ports"] = hw_ddm["ddm"]["low_optical_ports"]
+                    detail_parts.append(f"低光功率 {hw_ddm['ddm']['min_rx_dbm']:.1f}dBm")
+
         elif device_role == "server":
             cpu_percent = await _fetch_cpu_percent(engine, auth, transport, context)
             mem_percent = await _fetch_memory_percent(engine, auth, transport, context)
@@ -544,6 +793,11 @@ async def _check_async(
             if max_disk is not None:
                 metrics["disk"] = round(max_disk, 1)
             detail_parts.append(_format_host_resources(cpu_percent, mem_percent, max_disk))
+            if profile["id"] != "generic" and profile.get("category") in ("bmc", "custom"):
+                hw_ddm = await _fetch_hardware_and_ddm(engine, auth, transport, context, profile)
+                if hw_ddm["hardware_issues"]:
+                    metrics["hardware_issues"] = hw_ddm["hardware_issues"]
+                    detail_parts.append(f"硬件异常({len(hw_ddm['hardware_issues'])})")
 
         return {
             "status": "up",
@@ -623,19 +877,34 @@ async def _inspect_device_async(
             "mem_percent": None,
             "temp_c": None,
             "disks": [],
+            "fan_status": None,
+            "psu_status": None,
+            "hardware_issues": [],
+            "optical_ddm": [],
         }
         if device_role in ("switch", "other"):
             data["interfaces"] = await _fetch_interface_table(engine, auth, transport, context, sample_bandwidth=True)
+            if_name_map = {int(i["index"]): str(i["name"]) for i in data["interfaces"]}
             if profile["id"] != "generic":
                 data["cpu_percent"] = await _fetch_vendor_metric(engine, auth, transport, context, profile["cpu_oids"], min_val=0, max_val=100)
                 data["mem_percent"] = await _fetch_vendor_metric(engine, auth, transport, context, profile["mem_oids"], min_val=0, max_val=100)
                 data["temp_c"] = await _fetch_vendor_metric(engine, auth, transport, context, profile["temp_oids"], min_val=1, max_val=140)
+                hw_ddm = await _fetch_hardware_and_ddm(engine, auth, transport, context, profile, descrs_by_idx=if_name_map)
+                data["fan_status"] = hw_ddm["fan"]
+                data["psu_status"] = hw_ddm["psu"]
+                data["hardware_issues"] = hw_ddm["hardware_issues"]
+                data["optical_ddm"] = hw_ddm["ddm"]["channels"]
         if device_role in ("server", "other"):
             if data["cpu_percent"] is None:
                 data["cpu_percent"] = await _fetch_cpu_percent(engine, auth, transport, context)
             if data["mem_percent"] is None:
                 data["mem_percent"] = await _fetch_memory_percent(engine, auth, transport, context)
             data["disks"] = await _fetch_disks(engine, auth, transport, context)
+            if profile["id"] != "generic" and data["fan_status"] is None and data["psu_status"] is None:
+                hw_ddm = await _fetch_hardware_and_ddm(engine, auth, transport, context, profile)
+                data["fan_status"] = hw_ddm["fan"]
+                data["psu_status"] = hw_ddm["psu"]
+                data["hardware_issues"] = hw_ddm["hardware_issues"]
         return data
     except Exception as error:
         return {"ok": False, "error_msg": _redact(str(error), *secrets)}
@@ -1059,3 +1328,94 @@ def discover_lldp_links(
                 results[name] = res
 
     return match_lldp_suggestions(targets, results), len(snmp_targets)
+
+
+async def _probe_oid_profile_async(
+    address: str,
+    profile: dict[str, Any],
+    *,
+    port: int = 161,
+    version: str = "v2c",
+    community: str = "public",
+    timeout: float = 3.0,
+    v3_user: str = "",
+    v3_auth_proto: str = "SHA",
+    v3_auth_key: str = "",
+    v3_priv_proto: str = "AES",
+    v3_priv_key: str = "",
+) -> dict[str, Any]:
+    """Live-test a custom OID profile against an SNMP device and report each metric reading."""
+    secrets = (community, v3_auth_key, v3_priv_key)
+    with _safe_engine_construction():
+        engine = SnmpEngine()
+    try:
+        auth = build_snmp_auth(
+            version=version, community=community,
+            v3_user=v3_user, v3_auth_proto=v3_auth_proto, v3_auth_key=v3_auth_key,
+            v3_priv_proto=v3_priv_proto, v3_priv_key=v3_priv_key,
+        )
+        transport = UdpTransportTarget((address, port), timeout=timeout, retries=1)
+        context = ContextData()
+        err_ind, err_stat, _idx, var_binds = await getCmd(
+            engine, auth, transport, context,
+            ObjectType(ObjectIdentity(SYS_DESCR_OID)),
+            ObjectType(ObjectIdentity(SYS_NAME_OID)),
+            ObjectType(ObjectIdentity(SYS_OBJECT_ID_OID)),
+            lookupMib=False,
+        )
+        if err_ind:
+            return {"ok": False, "error": _redact(str(err_ind), *secrets)}
+        if err_stat:
+            return {"ok": False, "error": _redact(err_stat.prettyPrint(), *secrets)}
+        sys_descr = var_binds[0][1].prettyPrint() if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
+        sys_name = var_binds[1][1].prettyPrint() if len(var_binds) > 1 and not isinstance(var_binds[1][1], _END_MARKERS) else ""
+        sys_oid = var_binds[2][1].prettyPrint() if len(var_binds) > 2 and not isinstance(var_binds[2][1], _END_MARKERS) else ""
+
+        cpu = await _fetch_vendor_metric(engine, auth, transport, context, tuple(profile.get("cpu_oids", ())), min_val=0, max_val=100)
+        mem = await _fetch_vendor_metric(engine, auth, transport, context, tuple(profile.get("mem_oids", ())), min_val=0, max_val=100)
+        temp = await _fetch_vendor_metric(engine, auth, transport, context, tuple(profile.get("temp_oids", ())), min_val=1, max_val=140)
+        hw_ddm = await _fetch_hardware_and_ddm(engine, auth, transport, context, profile)
+        return {
+            "ok": True,
+            "sys_name": sys_name,
+            "sys_descr": sys_descr,
+            "sys_object_id": sys_oid,
+            "cpu": cpu,
+            "mem": mem,
+            "temp": temp,
+            "fan": hw_ddm["fan"],
+            "psu": hw_ddm["psu"],
+            "ddm_count": len(hw_ddm["ddm"]["channels"]),
+            "min_rx_dbm": hw_ddm["ddm"]["min_rx_dbm"],
+        }
+    except Exception as error:
+        return {"ok": False, "error": _redact(str(error), *secrets)}
+    finally:
+        engine.closeDispatcher()
+
+
+def probe_oid_profile(
+    address: str,
+    profile: dict[str, Any],
+    *,
+    port: int = 161,
+    version: str = "v2c",
+    community: str = "public",
+    timeout: float = 3.0,
+    v3_user: str = "",
+    v3_auth_proto: str = "SHA",
+    v3_auth_key: str = "",
+    v3_priv_proto: str = "AES",
+    v3_priv_key: str = "",
+) -> dict[str, Any]:
+    """Synchronously test a custom OID profile against one live SNMP device."""
+    try:
+        return asyncio.run(
+            _probe_oid_profile_async(
+                address, profile, port=port, version=version, community=community, timeout=timeout,
+                v3_user=v3_user, v3_auth_proto=v3_auth_proto, v3_auth_key=v3_auth_key,
+                v3_priv_proto=v3_priv_proto, v3_priv_key=v3_priv_key,
+            )
+        )
+    except Exception as error:  # pragma: no cover
+        return {"ok": False, "error": _redact(str(error), community, v3_auth_key, v3_priv_key)}

@@ -35,7 +35,9 @@ from app.gui.config_dialog import (
 from app.gui.dashboard import DashboardPanel, inspection_footer_state
 from app.gui.device_detail_dialog import DeviceDetailDialog
 from app.gui.diagnostics_dialogs import NetworkDiagDialog, TargetHistoryDialog
+from app.gui.locator_dialog import EndpointLocatorDialog
 from app.gui.monitor_wall import MonitorWallPanel
+from app.gui.oid_profile_dialog import CustomOidProfileDialog
 from app.gui.ops_dialogs import BaselineCompareDialog, OpsReportDialog
 from app.gui.port_test_dialog import PortTestDialog
 from app.gui.snmp_dialogs import SnmpDetailDialog, SnmpDiscoveryDialog
@@ -200,6 +202,8 @@ class MainWindow:
         tools_menu = tk.Menu(menu, tearoff=False, **menu_options)
         tools_menu.add_command(label="网络拓扑图", command=self.show_topology)
         tools_menu.add_command(label="LLDP 拓扑邻居发现...", command=self.open_lldp_discovery)
+        tools_menu.add_command(label="IP / MAC 终端定位...", command=self.open_endpoint_locator)
+        tools_menu.add_command(label="自定义 SNMP OID 模板...", command=self.open_custom_oid_profiles)
         tools_menu.add_separator()
         tools_menu.add_command(label="变更割接 · 基线快照对比...", command=self.open_baseline_compare)
         tools_menu.add_command(label="网段 SNMP 自动发现...", command=self.open_snmp_discovery)
@@ -771,6 +775,22 @@ class MainWindow:
                 messagebox.showinfo("提示", "未应用新连线（可能形成环路或目标不存在）。", parent=self.root)
 
         LldpDiscoveryDialog(self.root, self.targets, on_apply=on_apply)
+
+    def open_endpoint_locator(self, initial_query: str = "") -> None:
+        EndpointLocatorDialog(
+            self.root,
+            self.targets,
+            on_open_switch=self._open_target_detail_by_name,
+            initial_query=initial_query,
+        )
+
+    def open_custom_oid_profiles(self) -> None:
+        profiles_path = (
+            self.config_manager.custom_oid_profiles_path
+            if self.config_manager is not None
+            else ConfigManager().custom_oid_profiles_path
+        )
+        CustomOidProfileDialog(self.root, profiles_path, targets=self.targets)
 
     def _filter_targets_by_status(self, state: str | None, nav_key: str = "targets") -> None:
         self._filter_state = state

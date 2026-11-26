@@ -88,6 +88,44 @@ def evaluate_performance_warnings(
         if isinstance(down_ports, list) and down_ports:
             warnings.append(f"关键端口断开：{'、'.join(str(p) for p in down_ports)}")
 
+        if bool(settings.get("snmp_hardware_alert_enabled", True)):
+            hw_issues = metrics.get("hardware_issues")
+            if isinstance(hw_issues, list) and hw_issues:
+                warnings.append(f"硬件故障：{'；'.join(str(x) for x in hw_issues[:4])}")
+
+        err_limit = max(0, int(settings.get("snmp_port_error_threshold", 10) or 0))
+        hotspots = metrics.get("port_error_hotspots")
+        if err_limit > 0 and isinstance(hotspots, list):
+            breached = [
+                f"{item.get('port', '-')}(+{int(item.get('delta', 0))})"
+                for item in hotspots
+                if isinstance(item, dict) and int(item.get("delta", 0)) >= err_limit
+            ]
+            if breached:
+                warnings.append(f"端口错包/丢包异常：{'、'.join(breached[:4])}")
+
+        try:
+            ddm_limit = float(settings.get("snmp_ddm_low_rx_dbm", -20.0))
+        except (TypeError, ValueError):
+            ddm_limit = -20.0
+        if ddm_limit < 0:
+            low_optics = metrics.get("low_optical_ports")
+            if isinstance(low_optics, list) and low_optics:
+                labels = [
+                    f"{item.get('name', '-')}({float(item.get('rx_dbm', 0)):.1f}dBm)"
+                    for item in low_optics
+                    if isinstance(item, dict) and item.get("rx_dbm") is not None and float(item["rx_dbm"]) <= ddm_limit
+                ]
+                if labels:
+                    warnings.append(f"光模块收光功率过低（≤{ddm_limit:.0f}dBm）：{'、'.join(labels[:4])}")
+            elif metrics.get("min_rx_dbm") is not None:
+                try:
+                    min_rx = float(metrics["min_rx_dbm"])
+                    if min_rx <= ddm_limit:
+                        warnings.append(f"光模块收光功率过低：最低 {min_rx:.1f} dBm（阈值 {ddm_limit:.0f} dBm）")
+                except (TypeError, ValueError):
+                    pass
+
     tls_warn_days = max(0, int(settings.get("tls_expiry_warn_days", 30) or 0))
     days_left = result.get("tls_days_left")
     if tls_warn_days > 0 and days_left is not None:

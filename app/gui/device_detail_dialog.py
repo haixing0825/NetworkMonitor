@@ -192,11 +192,11 @@ class DeviceDetailDialog(tk.Toplevel):
         ttk.Button(if_hint, text="切换关键端口", command=self._toggle_selected_critical_port, style="Secondary.TButton").pack(side=tk.RIGHT)
 
         self.if_tree = ttk.Treeview(
-            if_tab, columns=("crit", "index", "name", "speed", "oper", "in_rate", "out_rate", "errors"), show="headings",
+            if_tab, columns=("crit", "index", "name", "speed", "oper", "in_rate", "out_rate", "errors", "discards"), show="headings",
         )
         for key, title, width in (
-            ("crit", "关键口", 58), ("index", "索引", 46), ("name", "端口名称", 200), ("speed", "速率", 64),
-            ("oper", "状态", 68), ("in_rate", "入带宽", 82), ("out_rate", "出带宽", 82), ("errors", "错包", 64),
+            ("crit", "关键口", 54), ("index", "索引", 44), ("name", "端口名称", 190), ("speed", "速率", 60),
+            ("oper", "状态", 62), ("in_rate", "入带宽", 76), ("out_rate", "出带宽", 76), ("errors", "错包", 58), ("discards", "丢包", 58),
         ):
             self.if_tree.heading(key, text=title)
             self.if_tree.column(key, width=width, anchor=tk.CENTER if key != "name" else tk.W)
@@ -206,8 +206,30 @@ class DeviceDetailDialog(tk.Toplevel):
         if_sb.grid(row=1, column=1, sticky="ns")
         self.if_tree.tag_configure("up", foreground="#16854B")
         self.if_tree.tag_configure("down", foreground="#68778C")
+        self.if_tree.tag_configure("warn", foreground="#D97706")
         self.if_tree.tag_configure("crit_down", foreground="#D14343")
-        sub_nb.add(if_tab, text="网络端口（带宽 / 关键口）")
+        sub_nb.add(if_tab, text="网络端口（带宽 / 错丢包）")
+
+        hw_tab = ttk.Frame(sub_nb, padding=6)
+        hw_tab.columnconfigure(0, weight=1)
+        hw_tab.rowconfigure(1, weight=1)
+        self.hw_summary_var = tk.StringVar(value="风扇 / 电源 / 光模块 DDM：等待采集")
+        ttk.Label(hw_tab, textvariable=self.hw_summary_var, font=("Microsoft YaHei UI", 9, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 6),
+        )
+        self.ddm_tree = ttk.Treeview(hw_tab, columns=("port", "rx", "tx", "state"), show="headings")
+        for key, title, width in (
+            ("port", "光模块 / 接口", 240), ("rx", "收光功率 (dBm)", 130), ("tx", "发光功率 (dBm)", 130), ("state", "光衰状态", 120),
+        ):
+            self.ddm_tree.heading(key, text=title)
+            self.ddm_tree.column(key, width=width, anchor=tk.CENTER if key != "port" else tk.W)
+        ddm_sb = ttk.Scrollbar(hw_tab, orient=tk.VERTICAL, command=self.ddm_tree.yview)
+        self.ddm_tree.configure(yscrollcommand=ddm_sb.set)
+        self.ddm_tree.grid(row=1, column=0, sticky="nsew")
+        ddm_sb.grid(row=1, column=1, sticky="ns")
+        self.ddm_tree.tag_configure("ok", foreground="#16854B")
+        self.ddm_tree.tag_configure("low", foreground="#D14343")
+        sub_nb.add(hw_tab, text="硬件健康与光模块 DDM")
 
         disk_tab = ttk.Frame(sub_nb, padding=6)
         disk_tab.columnconfigure(0, weight=1)
@@ -417,6 +439,32 @@ class DeviceDetailDialog(tk.Toplevel):
         self._interfaces = list(data.get("interfaces", []))
         self._render_interface_rows()
 
+        fan = data.get("fan_status")
+        psu = data.get("psu_status")
+        hw_parts: list[str] = []
+        if fan:
+            hw_parts.append(f"风扇：{fan['ok']}/{fan['total']} 正常" + (f"（异常 {fan['fault_count']}）" if fan["fault_count"] else ""))
+        else:
+            hw_parts.append("风扇：设备未上报")
+        if psu:
+            hw_parts.append(f"电源：{psu['ok']}/{psu['total']} 正常" + (f"（异常 {psu['fault_count']}）" if psu["fault_count"] else ""))
+        else:
+            hw_parts.append("电源：设备未上报")
+        ddm_channels = list(data.get("optical_ddm", []))
+        hw_parts.append(f"光模块 DDM：{len(ddm_channels)} 个通道" if ddm_channels else "光模块 DDM：无数据/不支持")
+        self.hw_summary_var.set(" · ".join(hw_parts))
+
+        self.ddm_tree.delete(*self.ddm_tree.get_children())
+        for ch in ddm_channels:
+            rx_s = "-" if ch.get("rx_dbm") is None else f"{float(ch['rx_dbm']):.2f}"
+            tx_s = "-" if ch.get("tx_dbm") is None else f"{float(ch['tx_dbm']):.2f}"
+            is_low = bool(ch.get("low_rx"))
+            self.ddm_tree.insert(
+                "", tk.END,
+                values=(ch["name"], rx_s, tx_s, "⚠ 低光功率" if is_low else "正常"),
+                tags=("low" if is_low else "ok",),
+            )
+
         self.disk_tree.delete(*self.disk_tree.get_children())
         for disk in data.get("disks", []):
             self.disk_tree.insert("", tk.END, values=(
@@ -435,9 +483,16 @@ class DeviceDetailDialog(tk.Toplevel):
             in_r = "-" if iface.get("in_mbps") is None else f"{iface['in_mbps']:.2f}M"
             out_r = "-" if iface.get("out_mbps") is None else f"{iface['out_mbps']:.2f}M"
             oper_up = iface.get("oper_code") == 1
-            tag = "crit_down" if (is_crit and not oper_up) else ("up" if oper_up else "down")
+            errs = int(iface.get("errors", 0) or 0)
+            discs = int(iface.get("discards", 0) or 0)
+            if is_crit and not oper_up:
+                tag = "crit_down"
+            elif oper_up and (errs > 0 or discs > 0):
+                tag = "warn"
+            else:
+                tag = "up" if oper_up else "down"
             self.if_tree.insert("", tk.END, iid=name, values=(
-                "★" if is_crit else "", iface["index"], name, iface["speed"], iface["oper_status"], in_r, out_r, iface.get("errors", 0),
+                "★" if is_crit else "", iface["index"], name, iface["speed"], iface["oper_status"], in_r, out_r, errs, discs,
             ), tags=(tag,))
 
     def _toggle_selected_critical_port(self) -> None:
