@@ -184,6 +184,44 @@ class DailyReportSendTests(unittest.TestCase):
         submitted = [call.args[0] for call in engine._executor.submit.call_args_list]
         self.assertEqual(submitted, [engine._run_scheduled_config_backup, engine._send_daily_report])
 
+    def _run_report_checks(self, times: list[datetime]) -> None:
+        from concurrent.futures import Future
+
+        class _SyncExecutor:
+            def submit(self, fn, *args, **kwargs):  # run inline, like a finished future
+                future: Future = Future()
+                future.set_result(fn(*args, **kwargs))
+                return future
+
+        self.engine._executor = _SyncExecutor()
+        for moment in times:
+            self.engine._check_daily_report_due(now=moment)
+
+    def test_failed_report_is_retried_after_backoff_up_to_the_daily_cap(self) -> None:
+        # Regression: one webhook failure suppressed the report for the rest
+        # of the day.
+        from app.core.monitor import REPORT_MAX_ATTEMPTS_PER_DAY
+
+        self.notifier.succeed = False
+        self.engine._init_daily_report_state(now=datetime(2026, 12, 1, 7, 0))
+        day = [datetime(2026, 12, 1, 8, m) for m in (0, 5, 10, 15, 20, 30, 59)]
+        self._run_report_checks(day)
+        # 08:00 fails, 08:05 waits, 08:10 and 08:20 retry, then the cap holds.
+        self.assertEqual(len(self.notifier.messages), REPORT_MAX_ATTEMPTS_PER_DAY)
+        self.assertNotIn(LAST_REPORT_DATE_KEY, self.database.load_app_state())
+
+        # The cap is per day: tomorrow's report is attempted normally.
+        self._run_report_checks([datetime(2026, 12, 2, 8, 0)])
+        self.assertEqual(len(self.notifier.messages), REPORT_MAX_ATTEMPTS_PER_DAY + 1)
+
+    def test_retry_stops_once_a_report_is_delivered(self) -> None:
+        self.notifier.succeed = False
+        self.engine._init_daily_report_state(now=datetime(2026, 12, 1, 7, 0))
+        self._run_report_checks([datetime(2026, 12, 1, 8, 0)])
+        self.notifier.succeed = True
+        self._run_report_checks([datetime(2026, 12, 1, 8, 10), datetime(2026, 12, 1, 8, 20), datetime(2026, 12, 1, 9, 0)])
+        self.assertEqual(len(self.notifier.messages), 2)
+
     def test_early_boot_leaves_both_jobs_due_later_today(self) -> None:
         now = datetime(2026, 11, 30, 1, 0, 0)
         self.settings["config_backup_time"] = "02:30"

@@ -6,7 +6,7 @@ import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
 from app.core import http_check, ping_check, snmp_check, tcp_check
@@ -27,6 +27,8 @@ LAST_REPORT_DATE_KEY = "last_daily_report_date"
 LAST_BACKUP_DATE_KEY = "last_config_backup_date"
 WAKE_JUMP_THRESHOLD_SECONDS = 30.0
 WAKE_GRACE_SECONDS = 20.0
+REPORT_RETRY_DELAY_SECONDS = 10 * 60
+REPORT_MAX_ATTEMPTS_PER_DAY = 3
 
 
 def detect_sleep_resume(prev_wall: float, curr_wall: float, threshold: float = WAKE_JUMP_THRESHOLD_SECONDS) -> bool:
@@ -114,6 +116,11 @@ class MonitorEngine:
         self._backup_suppressed_today: bool = False
         self._backup_suppressed_on: date | None = None
         self._next_report_check: float = 0.0
+        # Same-day retry bookkeeping for a daily report whose webhook failed.
+        self._report_attempts: int = 0
+        self._report_attempts_on: date | None = None
+        self._report_claimed_at: datetime | None = None
+        self._report_retry_at: datetime | None = None
         # A bounded pool keeps slow HTTP checks from delaying unrelated targets.
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor-check")
 
@@ -422,8 +429,20 @@ class MonitorEngine:
                 self.logger.info("每日巡检报告已发送（%s）", today_iso)
             else:
                 self.logger.warning("每日巡检报告发送失败（未配置 Webhook 或企业微信返回失败）")
+                self._schedule_report_retry()
         except Exception:
             self.logger.exception("生成或发送每日巡检报告失败")
+            self._schedule_report_retry()
+
+    def _schedule_report_retry(self) -> None:
+        """Re-open today's report window after a failed send, up to the daily cap."""
+        claimed = self._report_claimed_at or datetime.now()
+        if self._report_attempts >= REPORT_MAX_ATTEMPTS_PER_DAY:
+            self.logger.error("每日巡检报告今日已失败 %d 次，不再重试", self._report_attempts)
+            return
+        self._report_retry_at = claimed + timedelta(seconds=REPORT_RETRY_DELAY_SECONDS)
+        self._report_suppressed_today = False
+        self.logger.info("每日巡检报告将于 %s 重试", self._report_retry_at.strftime("%H:%M"))
 
     def _check_daily_report_due(self, now: datetime | None = None) -> None:
         """Evaluate the daily report trigger; resets suppression across midnight."""
@@ -434,6 +453,10 @@ class MonitorEngine:
         # suppression immediately, back-filling the report at every startup.)
         if self._report_suppressed_today and self._report_suppressed_on != wall_now.date():
             self._report_suppressed_today = False
+        if self._report_attempts_on != wall_now.date():
+            self._report_attempts, self._report_attempts_on, self._report_retry_at = 0, wall_now.date(), None
+        if self._report_retry_at is not None and wall_now < self._report_retry_at:
+            return
         if should_send_daily_report(
             wall_now,
             str(settings.get("daily_report_time", "08:00")),
@@ -446,6 +469,9 @@ class MonitorEngine:
             # after a successful send.
             self._report_suppressed_today = True
             self._report_suppressed_on = wall_now.date()
+            self._report_attempts += 1
+            self._report_claimed_at = wall_now
+            self._report_retry_at = None
             self._executor.submit(self._send_daily_report)
 
     def _run_scheduled_config_backup(self) -> None:
