@@ -1,6 +1,7 @@
 """Strictly read-only SSH switch configuration backup, change-only archiving, and visual Diff."""
 from __future__ import annotations
 
+import base64
 import difflib
 import hashlib
 import json
@@ -8,6 +9,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -267,20 +269,125 @@ def diff_config_snapshots(
     return items
 
 
+KNOWN_HOSTS_FILENAME = "ssh_known_hosts"
+_KNOWN_HOSTS_LOCK = threading.Lock()
+
+
+def known_hosts_path(config_dir: Path) -> Path:
+    """Location of the app's own SSH known_hosts file (next to the credentials)."""
+    return Path(config_dir) / KNOWN_HOSTS_FILENAME
+
+
+def host_key_entry_name(address: str, port: int = 22) -> str:
+    """Return the known_hosts host field paramiko uses for this address and port."""
+    host = str(address).strip()
+    return host if int(port) == 22 else f"[{host}]:{int(port)}"
+
+
+def host_key_fingerprint(key: Any) -> str:
+    """OpenSSH-style SHA256 fingerprint, e.g. 'SHA256:abc...' (no padding)."""
+    digest = hashlib.sha256(key.asbytes()).digest()
+    return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _load_host_keys(path: Path) -> Any:
+    import paramiko
+
+    keys = paramiko.HostKeys()
+    if path.exists():
+        try:
+            keys.load(str(path))
+        except (OSError, ValueError) as error:
+            # A corrupt file must not silently downgrade to "trust anything":
+            # surface it so the caller refuses to connect.
+            raise RuntimeError(f"无法读取 SSH 主机密钥信任文件 {path}：{error}") from error
+    return keys
+
+
+def _save_host_keys_atomic(keys: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".known_hosts.", suffix=".tmp", dir=str(path.parent))
+    os.close(fd)
+    try:
+        keys.save(tmp_name)
+        if os.name != "nt":
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _remember_host_key(path: Path, hostname: str, key: Any) -> None:
+    """Persist a first-seen host key; re-read under a lock so parallel workers merge."""
+    with _KNOWN_HOSTS_LOCK:
+        keys = _load_host_keys(path)
+        keys.add(hostname, key.get_name(), key)
+        _save_host_keys_atomic(keys, path)
+
+
+def forget_host_key(config_dir: Path, address: str, port: int = 22) -> bool:
+    """Drop the trusted key for one device so the next backup re-learns it.
+
+    Used after a switch is legitimately replaced or its SSH keys regenerated.
+    Returns True if an entry was removed.
+    """
+    path = known_hosts_path(config_dir)
+    name = host_key_entry_name(address, port)
+    with _KNOWN_HOSTS_LOCK:
+        if not path.exists():
+            return False
+        keys = _load_host_keys(path)
+        if name not in keys:
+            return False
+        del keys[name]
+        _save_host_keys_atomic(keys, path)
+        return True
+
+
+def _trust_on_first_use_policy(path: Path, learned: list[str]) -> Any:
+    """Build a paramiko policy that records unknown host keys (TOFU).
+
+    Paramiko only consults the policy for hosts absent from the client's host
+    keys; a *changed* key for a known host raises BadHostKeyException before
+    any authentication, so the password is never sent to an impostor.
+    """
+    import paramiko
+
+    class _TrustOnFirstUse(paramiko.MissingHostKeyPolicy):
+        def missing_host_key(self, client: Any, hostname: str, key: Any) -> None:
+            _remember_host_key(path, hostname, key)
+            client.get_host_keys().add(hostname, key.get_name(), key)
+            fingerprint = host_key_fingerprint(key)
+            learned.append(fingerprint)
+            _logger.warning("首次连接 %s，已记录其 SSH 主机密钥（%s %s），请与设备上的指纹核对", hostname, key.get_name(), fingerprint)
+
+    return _TrustOnFirstUse()
+
+
 def _enable_legacy_ssh_algorithms() -> None:
     """Allow legacy switch KEX/cipher/hostkey algorithms in paramiko when needed."""
     try:
         import paramiko
 
         transport = paramiko.Transport
-        for attr, legacy_items in (
-            ("_preferred_kex", ("diffie-hellman-group14-sha1", "diffie-hellman-group-exchange-sha1", "diffie-hellman-group1-sha1")),
-            ("_preferred_keys", ("ssh-rsa",)),
-            ("_preferred_ciphers", ("aes128-cbc", "aes256-cbc", "3des-cbc")),
+        for attr, info_attr, legacy_items in (
+            ("_preferred_kex", "_kex_info", ("diffie-hellman-group14-sha1", "diffie-hellman-group-exchange-sha1", "diffie-hellman-group1-sha1")),
+            ("_preferred_keys", "_key_info", ("ssh-rsa",)),
+            ("_preferred_ciphers", "_cipher_info", ("aes128-cbc", "aes256-cbc", "3des-cbc")),
         ):
             current = getattr(transport, attr, None)
+            supported = getattr(transport, info_attr, {})
             if isinstance(current, tuple):
-                merged = tuple(dict.fromkeys([*current, *legacy_items]))
+                # Only advertise algorithms this paramiko still implements:
+                # newer releases dropped the SHA1 KEX / ssh-rsa entries, and
+                # negotiating an advertised-but-unimplemented one raises
+                # KeyError mid-handshake (and breaks server-mode transports).
+                usable = [item for item in legacy_items if item in supported]
+                merged = tuple(dict.fromkeys([*current, *usable]))
                 setattr(transport, attr, merged)
     except Exception:
         pass
@@ -294,8 +401,14 @@ def fetch_switch_config_ssh(
     port: int = 22,
     vendor: str = "huawei",
     timeout: float = 15.0,
+    known_hosts: Path,
 ) -> dict[str, Any]:
-    """Connect over SSH using paramiko and execute strictly read-only running-config pull."""
+    """Connect over SSH using paramiko and execute strictly read-only running-config pull.
+
+    The server's host key is verified against ``known_hosts`` (trust on first
+    use): an unknown device is recorded, a changed key is refused before the
+    password is sent.
+    """
     spec = VENDOR_BACKUP_COMMANDS.get(vendor, VENDOR_BACKUP_COMMANDS["huawei"])
     paging_cmd = str(spec["paging"])
     fetch_cmd = str(spec["command"])
@@ -309,7 +422,16 @@ def fetch_switch_config_ssh(
 
     _enable_legacy_ssh_algorithms()
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    learned: list[str] = []
+    try:
+        with _KNOWN_HOSTS_LOCK:
+            trusted = _load_host_keys(known_hosts)
+        for host_name, by_type in trusted.items():
+            for key_type, key in by_type.items():
+                client.get_host_keys().add(host_name, key_type, key)
+    except RuntimeError as error:
+        return {"ok": False, "error": str(error)}
+    client.set_missing_host_key_policy(_trust_on_first_use_policy(known_hosts, learned))
     try:
         client.connect(
             hostname=address,
@@ -348,7 +470,26 @@ def fetch_switch_config_ssh(
         shell.close()
         if not output.strip():
             return {"ok": False, "error": "设备返回配置为空，请检查账号权限或厂商命令模板。"}
-        return {"ok": True, "config_text": output, "vendor": vendor}
+        result: dict[str, Any] = {"ok": True, "config_text": output, "vendor": vendor}
+        if learned:
+            result["new_host_key"] = learned[-1]
+        return result
+    except paramiko.BadHostKeyException as error:
+        # Raised during key exchange, before authentication: no password sent.
+        _logger.error(
+            "%s:%s 的 SSH 主机密钥与已信任的不一致（已信任 %s，本次 %s），已拒绝连接",
+            address, port, host_key_fingerprint(error.expected_key), host_key_fingerprint(error.key),
+        )
+        return {
+            "ok": False,
+            "host_key_changed": True,
+            "error": (
+                "SSH 主机密钥与首次连接时记录的不一致，已拒绝连接且未发送密码。"
+                "可能遭到中间人攻击，也可能是设备已更换或重新生成了密钥。"
+                f"已信任指纹 {host_key_fingerprint(error.expected_key)}，本次指纹 {host_key_fingerprint(error.key)}。"
+                "确认设备变更属实后，请在配置备份窗口选中该设备并点击「重置主机密钥信任」。"
+            ),
+        }
     except Exception as error:
         msg = str(error)
         if password:
@@ -401,9 +542,13 @@ def backup_targets_batch(
             port=cred["port"],
             vendor=vendor,
             timeout=timeout,
+            known_hosts=known_hosts_path(config_dir),
         )
         if not res.get("ok"):
-            return {"name": name, "address": addr, "ok": False, "changed": False, "error": res.get("error", "备份失败")}
+            return {
+                "name": name, "address": addr, "ok": False, "changed": False,
+                "error": res.get("error", "备份失败"), "host_key_changed": bool(res.get("host_key_changed")),
+            }
         saved = save_config_snapshot(
             backup_root,
             name,
@@ -419,6 +564,7 @@ def backup_targets_batch(
             "filename": saved["filename"],
             "lines": saved["lines"],
             "changed_lines": saved.get("changed_lines", 0),
+            "new_host_key": res.get("new_host_key", ""),
         }
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(eligible)), thread_name_prefix="cfg-backup") as pool:
