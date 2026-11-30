@@ -528,19 +528,21 @@ class ReadOnlyWebDashboardServer:
             self._incidents_cache = (now, report)
             return report
 
-    def _login_lockout_remaining(self, client: str) -> float:
-        """Return seconds left in this client's lockout (0 when allowed to try)."""
+    def _reserve_login_attempt(self, client: str) -> float:
+        """Atomically check the lockout and pre-charge one failed attempt.
+
+        Returns the seconds left in an active lockout (the attempt is refused),
+        or 0.0 when the attempt may proceed. Charging the failure *before* the
+        password is verified, in the same critical section as the lockout
+        check, stops concurrent requests from all passing the check and
+        exceeding the cap. A successful login clears the charge.
+        """
         now = time.monotonic()
         with self._lock:
             until = self._login_locked_until.get(client, 0.0)
-            if until <= now:
-                self._login_locked_until.pop(client, None)
-                return 0.0
-            return until - now
-
-    def _record_login_failure(self, client: str) -> None:
-        now = time.monotonic()
-        with self._lock:
+            if until > now:
+                return until - now
+            self._login_locked_until.pop(client, None)
             recent = [t for t in self._login_failures.get(client, []) if now - t < _LOGIN_FAILURE_WINDOW_SECONDS]
             recent.append(now)
             if len(recent) >= _LOGIN_MAX_FAILURES:
@@ -548,6 +550,7 @@ class ReadOnlyWebDashboardServer:
                 self._login_failures.pop(client, None)
             else:
                 self._login_failures[client] = recent
+            return 0.0
 
     def _clear_login_failures(self, client: str) -> None:
         with self._lock:
@@ -731,7 +734,7 @@ class ReadOnlyWebDashboardServer:
                         return
                     raw_body = self.rfile.read(length).decode("utf-8", errors="ignore")
                     client = str(self.client_address[0])
-                    remaining = parent_srv._login_lockout_remaining(client)
+                    remaining = parent_srv._reserve_login_attempt(client)
                     if remaining > 0:
                         page = _render_login_html(f"尝试次数过多，请 {int(remaining // 60) + 1} 分钟后再试。")
                         self._send_bytes(
@@ -747,7 +750,7 @@ class ReadOnlyWebDashboardServer:
                         cookie_val = f"{_SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/"
                         self._redirect("/", {"Set-Cookie": cookie_val})
                     else:
-                        parent_srv._record_login_failure(client)
+                        # The failure was already charged by _reserve_login_attempt.
                         parent_srv._logger.warning("Web大屏登录失败：来自 %s", client)
                         page = _render_login_html("密码或 PIN 不正确，请重试。")
                         self._send_bytes(HTTPStatus.UNAUTHORIZED, page.encode("utf-8"), "text/html; charset=utf-8")

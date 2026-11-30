@@ -147,6 +147,32 @@ class ReadOnlyWebDashboardTests(unittest.TestCase):
         self.assertEqual(locked.status_code, 429)
         self.assertIn("Retry-After", locked.headers)
 
+    def test_concurrent_wrong_pins_cannot_exceed_the_attempt_cap(self) -> None:
+        # Regression: the lockout check and failure accounting were separate
+        # critical sections, so parallel requests all passed the check before
+        # any failure was recorded and bypassed the 5-attempt cap.
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        srv, base = self._start()
+        real_check = srv._check_password
+
+        def slow_check(candidate: str) -> bool:
+            time.sleep(0.3)  # widen the window between check and accounting
+            return real_check(candidate)
+
+        srv._check_password = slow_check  # type: ignore[method-assign]
+
+        def attempt(_i: int) -> int:
+            return requests.post(
+                f"{base}/login", data={"password": "0000"}, allow_redirects=False, timeout=10,
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            codes = list(pool.map(attempt, range(10)))
+        self.assertEqual(codes.count(401), 5, codes)
+        self.assertEqual(codes.count(429), 5, codes)
+
     def test_successful_login_resets_failure_counter(self) -> None:
         _srv, base = self._start()
         for _ in range(4):
