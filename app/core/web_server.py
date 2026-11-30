@@ -472,6 +472,35 @@ setInterval(refreshAll, 10000);
 </html>"""
 
 
+class WebStateHolder:
+    """Thread-safe hand-off of GUI-owned state to the web server threads.
+
+    The Tk main thread publishes copies; HTTP worker threads only read the
+    last published value and never touch MainWindow's live lists/dicts.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] | None = None
+
+    def publish(
+        self, *, targets: list[dict[str, Any]], settings: dict[str, Any],
+        topology_positions: dict[str, dict[str, float]],
+    ) -> None:
+        state = {
+            "targets": [dict(target) for target in targets],
+            "settings": dict(settings),
+            "topology_positions": {key: dict(value) for key, value in topology_positions.items()},
+        }
+        with self._lock:
+            self._state = state
+
+    def read(self) -> dict[str, Any] | None:
+        """Return the last published state (treat as read-only), or None."""
+        with self._lock:
+            return self._state
+
+
 class ReadOnlyWebDashboardServer:
     """Embedded stdlib ThreadingHTTPServer serving strictly read-only monitoring views."""
 
