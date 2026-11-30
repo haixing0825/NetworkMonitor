@@ -108,8 +108,11 @@ class MonitorEngine:
         self._last_inspection_run_id: str | None = None
         self._last_report_date: date | None = None
         self._report_suppressed_today: bool = False
+        # The day a suppression applies to; it lapses when the date changes.
+        self._report_suppressed_on: date | None = None
         self._last_backup_date: date | None = None
         self._backup_suppressed_today: bool = False
+        self._backup_suppressed_on: date | None = None
         self._next_report_check: float = 0.0
         # A bounded pool keeps slow HTTP checks from delaying unrelated targets.
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor-check")
@@ -386,6 +389,8 @@ class MonitorEngine:
         self._last_backup_date, self._backup_suppressed_today = self._restore_daily_job_state(
             state.get(LAST_BACKUP_DATE_KEY, ""), str(settings.get("config_backup_time", "02:30")), now,
         )
+        self._report_suppressed_on = now.date()
+        self._backup_suppressed_on = now.date()
 
     def _send_daily_report(self) -> None:
         """Build and send the daily WeCom report; never raise into the scheduler."""
@@ -409,6 +414,7 @@ class MonitorEngine:
                 today_iso = date.today().isoformat()
                 self._last_report_date = date.today()
                 self._report_suppressed_today = True
+                self._report_suppressed_on = date.today()
                 try:
                     self.database.save_app_state(LAST_REPORT_DATE_KEY, today_iso)
                 except Exception:
@@ -419,12 +425,14 @@ class MonitorEngine:
         except Exception:
             self.logger.exception("生成或发送每日巡检报告失败")
 
-    def _check_daily_report_due(self) -> None:
+    def _check_daily_report_due(self, now: datetime | None = None) -> None:
         """Evaluate the daily report trigger; resets suppression across midnight."""
         settings = self.alert_engine.settings
-        wall_now = datetime.now()
-        # The suppression flag from yesterday must not block today's window.
-        if self._last_report_date != wall_now.date() and self._report_suppressed_today:
+        wall_now = now or datetime.now()
+        # A suppression from an earlier day must not block today's window.
+        # (Comparing against _last_report_date instead cleared the late-boot
+        # suppression immediately, back-filling the report at every startup.)
+        if self._report_suppressed_today and self._report_suppressed_on != wall_now.date():
             self._report_suppressed_today = False
         if should_send_daily_report(
             wall_now,
@@ -437,6 +445,7 @@ class MonitorEngine:
             # submit duplicate report jobs; last_sent_date is only updated
             # after a successful send.
             self._report_suppressed_today = True
+            self._report_suppressed_on = wall_now.date()
             self._executor.submit(self._send_daily_report)
 
     def _run_scheduled_config_backup(self) -> None:
@@ -447,6 +456,7 @@ class MonitorEngine:
             today_iso = date.today().isoformat()
             self._last_backup_date = date.today()
             self._backup_suppressed_today = True
+            self._backup_suppressed_on = date.today()
             try:
                 self.database.save_app_state(LAST_BACKUP_DATE_KEY, today_iso)
             except Exception:
@@ -454,12 +464,12 @@ class MonitorEngine:
         except Exception:
             self.logger.exception("定时交换机配置备份执行失败")
 
-    def _check_config_backup_due(self) -> None:
+    def _check_config_backup_due(self, now: datetime | None = None) -> None:
         if not callable(self._config_backup_callback):
             return
         settings = self.alert_engine.settings
-        wall_now = datetime.now()
-        if self._last_backup_date != wall_now.date() and self._backup_suppressed_today:
+        wall_now = now or datetime.now()
+        if self._backup_suppressed_today and self._backup_suppressed_on != wall_now.date():
             self._backup_suppressed_today = False
         if should_send_daily_report(
             wall_now,
@@ -469,6 +479,7 @@ class MonitorEngine:
             bool(settings.get("config_backup_enabled", False)),
         ):
             self._backup_suppressed_today = True
+            self._backup_suppressed_on = wall_now.date()
             self._executor.submit(self._run_scheduled_config_backup)
 
     def _check_target(self, task_target: dict[str, Any], stop_event: threading.Event | None) -> None:
