@@ -10,6 +10,7 @@ from pathlib import Path
 
 from app.core.alert import AlertEngine
 from app.core.monitor import (
+    LAST_BACKUP_DATE_KEY,
     LAST_REPORT_DATE_KEY,
     MonitorEngine,
     _parse_report_time,
@@ -126,6 +127,71 @@ class DailyReportSendTests(unittest.TestCase):
         self.engine._init_daily_report_state()
         self.assertEqual(self.engine._last_report_date, date.today())
         self.assertTrue(self.engine._report_suppressed_today)
+
+    def test_restart_after_report_sent_still_restores_backup_state(self) -> None:
+        # Regression: when today's report was already sent, init returned
+        # early and never restored the backup date, so a restart after the
+        # backup time re-ran the SSH backup of every switch immediately.
+        now = datetime(2026, 11, 30, 9, 0, 0)
+        self.settings["config_backup_time"] = "02:30"
+        self.database.save_app_state(LAST_REPORT_DATE_KEY, now.date().isoformat())
+        self.database.save_app_state(LAST_BACKUP_DATE_KEY, now.date().isoformat())
+
+        self.engine._init_daily_report_state(now=now)
+
+        self.assertEqual(self.engine._last_backup_date, now.date())
+        self.assertTrue(self.engine._backup_suppressed_today)
+
+    def test_late_boot_suppresses_backup_even_when_report_time_is_invalid(self) -> None:
+        now = datetime(2026, 11, 30, 9, 0, 0)
+        self.settings["daily_report_time"] = "not-a-time"
+        self.settings["config_backup_time"] = "02:30"
+
+        self.engine._init_daily_report_state(now=now)
+
+        self.assertFalse(self.engine._report_suppressed_today)
+        self.assertIsNone(self.engine._last_backup_date)
+        self.assertTrue(self.engine._backup_suppressed_today)
+
+    def test_late_boot_does_not_back_fill_report_or_backup_until_tomorrow(self) -> None:
+        # Regression: the midnight-reset check compared against the last
+        # *sent* date, so on a late boot it cleared the suppression at once
+        # and fired the 08:00 report / 02:30 SSH backup on every startup.
+        from unittest.mock import Mock
+
+        self.settings.update({"config_backup_enabled": True, "config_backup_time": "02:30"})
+        backup = Mock()
+        engine = MonitorEngine(
+            targets=[], database=self.database, alert_engine=self.alert, event_queue=queue.Queue(),
+            logger=logging.getLogger("test"), config_backup_callback=backup,
+        )
+        engine._executor = Mock()
+        boot = datetime(2026, 11, 30, 15, 45, 0)
+        engine._init_daily_report_state(now=boot)
+
+        engine._check_daily_report_due(now=boot)
+        engine._check_config_backup_due(now=boot)
+        engine._check_daily_report_due(now=datetime(2026, 11, 30, 23, 59, 0))
+        engine._check_config_backup_due(now=datetime(2026, 11, 30, 23, 59, 0))
+        engine._executor.submit.assert_not_called()
+
+        # Next day: the suppression lapses and each job fires once at its time.
+        engine._check_config_backup_due(now=datetime(2026, 12, 1, 2, 0, 0))
+        engine._executor.submit.assert_not_called()
+        engine._check_config_backup_due(now=datetime(2026, 12, 1, 2, 31, 0))
+        engine._check_daily_report_due(now=datetime(2026, 12, 1, 8, 0, 30))
+        engine._check_daily_report_due(now=datetime(2026, 12, 1, 8, 1, 0))
+        submitted = [call.args[0] for call in engine._executor.submit.call_args_list]
+        self.assertEqual(submitted, [engine._run_scheduled_config_backup, engine._send_daily_report])
+
+    def test_early_boot_leaves_both_jobs_due_later_today(self) -> None:
+        now = datetime(2026, 11, 30, 1, 0, 0)
+        self.settings["config_backup_time"] = "02:30"
+
+        self.engine._init_daily_report_state(now=now)
+
+        self.assertFalse(self.engine._report_suppressed_today)
+        self.assertFalse(self.engine._backup_suppressed_today)
 
 
 if __name__ == "__main__":

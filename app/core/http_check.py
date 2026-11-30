@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import socket
 import ssl
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -15,6 +16,12 @@ DEFAULT_TIMEOUT_SECONDS = 5.0
 MIN_TIMEOUT_SECONDS = 1.0
 MAX_TIMEOUT_SECONDS = 60.0
 USER_AGENT = "NetworkMonitor/1.0"
+# Certificate expiry only needs day resolution, so the extra TLS handshake
+# that reads it is done at most once per host:port per TLS_PROBE_CACHE_SECONDS
+# instead of on every check (every 60s by default).
+TLS_PROBE_CACHE_SECONDS = 6 * 3600
+_TLS_CACHE_LOCK = threading.Lock()
+_TLS_DAYS_CACHE: dict[tuple[str, int], tuple[float, int]] = {}
 
 
 def _timeout_seconds(value: Any) -> float:
@@ -57,7 +64,10 @@ def probe_tls_days_left(url: str, timeout: float = 3.0) -> int | None:
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         return None
     host = parsed.hostname
-    port = parsed.port or 443
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        return None
     try:
         ctx = ssl.create_default_context()
         with socket.create_connection((host, port), timeout=min(timeout, 3.0)) as sock:
@@ -68,6 +78,28 @@ def probe_tls_days_left(url: str, timeout: float = 3.0) -> int | None:
         return parse_tls_not_after_days(str(cert.get("notAfter") or ""))
     except Exception:
         return None
+
+
+def cached_tls_days_left(url: str, timeout: float = 3.0, *, now: float | None = None) -> int | None:
+    """probe_tls_days_left with a per-host:port cache; failed probes are not cached."""
+    parsed = urlparse(url)
+    try:
+        key = (str(parsed.hostname or "").lower(), int(parsed.port or 443))
+    except ValueError:
+        return None
+    current = time.monotonic() if now is None else now
+    with _TLS_CACHE_LOCK:
+        cached = _TLS_DAYS_CACHE.get(key)
+    if cached is not None:
+        probed_at, days = cached
+        age = current - probed_at
+        if 0 <= age < TLS_PROBE_CACHE_SECONDS:
+            return days - int(age // 86400)
+    days_left = probe_tls_days_left(url, timeout=timeout)
+    if days_left is not None:
+        with _TLS_CACHE_LOCK:
+            _TLS_DAYS_CACHE[key] = (current, days_left)
+    return days_left
 
 
 def check(
@@ -107,7 +139,7 @@ def check(
         if not check_tls:
             detail += "；已忽略 HTTPS 证书校验"
         elif url.lower().startswith("https://"):
-            days_left = probe_tls_days_left(url, timeout=timeout)
+            days_left = cached_tls_days_left(url, timeout=timeout)
             if days_left is not None:
                 detail += f"；证书剩 {days_left} 天"
         result: dict[str, object] = {"status": "up", "latency": latency, "error_msg": "", "detail": detail}

@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import html
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
-from app.utils.database import MonitorDatabase, extract_status_transitions
+from app.utils.database import MonitorDatabase
 from app.version import APP_AUTHOR, APP_COPYRIGHT, APP_NAME, APP_VERSION
 
 BASELINE_STATE_KEY = "maintenance_baseline_json"
@@ -136,21 +136,24 @@ def build_ops_report_data(
     notes_map = database.load_incident_notes() if hasattr(database, "load_incident_notes") else {}
     target_summaries: list[dict[str, Any]] = []
     incidents: list[dict[str, Any]] = []
+    # Full-window SQL aggregates; the previous per-target get_target_history
+    # (limit=5000) silently truncated a 30-day report of a 60s-interval target
+    # to its last ~3.5 days.
+    stats_by_key = database.get_targets_window_stats(targets, hours=hours)
 
     for target in targets:
-        records = database.get_target_history(target, hours=hours, limit=5000)
-        total = len(records)
-        up = sum(1 for r in records if r["status"] == "up")
-        down = sum(1 for r in records if r["status"] == "down")
-        lats = [float(r["latency"]) for r in records if r.get("latency") is not None]
-        avail = round(up / total * 100, 2) if total else None
-        avg_lat = round(sum(lats) / len(lats), 1) if lats else None
         key = MonitorDatabase.target_key(target)
+        stats = stats_by_key.get(key) or {
+            "total": 0, "up": 0, "down": 0, "latency_sum": 0.0, "latency_count": 0, "transitions": [],
+        }
+        total, up, down = stats["total"], stats["up"], stats["down"]
+        avail = round(up / total * 100, 2) if total else None
+        avg_lat = round(stats["latency_sum"] / stats["latency_count"], 1) if stats["latency_count"] else None
 
         # Pair down -> up intervals into structured incident records.
         open_incident: dict[str, Any] | None = None
         outage_count = 0
-        for rec in records:
+        for rec in stats["transitions"]:
             st = rec["status"]
             ts = str(rec.get("check_time", ""))
             if st == "down" and open_incident is None:

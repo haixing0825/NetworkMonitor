@@ -117,6 +117,42 @@ class OpsMonthlyReportTests(unittest.TestCase):
             self.assertIn("核心网管", html_out)
             self.assertIn("光模块松动已重新插拔", html_out)
 
+    def test_ops_report_covers_the_whole_window_beyond_5000_samples(self) -> None:
+        # Regression: a 60s-interval target produces ~43k samples in 30 days,
+        # but the report read only the latest 5000 (~3.5 days).
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = MonitorDatabase(Path(tmp) / "m.db")
+            target = {"name": "汇聚交换机", "address": "10.0.0.2", "check_type": "ping"}
+            now = datetime.now()
+            rows = []
+            for minute in range(10 * 24 * 60, 0, -1):  # 14400 samples over 10 days
+                when = (now - timedelta(minutes=minute)).isoformat(timespec="seconds")
+                # A 30-minute outage nine days ago, far outside the last 5000 samples.
+                down = 9 * 24 * 60 - 30 < minute <= 9 * 24 * 60
+                rows.append(("汇聚交换机", "10.0.0.2", "ping", "down" if down else "up",
+                             None if down else 2.0, "超时" if down else "", when))
+            connection = sqlite3.connect(db.db_path)
+            connection.executemany(
+                "INSERT INTO check_history (target_name, target_addr, check_type, status, latency, error_msg, check_time)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)", rows,
+            )
+            connection.commit()
+            connection.close()
+
+            data = build_ops_report_data(db, [target], days=30)
+
+            summary = data["targets"][0]
+            self.assertEqual(summary["samples"], 14400)
+            self.assertEqual(summary["down_samples"], 30)
+            self.assertEqual(summary["outages"], 1)
+            self.assertEqual(summary["avg_latency"], 2.0)
+            self.assertEqual(summary["availability"], round((14400 - 30) / 14400 * 100, 2))
+            self.assertEqual(data["total_incidents"], 1)
+            self.assertEqual(data["incidents"][0]["duration_minutes"], 30)
+            self.assertEqual(data["incidents"][0]["error_msg"], "超时")
+
 
 if __name__ == "__main__":
     unittest.main()

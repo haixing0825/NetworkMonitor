@@ -6,6 +6,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import time
 import tkinter as tk
 import webbrowser
 from datetime import datetime, timedelta
@@ -47,10 +48,15 @@ from app.gui.topology_panel import LldpDiscoveryDialog, TopologyPanel
 from app.gui.tray import TrayIcon
 from app.utils.config import ConfigManager, export_config_bundle, import_config_bundle
 from app.utils.database import MonitorDatabase
+from app.utils.netutil import is_safe_host_argument
 from app.version import build_about_message, resource_path
 
 
 STATUS_TEXT = {"up": "正常", "down": "异常", "unknown": "未知"}
+# Results arrive continuously from the worker pool. Each dashboard refresh
+# reads a full SQLite snapshot and redraws every panel on Tk's thread, so
+# refreshes triggered by events are coalesced to at most one per second.
+DASHBOARD_REFRESH_MIN_INTERVAL_SECONDS = 1.0
 ABOUT_MESSAGE = build_about_message()
 
 
@@ -894,9 +900,18 @@ class MainWindow:
             self.status_var.set("监控已停止")
             needs_refresh = True
         if needs_refresh:
-            self._refresh_dashboard()
-            if needs_target_render:
-                self._render_targets()
+            self._dashboard_refresh_pending = True
+        if needs_target_render:
+            self._target_render_pending = True
+        if getattr(self, "_dashboard_refresh_pending", False):
+            now = time.monotonic()
+            if now - getattr(self, "_last_event_refresh", float("-inf")) >= DASHBOARD_REFRESH_MIN_INTERVAL_SECONDS:
+                self._last_event_refresh = now
+                self._dashboard_refresh_pending = False
+                self._refresh_dashboard()
+                if getattr(self, "_target_render_pending", False):
+                    self._target_render_pending = False
+                    self._render_targets()
         self.root.after(200, self._poll_events)
 
     def _update_result(self, target: dict[str, Any], result: dict[str, Any], storage_error: str = "") -> None:
@@ -943,7 +958,7 @@ class MainWindow:
         address = str(target.get("address") or "")
         if transition == "alert":
             self._active_desktop_alerts[target_id] = name
-            message = self._refresh_desktop_alert_visuals()
+            self._refresh_desktop_alert_visuals()
             self._play_desktop_alert_sound()
             if as_bool(self.settings.get("desktop_alert_flash_enabled", True)):
                 self._flash_alarm_title(f"⚠ 断网告警 · {name}")
@@ -1264,9 +1279,25 @@ class MainWindow:
     def open_network_diag(self, initial_host: str = "", mode: str = "ping") -> None:
         NetworkDiagDialog(self.root, initial_host=initial_host, mode=mode)
 
+    def _reject_unsafe_host(self, host: str) -> bool:
+        """Show an error and return True if host must not reach an external command line."""
+        if is_safe_host_argument(host):
+            return False
+        messagebox.showerror(
+            "地址不安全",
+            f"该目标地址包含不允许的字符，已阻止启动外部程序：\n{host}",
+            parent=self.root,
+        )
+        self.logger.warning("已阻止使用不安全的主机地址启动外部程序：%r", host)
+        return True
+
     def open_ssh_terminal(self, host: str) -> None:
         target = host.strip()
         if not target:
+            return
+        # cmd.exe and the Linux terminals' -e option re-parse "ssh <target>"
+        # through a shell, and ssh treats a leading "-" as an option.
+        if self._reject_unsafe_host(target):
             return
         try:
             if sys.platform == "win32":
@@ -1293,6 +1324,8 @@ class MainWindow:
     def open_rdp_session(self, host: str) -> None:
         target = host.strip()
         if not target:
+            return
+        if self._reject_unsafe_host(target):
             return
         try:
             if sys.platform == "win32":

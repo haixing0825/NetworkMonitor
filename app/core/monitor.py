@@ -108,8 +108,11 @@ class MonitorEngine:
         self._last_inspection_run_id: str | None = None
         self._last_report_date: date | None = None
         self._report_suppressed_today: bool = False
+        # The day a suppression applies to; it lapses when the date changes.
+        self._report_suppressed_on: date | None = None
         self._last_backup_date: date | None = None
         self._backup_suppressed_today: bool = False
+        self._backup_suppressed_on: date | None = None
         self._next_report_check: float = 0.0
         # A bounded pool keeps slow HTTP checks from delaying unrelated targets.
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor-check")
@@ -345,52 +348,49 @@ class MonitorEngine:
         except Exception:
             self.logger.exception("周期性历史清理失败")
 
-    def _init_daily_report_state(self) -> None:
-        """Restore the last-sent date; suppress today's report on a late boot."""
+    @staticmethod
+    def _restore_daily_job_state(
+        raw_last_date: str, configured_time: str, now: datetime,
+    ) -> tuple[date | None, bool]:
+        """Return (last_run_date, suppressed_today) for one once-a-day job.
+
+        Booting after today's time point means the window was missed; the job
+        is suppressed until tomorrow instead of being back-filled at startup.
+        """
+        last_run: date | None = None
+        if raw_last_date:
+            try:
+                last_run = date.fromisoformat(raw_last_date)
+            except ValueError:
+                last_run = None
+        if last_run == now.date():
+            return last_run, True
+        parsed = _parse_report_time(configured_time)
+        if parsed is None:
+            return last_run, False
+        due = now.replace(hour=parsed[0], minute=parsed[1], second=0, microsecond=0)
+        return last_run, now > due
+
+    def _init_daily_report_state(self, now: datetime | None = None) -> None:
+        """Restore daily report and scheduled config backup state independently."""
         try:
             state = self.database.load_app_state()
         except Exception:
             self.logger.exception("读取每日报告发送日期失败")
             state = {}
-        raw_date = state.get(LAST_REPORT_DATE_KEY, "")
-        last_sent: date | None = None
-        if raw_date:
-            try:
-                last_sent = date.fromisoformat(raw_date)
-            except ValueError:
-                last_sent = None
-        self._last_report_date = last_sent
-        now = datetime.now()
-        if last_sent == now.date():
-            self._report_suppressed_today = True
-            return
-        parsed = _parse_report_time(str(self.alert_engine.settings.get("daily_report_time", "08:00")))
-        if parsed is None:
-            self._report_suppressed_today = False
-            return
-        hour, minute = parsed
-        due = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        # Booting after today's send time means we missed the window; do not
-        # back-fill a report at startup, wait for tomorrow's window instead.
-        self._report_suppressed_today = now > due
-
-        raw_bk = state.get(LAST_BACKUP_DATE_KEY, "")
-        last_bk: date | None = None
-        if raw_bk:
-            try:
-                last_bk = date.fromisoformat(raw_bk)
-            except ValueError:
-                last_bk = None
-        self._last_backup_date = last_bk
-        if last_bk == now.date():
-            self._backup_suppressed_today = True
-        else:
-            bk_parsed = _parse_report_time(str(self.alert_engine.settings.get("config_backup_time", "02:30")))
-            if bk_parsed is None:
-                self._backup_suppressed_today = False
-            else:
-                bk_due = now.replace(hour=bk_parsed[0], minute=bk_parsed[1], second=0, microsecond=0)
-                self._backup_suppressed_today = now > bk_due
+        now = now or datetime.now()
+        settings = self.alert_engine.settings
+        # Each job is restored on its own: the report having been sent today
+        # must not skip restoring the backup date (which previously made a
+        # restart re-run the SSH backup of every switch).
+        self._last_report_date, self._report_suppressed_today = self._restore_daily_job_state(
+            state.get(LAST_REPORT_DATE_KEY, ""), str(settings.get("daily_report_time", "08:00")), now,
+        )
+        self._last_backup_date, self._backup_suppressed_today = self._restore_daily_job_state(
+            state.get(LAST_BACKUP_DATE_KEY, ""), str(settings.get("config_backup_time", "02:30")), now,
+        )
+        self._report_suppressed_on = now.date()
+        self._backup_suppressed_on = now.date()
 
     def _send_daily_report(self) -> None:
         """Build and send the daily WeCom report; never raise into the scheduler."""
@@ -414,6 +414,7 @@ class MonitorEngine:
                 today_iso = date.today().isoformat()
                 self._last_report_date = date.today()
                 self._report_suppressed_today = True
+                self._report_suppressed_on = date.today()
                 try:
                     self.database.save_app_state(LAST_REPORT_DATE_KEY, today_iso)
                 except Exception:
@@ -424,12 +425,14 @@ class MonitorEngine:
         except Exception:
             self.logger.exception("生成或发送每日巡检报告失败")
 
-    def _check_daily_report_due(self) -> None:
+    def _check_daily_report_due(self, now: datetime | None = None) -> None:
         """Evaluate the daily report trigger; resets suppression across midnight."""
         settings = self.alert_engine.settings
-        wall_now = datetime.now()
-        # The suppression flag from yesterday must not block today's window.
-        if self._last_report_date != wall_now.date() and self._report_suppressed_today:
+        wall_now = now or datetime.now()
+        # A suppression from an earlier day must not block today's window.
+        # (Comparing against _last_report_date instead cleared the late-boot
+        # suppression immediately, back-filling the report at every startup.)
+        if self._report_suppressed_today and self._report_suppressed_on != wall_now.date():
             self._report_suppressed_today = False
         if should_send_daily_report(
             wall_now,
@@ -442,6 +445,7 @@ class MonitorEngine:
             # submit duplicate report jobs; last_sent_date is only updated
             # after a successful send.
             self._report_suppressed_today = True
+            self._report_suppressed_on = wall_now.date()
             self._executor.submit(self._send_daily_report)
 
     def _run_scheduled_config_backup(self) -> None:
@@ -452,6 +456,7 @@ class MonitorEngine:
             today_iso = date.today().isoformat()
             self._last_backup_date = date.today()
             self._backup_suppressed_today = True
+            self._backup_suppressed_on = date.today()
             try:
                 self.database.save_app_state(LAST_BACKUP_DATE_KEY, today_iso)
             except Exception:
@@ -459,12 +464,12 @@ class MonitorEngine:
         except Exception:
             self.logger.exception("定时交换机配置备份执行失败")
 
-    def _check_config_backup_due(self) -> None:
+    def _check_config_backup_due(self, now: datetime | None = None) -> None:
         if not callable(self._config_backup_callback):
             return
         settings = self.alert_engine.settings
-        wall_now = datetime.now()
-        if self._last_backup_date != wall_now.date() and self._backup_suppressed_today:
+        wall_now = now or datetime.now()
+        if self._backup_suppressed_today and self._backup_suppressed_on != wall_now.date():
             self._backup_suppressed_today = False
         if should_send_daily_report(
             wall_now,
@@ -474,6 +479,7 @@ class MonitorEngine:
             bool(settings.get("config_backup_enabled", False)),
         ):
             self._backup_suppressed_today = True
+            self._backup_suppressed_on = wall_now.date()
             self._executor.submit(self._run_scheduled_config_backup)
 
     def _check_target(self, task_target: dict[str, Any], stop_event: threading.Event | None) -> None:

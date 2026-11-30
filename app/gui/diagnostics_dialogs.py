@@ -11,6 +11,7 @@ from tkinter import messagebox, ttk
 from typing import Any
 
 from app.utils.database import MonitorDatabase, extract_status_transitions
+from app.utils.netutil import is_safe_host_argument
 
 
 class TargetHistoryDialog(tk.Toplevel):
@@ -214,6 +215,9 @@ class NetworkDiagDialog(tk.Toplevel):
         host = self.host_var.get().strip()
         if not host:
             messagebox.showerror("输入错误", "请输入主机 IP 或域名。", parent=self)
+            return
+        if not is_safe_host_argument(host):
+            messagebox.showerror("输入错误", "主机地址只能包含字母、数字、点、横线、下划线和冒号。", parent=self)
             return
         self._stop()
         self.output.configure(state=tk.NORMAL)

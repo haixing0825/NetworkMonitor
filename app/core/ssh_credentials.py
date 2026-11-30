@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import getpass
 import hashlib
 import json
 import os
@@ -35,12 +36,31 @@ def _ensure_local_key_material(config_dir: Path) -> bytes:
     return salt
 
 
+def _machine_node() -> str:
+    """Return the same value platform.node() does, immune to temporary monkeypatching.
+
+    snmp_check briefly swaps platform.node while constructing pysnmp engines
+    on hosts with non-ASCII names; platform.uname() is cached separately and
+    is not affected, so key derivation stays stable across threads.
+    """
+    return platform.uname().node
+
+
+def _login_name() -> str:
+    """Return the login name; os.getlogin() raises without a controlling terminal."""
+    try:
+        return os.getlogin()
+    except OSError:
+        # Linux/Kylin XDG autostart and some service contexts have no
+        # controlling terminal. getpass reads LOGNAME/USER/pwd, which matches
+        # os.getlogin() for a normal desktop session.
+        return getpass.getuser()
+
+
 def _derive_fernet(config_dir: Path) -> Fernet:
     """Derive a Fernet key from local machine identity + per-install random salt."""
     salt = _ensure_local_key_material(config_dir)
-    machine_seed = f"{platform.node()}|{os.getlogin() if hasattr(os, 'getlogin') else 'local'}|NetworkMonitor".encode(
-        "utf-8", errors="ignore"
-    )
+    machine_seed = f"{_machine_node()}|{_login_name()}|NetworkMonitor".encode("utf-8", errors="ignore")
     dk = hashlib.pbkdf2_hmac("sha256", machine_seed, salt, 120_000, dklen=32)
     return Fernet(base64.urlsafe_b64encode(dk))
 

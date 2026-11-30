@@ -94,15 +94,41 @@ _PRIV_PROTOCOLS = {
 }
 
 
+_REAL_PLATFORM_NODE = platform.node
+_ENGINE_CONSTRUCTION_LOCK = threading.Lock()
+
+
+def _hostname_needs_ascii_shim() -> bool:
+    try:
+        _REAL_PLATFORM_NODE().encode("ascii")
+        return False
+    except Exception:
+        return True
+
+
+_NEEDS_ASCII_HOSTNAME_SHIM = _hostname_needs_ascii_shim()
+
+
 @contextlib.contextmanager
 def _safe_engine_construction():
-    """Avoid pysnmp crash when Windows computer name contains non-ASCII chars."""
-    original = platform.node
-    platform.node = lambda: "network-monitor"
-    try:
+    """Avoid pysnmp crash when the computer name contains non-ASCII chars.
+
+    pysnmp's SNMP-FRAMEWORK-MIB builds the engine ID from platform.node() on
+    every SnmpEngine() and fails on e.g. a Chinese Windows computer name.
+    The swap is global, so it is serialized and always restored to the
+    function captured at import: unsynchronized concurrent swaps from the
+    monitor's worker threads used to leave platform.node permanently
+    replaced. It is skipped entirely when the hostname is already ASCII.
+    """
+    if not _NEEDS_ASCII_HOSTNAME_SHIM:
         yield
-    finally:
-        platform.node = original
+        return
+    with _ENGINE_CONSTRUCTION_LOCK:
+        platform.node = lambda: "network-monitor"
+        try:
+            yield
+        finally:
+            platform.node = _REAL_PLATFORM_NODE
 
 
 def _redact(message: str, *secrets: str) -> str:

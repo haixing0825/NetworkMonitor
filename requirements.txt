@@ -4,4 +4,6 @@ Pillow>=10.0.0,<12.0.0
 pysnmp>=6.2.0,<7.0.0
 pyasn1>=0.6.0,<0.7.0
 paramiko>=3.4.0
+# Imported directly by app/core/ssh_credentials.py (Fernet); also a paramiko dependency.
+cryptography>=42.0.0
 pyinstaller>=6.0.0,<7.0.0

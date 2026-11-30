@@ -21,6 +21,16 @@ from app.version import APP_AUTHOR, APP_COPYRIGHT, APP_NAME, APP_VERSION
 
 _SESSION_COOKIE = "nm_ro_session"
 _SESSION_TTL_SECONDS = 12 * 3600
+# Brute-force protection for the (often short, PIN-style) access password.
+_LOGIN_MAX_FAILURES = 5
+_LOGIN_FAILURE_WINDOW_SECONDS = 300
+_LOGIN_LOCKOUT_SECONDS = 300
+_MAX_LOGIN_BODY_BYTES = 4096
+# Each browser poll fires several /api requests at once; they share one
+# state snapshot. The 7-day incident aggregate is far more expensive and
+# changes slowly, so it is refreshed at most once a minute.
+_STATE_CACHE_SECONDS = 3.0
+_INCIDENTS_CACHE_SECONDS = 60.0
 
 # Only non-sensitive display fields are ever exposed by the read-only Web API.
 _SAFE_TARGET_FIELDS = (
@@ -480,6 +490,72 @@ class ReadOnlyWebDashboardServer:
         self._port = 8765
         self._password = ""
         self._sessions: dict[str, float] = {}
+        self._login_failures: dict[str, list[float]] = {}
+        self._login_locked_until: dict[str, float] = {}
+        self._state_lock = threading.Lock()
+        self._incidents_lock = threading.Lock()
+        self._state_cache: tuple[float, dict[str, Any]] | None = None
+        self._incidents_cache: tuple[float, dict[str, Any]] | None = None
+
+    def _reset_runtime_state(self) -> None:
+        with self._lock:
+            self._sessions.clear()
+            self._login_failures.clear()
+            self._login_locked_until.clear()
+        with self._state_lock:
+            self._state_cache = None
+        with self._incidents_lock:
+            self._incidents_cache = None
+
+    def _cached_state(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._state_lock:
+            if self._state_cache is not None and now - self._state_cache[0] < _STATE_CACHE_SECONDS:
+                return self._state_cache[1]
+            state = self._get_state()
+            self._state_cache = (now, state)
+            return state
+
+    def _cached_incidents(self, database: Any, targets: list[dict[str, Any]]) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._incidents_lock:
+            if self._incidents_cache is not None and now - self._incidents_cache[0] < _INCIDENTS_CACHE_SECONDS:
+                return self._incidents_cache[1]
+            if database is not None:
+                report = build_ops_report_data(database, targets, days=7)
+            else:
+                report = {"days": 7, "total_incidents": 0, "overall_availability": None, "incidents": []}
+            self._incidents_cache = (now, report)
+            return report
+
+    def _reserve_login_attempt(self, client: str) -> float:
+        """Atomically check the lockout and pre-charge one failed attempt.
+
+        Returns the seconds left in an active lockout (the attempt is refused),
+        or 0.0 when the attempt may proceed. Charging the failure *before* the
+        password is verified, in the same critical section as the lockout
+        check, stops concurrent requests from all passing the check and
+        exceeding the cap. A successful login clears the charge.
+        """
+        now = time.monotonic()
+        with self._lock:
+            until = self._login_locked_until.get(client, 0.0)
+            if until > now:
+                return until - now
+            self._login_locked_until.pop(client, None)
+            recent = [t for t in self._login_failures.get(client, []) if now - t < _LOGIN_FAILURE_WINDOW_SECONDS]
+            recent.append(now)
+            if len(recent) >= _LOGIN_MAX_FAILURES:
+                self._login_locked_until[client] = now + _LOGIN_LOCKOUT_SECONDS
+                self._login_failures.pop(client, None)
+            else:
+                self._login_failures[client] = recent
+            return 0.0
+
+    def _clear_login_failures(self, client: str) -> None:
+        with self._lock:
+            self._login_failures.pop(client, None)
+            self._login_locked_until.pop(client, None)
 
     @property
     def is_running(self) -> bool:
@@ -534,7 +610,7 @@ class ReadOnlyWebDashboardServer:
         self._host = bind_host
         self._port = bind_port
         self._password = str(password or "").strip()
-        self._sessions.clear()
+        self._reset_runtime_state()
 
         parent_srv = self
 
@@ -596,7 +672,7 @@ class ReadOnlyWebDashboardServer:
                     self._send_bytes(200, html_doc.encode("utf-8"), "text/html; charset=utf-8")
                     return
 
-                state = parent_srv._get_state()
+                state = parent_srv._cached_state()
                 targets = list(state.get("targets") or [])
                 settings = dict(state.get("settings") or {})
                 snapshot = state.get("snapshot")
@@ -638,11 +714,7 @@ class ReadOnlyWebDashboardServer:
                     return
 
                 if path == "/api/incidents":
-                    if database is not None:
-                        report = build_ops_report_data(database, targets, days=7)
-                    else:
-                        report = {"days": 7, "total_incidents": 0, "overall_availability": None, "incidents": []}
-                    self._send_json(report)
+                    self._send_json(parent_srv._cached_incidents(database, targets))
                     return
 
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
@@ -650,15 +722,36 @@ class ReadOnlyWebDashboardServer:
             def do_POST(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path
                 if path == "/login":
-                    length = min(4096, max(0, int(self.headers.get("Content-Length") or 0)))
+                    try:
+                        length = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        length = -1
+                    if length < 0 or length > _MAX_LOGIN_BODY_BYTES:
+                        # The unread body would otherwise be parsed as the
+                        # next request on this keep-alive connection.
+                        self.close_connection = True
+                        self._send_json({"error": "bad_request"}, status=HTTPStatus.BAD_REQUEST)
+                        return
                     raw_body = self.rfile.read(length).decode("utf-8", errors="ignore")
+                    client = str(self.client_address[0])
+                    remaining = parent_srv._reserve_login_attempt(client)
+                    if remaining > 0:
+                        page = _render_login_html(f"尝试次数过多，请 {int(remaining // 60) + 1} 分钟后再试。")
+                        self._send_bytes(
+                            HTTPStatus.TOO_MANY_REQUESTS, page.encode("utf-8"), "text/html; charset=utf-8",
+                            {"Retry-After": str(int(remaining) + 1)},
+                        )
+                        return
                     form = parse_qs(raw_body)
                     pw = (form.get("password") or [""])[0]
                     if parent_srv._check_password(pw):
+                        parent_srv._clear_login_failures(client)
                         token = parent_srv._issue_session()
                         cookie_val = f"{_SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/"
                         self._redirect("/", {"Set-Cookie": cookie_val})
                     else:
+                        # The failure was already charged by _reserve_login_attempt.
+                        parent_srv._logger.warning("Web大屏登录失败：来自 %s", client)
                         page = _render_login_html("密码或 PIN 不正确，请重试。")
                         self._send_bytes(HTTPStatus.UNAUTHORIZED, page.encode("utf-8"), "text/html; charset=utf-8")
                     return
