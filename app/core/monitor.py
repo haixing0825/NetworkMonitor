@@ -345,52 +345,47 @@ class MonitorEngine:
         except Exception:
             self.logger.exception("周期性历史清理失败")
 
-    def _init_daily_report_state(self) -> None:
-        """Restore the last-sent date; suppress today's report on a late boot."""
+    @staticmethod
+    def _restore_daily_job_state(
+        raw_last_date: str, configured_time: str, now: datetime,
+    ) -> tuple[date | None, bool]:
+        """Return (last_run_date, suppressed_today) for one once-a-day job.
+
+        Booting after today's time point means the window was missed; the job
+        is suppressed until tomorrow instead of being back-filled at startup.
+        """
+        last_run: date | None = None
+        if raw_last_date:
+            try:
+                last_run = date.fromisoformat(raw_last_date)
+            except ValueError:
+                last_run = None
+        if last_run == now.date():
+            return last_run, True
+        parsed = _parse_report_time(configured_time)
+        if parsed is None:
+            return last_run, False
+        due = now.replace(hour=parsed[0], minute=parsed[1], second=0, microsecond=0)
+        return last_run, now > due
+
+    def _init_daily_report_state(self, now: datetime | None = None) -> None:
+        """Restore daily report and scheduled config backup state independently."""
         try:
             state = self.database.load_app_state()
         except Exception:
             self.logger.exception("读取每日报告发送日期失败")
             state = {}
-        raw_date = state.get(LAST_REPORT_DATE_KEY, "")
-        last_sent: date | None = None
-        if raw_date:
-            try:
-                last_sent = date.fromisoformat(raw_date)
-            except ValueError:
-                last_sent = None
-        self._last_report_date = last_sent
-        now = datetime.now()
-        if last_sent == now.date():
-            self._report_suppressed_today = True
-            return
-        parsed = _parse_report_time(str(self.alert_engine.settings.get("daily_report_time", "08:00")))
-        if parsed is None:
-            self._report_suppressed_today = False
-            return
-        hour, minute = parsed
-        due = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        # Booting after today's send time means we missed the window; do not
-        # back-fill a report at startup, wait for tomorrow's window instead.
-        self._report_suppressed_today = now > due
-
-        raw_bk = state.get(LAST_BACKUP_DATE_KEY, "")
-        last_bk: date | None = None
-        if raw_bk:
-            try:
-                last_bk = date.fromisoformat(raw_bk)
-            except ValueError:
-                last_bk = None
-        self._last_backup_date = last_bk
-        if last_bk == now.date():
-            self._backup_suppressed_today = True
-        else:
-            bk_parsed = _parse_report_time(str(self.alert_engine.settings.get("config_backup_time", "02:30")))
-            if bk_parsed is None:
-                self._backup_suppressed_today = False
-            else:
-                bk_due = now.replace(hour=bk_parsed[0], minute=bk_parsed[1], second=0, microsecond=0)
-                self._backup_suppressed_today = now > bk_due
+        now = now or datetime.now()
+        settings = self.alert_engine.settings
+        # Each job is restored on its own: the report having been sent today
+        # must not skip restoring the backup date (which previously made a
+        # restart re-run the SSH backup of every switch).
+        self._last_report_date, self._report_suppressed_today = self._restore_daily_job_state(
+            state.get(LAST_REPORT_DATE_KEY, ""), str(settings.get("daily_report_time", "08:00")), now,
+        )
+        self._last_backup_date, self._backup_suppressed_today = self._restore_daily_job_state(
+            state.get(LAST_BACKUP_DATE_KEY, ""), str(settings.get("config_backup_time", "02:30")), now,
+        )
 
     def _send_daily_report(self) -> None:
         """Build and send the daily WeCom report; never raise into the scheduler."""
