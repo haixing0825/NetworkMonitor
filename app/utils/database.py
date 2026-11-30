@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,13 @@ class MonitorDatabase:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Hourly aggregates of already-finished hours never change (results
+        # are stamped with their completion time), so the dashboard only
+        # re-aggregates the current hour on each refresh. See _hourly_rows.
+        self._hourly_cache_lock = threading.Lock()
+        self._hourly_cache_targets: frozenset[str] | None = None
+        self._hourly_cache_max_id = 0
+        self._hourly_cache: dict[str, list[tuple[Any, ...]]] = {}
         self.initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -514,26 +522,40 @@ class MonitorDatabase:
         connection = self._connect()
         try:
             if target_by_key:
-                target_filter = " OR ".join(
-                    "(target_name = ? AND target_addr = ? AND check_type = ?)" for _target in target_by_key.values()
+                # Configured targets go into a connection-local TEMP table and
+                # are JOINed. A generated "(a AND b AND c) OR ..." filter hits
+                # SQLite's 1000-level expression depth limit at ~1000 targets
+                # and cannot use the composite indexes efficiently.
+                connection.execute(
+                    """CREATE TEMP TABLE IF NOT EXISTS snapshot_targets (
+                        target_name TEXT NOT NULL,
+                        target_addr TEXT NOT NULL,
+                        check_type TEXT NOT NULL,
+                        PRIMARY KEY (target_name, target_addr, check_type)
+                    ) WITHOUT ROWID"""
                 )
-                target_parameters = [
-                    value
-                    for target in target_by_key.values()
-                    for value in (target["name"], target["address"], target["check_type"])
-                ]
+                connection.execute("DELETE FROM snapshot_targets")
+                connection.executemany(
+                    "INSERT OR IGNORE INTO snapshot_targets (target_name, target_addr, check_type) VALUES (?, ?, ?)",
+                    [
+                        (target["name"], target["address"], target["check_type"])
+                        for target in target_by_key.values()
+                    ],
+                )
+                # ORDER BY id DESC LIMIT 1 walks idx_history_target_latest
+                # backwards and stops at the first row; a correlated MAX(id)
+                # scans every row of the target instead.
                 latest_rows = connection.execute(
-                    f"""WITH latest AS (
-                        SELECT target_name, target_addr, check_type, MAX(id) AS id
-                        FROM check_history
-                        WHERE {target_filter}
-                        GROUP BY target_name, target_addr, check_type
-                    )
-                    SELECT history.target_name, history.target_addr, history.check_type, history.status,
+                    """SELECT history.target_name, history.target_addr, history.check_type, history.status,
                         history.latency, history.error_msg, history.check_time, history.detail, history.metrics_json
-                    FROM check_history AS history
-                    JOIN latest ON latest.id = history.id""",
-                    target_parameters,
+                    FROM snapshot_targets AS t
+                    JOIN check_history AS history ON history.id = (
+                        SELECT h.id FROM check_history AS h
+                        WHERE h.target_name = t.target_name
+                            AND h.target_addr = t.target_addr
+                            AND h.check_type = t.check_type
+                        ORDER BY h.id DESC LIMIT 1
+                    )"""
                 ).fetchall()
                 history_by_key = {
                     f"{row[0]}|{row[1]}|{row[2]}": {
@@ -547,25 +569,10 @@ class MonitorDatabase:
                 )
                 heatmap_end = heatmap_start + timedelta(hours=24)
                 # One bounded aggregate powers both the original 24-hour
-                # success-rate table and the wall's hourly history. This
-                # avoids adding a second SQLite read to each GUI refresh.
-                hourly_rows = connection.execute(
-                    f"""SELECT target_name, target_addr, check_type,
-                        substr(check_time, 1, 13) || ':00:00',
-                        SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN status NOT IN ('up', 'down') THEN 1 ELSE 0 END),
-                        COUNT(*), SUM(latency), COUNT(latency), MAX(check_time)
-                    FROM check_history
-                    WHERE check_time >= ? AND check_time < ? AND ({target_filter})
-                    GROUP BY target_name, target_addr, check_type, substr(check_time, 1, 13)
-                    ORDER BY MAX(check_time) DESC""",
-                    [
-                        heatmap_start.isoformat(timespec="seconds"),
-                        heatmap_end.isoformat(timespec="seconds"),
-                        *target_parameters,
-                    ],
-                ).fetchall()
+                # success-rate table and the wall's hourly history.
+                hourly_rows = self._hourly_rows(
+                    connection, frozenset(target_by_key), heatmap_start, heatmap_end, current_time,
+                )
             else:
                 history_by_key = {}
                 heatmap_start = current_time.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
@@ -662,6 +669,94 @@ class MonitorDatabase:
             "targets": target_rows, "exceptions": sorted(exceptions, key=lambda item: item["check_time"], reverse=True),
             "trends": trends, "hourly_history": hourly_history, "today_inspection": latest_run,
         }
+
+    @staticmethod
+    def _query_hourly_rows(
+        connection: sqlite3.Connection, start: datetime, end: datetime,
+    ) -> list[tuple[Any, ...]]:
+        """Aggregate per-target, per-hour counts for targets in TEMP snapshot_targets."""
+        if start >= end:
+            return []
+        # CROSS JOIN pins snapshot_targets as the outer loop so each target
+        # becomes one idx_history_target_time range seek instead of a
+        # skip-scan over the whole history index.
+        return connection.execute(
+            """SELECT h.target_name, h.target_addr, h.check_type,
+                substr(h.check_time, 1, 13) || ':00:00',
+                SUM(CASE WHEN h.status = 'up' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN h.status = 'down' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN h.status NOT IN ('up', 'down') THEN 1 ELSE 0 END),
+                COUNT(*), SUM(h.latency), COUNT(h.latency), MAX(h.check_time)
+            FROM snapshot_targets AS t
+            CROSS JOIN check_history AS h
+                ON h.target_name = t.target_name
+                AND h.target_addr = t.target_addr
+                AND h.check_type = t.check_type
+            WHERE h.check_time >= ? AND h.check_time < ?
+            GROUP BY h.target_name, h.target_addr, h.check_type, substr(h.check_time, 1, 13)""",
+            [start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")],
+        ).fetchall()
+
+    def _hourly_rows(
+        self,
+        connection: sqlite3.Connection,
+        target_keys: frozenset[str],
+        window_start: datetime,
+        window_end: datetime,
+        now: datetime,
+    ) -> list[tuple[Any, ...]]:
+        """Return hourly aggregates for the window, reusing cached finished hours.
+
+        The cache is dropped whenever the configured target set changes or a
+        row written since the last fill carries a check_time inside an hour
+        that is already cached (e.g. an imported or back-dated result).
+        """
+        current_hour = now.replace(minute=0, second=0, microsecond=0)
+        finished_end = min(max(current_hour, window_start), window_end)
+        with self._hourly_cache_lock:
+            max_id_row = connection.execute("SELECT COALESCE(MAX(id), 0) FROM check_history").fetchone()
+            max_id = int(max_id_row[0] or 0)
+            if self._hourly_cache_targets != target_keys or max_id < self._hourly_cache_max_id:
+                self._hourly_cache = {}
+            elif self._hourly_cache and max_id > self._hourly_cache_max_id:
+                oldest_new = connection.execute(
+                    "SELECT MIN(check_time) FROM check_history WHERE id > ?", (self._hourly_cache_max_id,),
+                ).fetchone()[0]
+                newest_cached_end = (
+                    datetime.fromisoformat(max(self._hourly_cache)) + timedelta(hours=1)
+                ).isoformat(timespec="seconds")
+                if oldest_new is not None and str(oldest_new) < newest_cached_end:
+                    self._hourly_cache = {}
+            self._hourly_cache_targets = target_keys
+            self._hourly_cache_max_id = max_id
+
+            window_start_iso = window_start.isoformat(timespec="seconds")
+            self._hourly_cache = {
+                hour: rows for hour, rows in self._hourly_cache.items() if hour >= window_start_iso
+            }
+            finished_hours = []
+            hour = window_start
+            while hour < finished_end:
+                finished_hours.append(hour)
+                hour += timedelta(hours=1)
+            missing = [h for h in finished_hours if h.isoformat(timespec="seconds") not in self._hourly_cache]
+            if missing:
+                fetched: dict[str, list[tuple[Any, ...]]] = {
+                    h.isoformat(timespec="seconds"): [] for h in missing
+                }
+                for row in self._query_hourly_rows(connection, missing[0], finished_end):
+                    bucket = fetched.get(str(row[3]))
+                    if bucket is not None:
+                        bucket.append(row)
+                self._hourly_cache.update(fetched)
+
+            rows: list[tuple[Any, ...]] = []
+            for h in finished_hours:
+                rows.extend(self._hourly_cache.get(h.isoformat(timespec="seconds"), ()))
+
+        rows.extend(self._query_hourly_rows(connection, finished_end, window_end))
+        rows.sort(key=lambda row: str(row[10] or ""), reverse=True)
+        return rows
 
     @staticmethod
     def is_result_stale(target: dict[str, Any], check_time: str, now: datetime) -> bool:
