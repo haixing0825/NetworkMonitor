@@ -33,6 +33,10 @@ def check(address: str, *, count: int = 1, timeout_ms: int = 2000) -> dict[str, 
     any packet got through" semantics even when count > 1 — no extra
     packet-loss threshold logic is needed to decide status.
     """
+    address = str(address or "").strip()
+    if not address or address.startswith("-"):
+        # A leading "-" would be parsed by ping as an option, not a host.
+        return {"status": "down", "latency": None, "error_msg": f"无效的 Ping 地址：{address!r}"}
     count = max(1, min(_MAX_COUNT, int(count)))
     timeout_ms = max(_MIN_TIMEOUT_MS, min(_MAX_TIMEOUT_MS, int(timeout_ms)))
     if platform.system() == "Windows":

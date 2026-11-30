@@ -47,6 +47,7 @@ from app.gui.topology_panel import LldpDiscoveryDialog, TopologyPanel
 from app.gui.tray import TrayIcon
 from app.utils.config import ConfigManager, export_config_bundle, import_config_bundle
 from app.utils.database import MonitorDatabase
+from app.utils.netutil import is_safe_host_argument
 from app.version import build_about_message, resource_path
 
 
@@ -1264,9 +1265,25 @@ class MainWindow:
     def open_network_diag(self, initial_host: str = "", mode: str = "ping") -> None:
         NetworkDiagDialog(self.root, initial_host=initial_host, mode=mode)
 
+    def _reject_unsafe_host(self, host: str) -> bool:
+        """Show an error and return True if host must not reach an external command line."""
+        if is_safe_host_argument(host):
+            return False
+        messagebox.showerror(
+            "地址不安全",
+            f"该目标地址包含不允许的字符，已阻止启动外部程序：\n{host}",
+            parent=self.root,
+        )
+        self.logger.warning("已阻止使用不安全的主机地址启动外部程序：%r", host)
+        return True
+
     def open_ssh_terminal(self, host: str) -> None:
         target = host.strip()
         if not target:
+            return
+        # cmd.exe and the Linux terminals' -e option re-parse "ssh <target>"
+        # through a shell, and ssh treats a leading "-" as an option.
+        if self._reject_unsafe_host(target):
             return
         try:
             if sys.platform == "win32":
@@ -1293,6 +1310,8 @@ class MainWindow:
     def open_rdp_session(self, host: str) -> None:
         target = host.strip()
         if not target:
+            return
+        if self._reject_unsafe_host(target):
             return
         try:
             if sys.platform == "win32":
