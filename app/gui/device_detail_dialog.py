@@ -9,7 +9,7 @@ from typing import Any, Callable
 from app.core import snmp_check
 from app.core.assets import validate_warranty_date, warranty_days_left
 from app.core.snmp_check import parse_critical_ports
-from app.utils.database import MonitorDatabase, extract_status_transitions
+from app.utils.database import MonitorDatabase, downsample_history, extract_status_transitions
 
 METRIC_OPTIONS = (
     ("latency", "延迟 (ms)", "#38BDF8", "ms"),
@@ -306,11 +306,13 @@ class DeviceDetailDialog(tk.Toplevel):
     def _load_history(self) -> None:
         hours = self._hours_var.get()
         try:
-            self._records = self.database.get_target_history(self.target, hours=hours, limit=400)
+            self._records = self.database.get_target_history(self.target, hours=hours, limit=None)
         except Exception as error:
             self.summary_var.set(f"读取历史失败：{error}")
             self._records = []
+            self._chart_records = []
             return
+        self._chart_records = downsample_history(self._records)
         total = len(self._records)
         up = sum(1 for r in self._records if r["status"] == "up")
         down = sum(1 for r in self._records if r["status"] == "down")
@@ -329,12 +331,13 @@ class DeviceDetailDialog(tk.Toplevel):
             self.event_tree.insert("", tk.END, values=(ev["time"], change_txt, ev["duration"], ev["error_msg"]), tags=(tag,))
 
     def _draw_chart(self) -> None:
+        records = getattr(self, "_chart_records", self._records)
         if not self.canvas.winfo_exists():
             return
         c = self.canvas
         c.delete("all")
         w, h = max(240, c.winfo_width()), max(140, c.winfo_height())
-        if not self._records:
+        if not records:
             c.create_text(w / 2, h / 2, text="暂无历史采样数据", fill="#94A3B8", font=("Microsoft YaHei UI", 10))
             return
 
@@ -342,7 +345,7 @@ class DeviceDetailDialog(tk.Toplevel):
         _, metric_label, line_color, unit = next((m for m in METRIC_OPTIONS if m[0] == metric_key), METRIC_OPTIONS[0])
 
         values: list[float | None] = []
-        for rec in self._records:
+        for rec in records:
             if rec["status"] == "down":
                 values.append(None)
             elif metric_key == "latency":
@@ -368,12 +371,12 @@ class DeviceDetailDialog(tk.Toplevel):
             c.create_line(pad_l, y, w - pad_r, y, fill="#1E293B", dash=(3, 3))
             c.create_text(pad_l - 6, y, anchor="e", text=f"{val:.0f}{unit}", fill="#94A3B8", font=("Segoe UI", 8))
 
-        n = len(self._records)
+        n = len(records)
         step_x = plot_w / max(1, n - 1)
         prev_pt: tuple[float, float] | None = None
         for idx, val in enumerate(values):
             x = pad_l + idx * step_x
-            if self._records[idx]["status"] == "down":
+            if records[idx]["status"] == "down":
                 c.create_oval(x - 3, pad_t + plot_h - 6, x + 3, pad_t + plot_h, fill="#F43F5E", outline="")
                 prev_pt = None
                 continue
@@ -385,8 +388,8 @@ class DeviceDetailDialog(tk.Toplevel):
                 c.create_line(prev_pt[0], prev_pt[1], x, y, fill=line_color, width=2)
             prev_pt = (x, y)
 
-        first_t = str(self._records[0].get("check_time", "")).replace("T", " ")[-8:]
-        last_t = str(self._records[-1].get("check_time", "")).replace("T", " ")[-8:]
+        first_t = str(records[0].get("check_time", "")).replace("T", " ")[-8:]
+        last_t = str(records[-1].get("check_time", "")).replace("T", " ")[-8:]
         c.create_text(pad_l, h - 10, anchor="w", text=first_t, fill="#64748B", font=("Segoe UI", 8))
         c.create_text(w - pad_r, h - 10, anchor="e", text=last_t, fill="#64748B", font=("Segoe UI", 8))
 
