@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import html
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
-from app.utils.database import MonitorDatabase, extract_status_transitions
+from app.utils.database import MonitorDatabase
 from app.version import APP_AUTHOR, APP_COPYRIGHT, APP_NAME, APP_VERSION
 
 BASELINE_STATE_KEY = "maintenance_baseline_json"

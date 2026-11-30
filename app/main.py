@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import queue
 import sys
 import tkinter as tk
@@ -108,7 +109,10 @@ def run(argv: list[str] | None = None) -> None:
             alert_engine.settings = new_settings
             notifier.update_settings(new_settings)
             web_server.apply_settings(new_settings)
-            logger.setLevel(str(new_settings.get("log_level", "INFO")).upper())
+            level_name = str(new_settings.get("log_level", "INFO")).upper()
+            # setLevel raises ValueError on an unknown name, which would abort
+            # the save after targets/settings were already written.
+            logger.setLevel(getattr(logging, level_name, logging.INFO))
             logger.info("配置已更新")
 
         root = tk.Tk()

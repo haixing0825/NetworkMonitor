@@ -958,7 +958,7 @@ class MainWindow:
         address = str(target.get("address") or "")
         if transition == "alert":
             self._active_desktop_alerts[target_id] = name
-            message = self._refresh_desktop_alert_visuals()
+            self._refresh_desktop_alert_visuals()
             self._play_desktop_alert_sound()
             if as_bool(self.settings.get("desktop_alert_flash_enabled", True)):
                 self._flash_alarm_title(f"⚠ 断网告警 · {name}")
