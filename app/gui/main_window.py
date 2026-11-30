@@ -6,6 +6,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import time
 import tkinter as tk
 import webbrowser
 from datetime import datetime, timedelta
@@ -52,6 +53,10 @@ from app.version import build_about_message, resource_path
 
 
 STATUS_TEXT = {"up": "正常", "down": "异常", "unknown": "未知"}
+# Results arrive continuously from the worker pool. Each dashboard refresh
+# reads a full SQLite snapshot and redraws every panel on Tk's thread, so
+# refreshes triggered by events are coalesced to at most one per second.
+DASHBOARD_REFRESH_MIN_INTERVAL_SECONDS = 1.0
 ABOUT_MESSAGE = build_about_message()
 
 
@@ -895,9 +900,18 @@ class MainWindow:
             self.status_var.set("监控已停止")
             needs_refresh = True
         if needs_refresh:
-            self._refresh_dashboard()
-            if needs_target_render:
-                self._render_targets()
+            self._dashboard_refresh_pending = True
+        if needs_target_render:
+            self._target_render_pending = True
+        if getattr(self, "_dashboard_refresh_pending", False):
+            now = time.monotonic()
+            if now - getattr(self, "_last_event_refresh", float("-inf")) >= DASHBOARD_REFRESH_MIN_INTERVAL_SECONDS:
+                self._last_event_refresh = now
+                self._dashboard_refresh_pending = False
+                self._refresh_dashboard()
+                if getattr(self, "_target_render_pending", False):
+                    self._target_render_pending = False
+                    self._render_targets()
         self.root.after(200, self._poll_events)
 
     def _update_result(self, target: dict[str, Any], result: dict[str, Any], storage_error: str = "") -> None:

@@ -322,6 +322,44 @@ class EventBatchingTests(unittest.TestCase):
         self.assertEqual(window._render_targets.call_count, 1)
         self.assertEqual(window.status_var.get(), "监控运行中")
 
+    def test_back_to_back_polls_are_coalesced_into_one_refresh_per_second(self) -> None:
+        target = {"name": "交换机", "address": "192.168.1.1", "check_type": "ping", "interval": 60}
+        result = {"status": "up", "latency": 1.0, "error_msg": "", "check_time": "2026-09-07T10:30:00"}
+        events: queue.Queue[dict[str, object]] = queue.Queue()
+        window = MainWindow.__new__(MainWindow)
+        window._closing = False
+        window.targets = [target]
+        window.event_queue = events
+        window.monitor = SimpleNamespace(is_running=True)
+        window.status_var = SimpleNamespace(get=lambda: "监控运行中", set=lambda _v: None)
+        window.root = SimpleNamespace(after=lambda *_args: None)
+        window._live_results = {}
+        window._live_storage_errors = {}
+        window._refresh_dashboard = Mock()
+        window._render_targets = Mock()
+
+        clock = {"now": 100.0}
+        with patch("app.gui.main_window.time.monotonic", side_effect=lambda: clock["now"]):
+            events.put({"event": "result", "target": target, "result": result})
+            window._poll_events()  # first event refreshes immediately
+            clock["now"] += 0.2
+            events.put({"event": "result", "target": target, "result": result})
+            window._poll_events()  # within the interval: deferred
+            self.assertEqual(window._refresh_dashboard.call_count, 1)
+
+            clock["now"] += 0.2
+            window._poll_events()  # still within the interval, no new events
+            self.assertEqual(window._refresh_dashboard.call_count, 1)
+
+            clock["now"] += 1.0
+            window._poll_events()  # pending refresh flushed without new events
+            self.assertEqual(window._refresh_dashboard.call_count, 2)
+            self.assertEqual(window._render_targets.call_count, 2)
+
+            clock["now"] += 5.0
+            window._poll_events()  # nothing pending: no extra work
+            self.assertEqual(window._refresh_dashboard.call_count, 2)
+
 
 class DesktopAlertUiBridgeTests(unittest.TestCase):
     """A worker result must become a desktop alert only on Tk's event path."""
