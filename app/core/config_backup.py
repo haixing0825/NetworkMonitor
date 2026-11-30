@@ -4,7 +4,10 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import logging
+import os
 import re
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -12,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from app.core.ssh_credentials import decrypt_credential_for_session
+
+_logger = logging.getLogger("network_monitor")
 
 # Strictly read-only vendor command templates: (disable_paging_cmd, fetch_config_cmd)
 VENDOR_BACKUP_COMMANDS: dict[str, dict[str, Any]] = {
@@ -114,6 +119,24 @@ def _safe_device_dir_name(device_name: str) -> str:
     return cleaned.strip(". ") or "device"
 
 
+def _write_index(device_dir: Path, history: list[dict[str, Any]]) -> None:
+    """Atomically replace index.json so a crash never leaves a truncated history."""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=device_dir, prefix=".index.", suffix=".tmp", delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(history, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, device_dir / "index.json")
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def _read_index(device_dir: Path) -> list[dict[str, Any]]:
     idx_path = device_dir / "index.json"
     if not idx_path.exists():
@@ -183,7 +206,7 @@ def save_config_snapshot(
         "changed_lines": changed_lines,
     }
     history.append(record)
-    (device_dir / "index.json").write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_index(device_dir, history)
     return {
         "changed": True,
         "filename": filename,
@@ -206,8 +229,13 @@ def list_device_snapshots(backup_root: Path, device_name: str) -> list[dict[str,
 
 
 def read_snapshot_text(backup_root: Path, device_name: str, filename: str) -> str:
-    path = backup_root / _safe_device_dir_name(device_name) / filename
-    return path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
+    # Only a bare file name inside the device folder is accepted; index.json
+    # is user-editable and must not be able to point at other files.
+    safe_name = Path(str(filename or "")).name
+    if not safe_name or safe_name != str(filename):
+        return ""
+    path = backup_root / _safe_device_dir_name(device_name) / safe_name
+    return path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
 
 
 def diff_config_snapshots(
@@ -354,6 +382,15 @@ def backup_targets_batch(
     def _worker(target: dict[str, Any]) -> dict[str, Any]:
         name = str(target.get("name") or "")
         addr = str(target.get("address") or "").strip()
+        try:
+            return _backup_one(target, name, addr)
+        except Exception as error:
+            # One device's disk/decrypt/parse failure must not abort the
+            # whole batch (pool.map re-raises) or leave the dialog waiting.
+            _logger.exception("交换机配置备份失败：%s (%s)", name, addr)
+            return {"name": name, "address": addr, "ok": False, "changed": False, "error": f"备份异常：{error}"}
+
+    def _backup_one(target: dict[str, Any], name: str, addr: str) -> dict[str, Any]:
         cred_id = str(target.get("ssh_credential_id") or "").strip()
         cred = decrypt_credential_for_session(credentials_by_id[cred_id], config_dir)
         vendor = infer_backup_vendor(str(target.get("ssh_vendor") or cred.get("vendor") or "auto"))

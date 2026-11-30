@@ -265,6 +265,46 @@ class SwitchConfigBackupAndDiffTests(unittest.TestCase):
             self.assertTrue(results[0]["ok"])
             self.assertTrue(results[0]["changed"])
 
+    def test_one_failing_device_does_not_abort_the_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "config"
+            backup_root = Path(tmp) / "backups"
+            creds = save_ssh_credentials(
+                cfg_dir / "ssh_credentials.json",
+                [{"id": "c1", "name": "SW-RO", "username": "ro", "password": "pw", "port": 22, "vendor": "huawei"}],
+            )
+            targets = [
+                {"name": "SW-1", "address": "10.0.0.1", "ssh_credential_id": "c1"},
+                {"name": "SW-2", "address": "10.0.0.2", "ssh_credential_id": "c1"},
+            ]
+
+            def fake_fetch(address: str, *_args, **_kwargs) -> dict:
+                if address == "10.0.0.1":
+                    raise OSError("disk full")
+                return {"ok": True, "config_text": "sysname SW-2\n", "vendor": "huawei"}
+
+            with mock.patch("app.core.config_backup.fetch_switch_config_ssh", side_effect=fake_fetch):
+                results = backup_targets_batch(targets, {"c1": creds[0]}, cfg_dir, backup_root)
+
+            by_name = {r["name"]: r for r in results}
+            self.assertFalse(by_name["SW-1"]["ok"])
+            self.assertIn("disk full", by_name["SW-1"]["error"])
+            self.assertTrue(by_name["SW-2"]["ok"])
+
+    def test_read_snapshot_text_rejects_paths_outside_the_device_folder(self) -> None:
+        from app.core.config_backup import read_snapshot_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_root = Path(tmp) / "backups"
+            saved = save_config_snapshot(backup_root, "SW-1", "sysname SW-1\n")
+            (Path(tmp) / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
+
+            self.assertIn("sysname SW-1", read_snapshot_text(backup_root, "SW-1", saved["filename"]))
+            self.assertEqual(read_snapshot_text(backup_root, "SW-1", "../../secret.txt"), "")
+            self.assertEqual(read_snapshot_text(backup_root, "SW-1", ""), "")
+            self.assertTrue((backup_root / "SW-1" / "index.json").exists())
+            self.assertEqual(list((backup_root / "SW-1").glob(".index.*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
