@@ -125,6 +125,64 @@ class ReadOnlyWebDashboardTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def _start(self, state_fn=None) -> tuple[ReadOnlyWebDashboardServer, str]:
+        srv = ReadOnlyWebDashboardServer(
+            get_state=state_fn or self._sample_state, logger=logging.getLogger("test-web-hardening"),
+        )
+        ok, _msg = srv.start("127.0.0.1", 0, password="1234")
+        self.assertTrue(ok)
+        assert srv.bound_address is not None
+        self.addCleanup(srv.stop)
+        return srv, f"http://{srv.bound_address[0]}:{srv.bound_address[1]}"
+
+    def test_repeated_wrong_pins_lock_the_client_out(self) -> None:
+        _srv, base = self._start()
+        for _ in range(5):
+            resp = requests.post(f"{base}/login", data={"password": "0000"}, allow_redirects=False, timeout=3)
+            self.assertEqual(resp.status_code, 401)
+
+        # Even the correct PIN is refused while locked, so a 4-digit PIN
+        # cannot be brute-forced at line speed.
+        locked = requests.post(f"{base}/login", data={"password": "1234"}, allow_redirects=False, timeout=3)
+        self.assertEqual(locked.status_code, 429)
+        self.assertIn("Retry-After", locked.headers)
+
+    def test_successful_login_resets_failure_counter(self) -> None:
+        _srv, base = self._start()
+        for _ in range(4):
+            requests.post(f"{base}/login", data={"password": "0000"}, allow_redirects=False, timeout=3)
+        ok = requests.post(f"{base}/login", data={"password": "1234"}, allow_redirects=False, timeout=3)
+        self.assertEqual(ok.status_code, 303)
+        again = requests.post(f"{base}/login", data={"password": "0000"}, allow_redirects=False, timeout=3)
+        self.assertEqual(again.status_code, 401)
+
+    def test_malformed_or_oversized_login_body_is_rejected(self) -> None:
+        import socket
+
+        srv, _base = self._start()
+        host, port = srv.bound_address  # type: ignore[misc]
+        for length in ("abc", "-5", "999999"):
+            with socket.create_connection((host, port), timeout=3) as sock:
+                sock.sendall(
+                    f"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n".encode("ascii")
+                )
+                status_line = sock.recv(64).split(b"\r\n", 1)[0]
+            self.assertIn(b" 400 ", status_line, length)
+
+    def test_parallel_api_polls_share_one_state_snapshot(self) -> None:
+        calls = {"n": 0}
+
+        def counting_state() -> dict:
+            calls["n"] += 1
+            return self._sample_state()
+
+        _srv, base = self._start(counting_state)
+        session = requests.Session()
+        session.post(f"{base}/login", data={"password": "1234"}, allow_redirects=False, timeout=3)
+        for path in ("/api/overview", "/api/targets", "/api/topology", "/api/incidents"):
+            self.assertEqual(session.get(f"{base}{path}", timeout=3).status_code, 200)
+        self.assertEqual(calls["n"], 1)
+
 
 class EncryptedSshCredentialsTests(unittest.TestCase):
     def test_encrypt_roundtrip_and_no_plaintext_on_disk(self) -> None:
