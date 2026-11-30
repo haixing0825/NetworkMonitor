@@ -166,6 +166,7 @@ class DailyReportSendTests(unittest.TestCase):
             logger=logging.getLogger("test"), config_backup_callback=backup,
         )
         engine._executor = Mock()
+        engine._launch_scheduled_config_backup = Mock()
         boot = datetime(2026, 11, 30, 15, 45, 0)
         engine._init_daily_report_state(now=boot)
 
@@ -174,15 +175,49 @@ class DailyReportSendTests(unittest.TestCase):
         engine._check_daily_report_due(now=datetime(2026, 11, 30, 23, 59, 0))
         engine._check_config_backup_due(now=datetime(2026, 11, 30, 23, 59, 0))
         engine._executor.submit.assert_not_called()
+        engine._launch_scheduled_config_backup.assert_not_called()
 
         # Next day: the suppression lapses and each job fires once at its time.
         engine._check_config_backup_due(now=datetime(2026, 12, 1, 2, 0, 0))
-        engine._executor.submit.assert_not_called()
+        engine._launch_scheduled_config_backup.assert_not_called()
         engine._check_config_backup_due(now=datetime(2026, 12, 1, 2, 31, 0))
         engine._check_daily_report_due(now=datetime(2026, 12, 1, 8, 0, 30))
         engine._check_daily_report_due(now=datetime(2026, 12, 1, 8, 1, 0))
+        engine._launch_scheduled_config_backup.assert_called_once_with()
         submitted = [call.args[0] for call in engine._executor.submit.call_args_list]
-        self.assertEqual(submitted, [engine._run_scheduled_config_backup, engine._send_daily_report])
+        self.assertEqual(submitted, [engine._send_daily_report])
+
+    def test_scheduled_backup_runs_off_the_check_pool_and_single_flight(self) -> None:
+        # Regression: the backup ran on the 8-worker check pool and held a
+        # worker for the whole batch.
+        import threading
+
+        release = threading.Event()
+        started = threading.Event()
+        seen: list[str] = []
+
+        def slow_backup() -> None:
+            seen.append(threading.current_thread().name)
+            started.set()
+            release.wait(5)
+
+        engine = MonitorEngine(
+            targets=[], database=self.database, alert_engine=self.alert, event_queue=queue.Queue(),
+            logger=logging.getLogger("test"), config_backup_callback=slow_backup,
+        )
+        self.addCleanup(engine.shutdown)
+        self.assertTrue(engine._launch_scheduled_config_backup())
+        self.assertTrue(started.wait(5))
+        self.assertEqual(seen, ["config-backup"])
+        self.assertFalse(engine._launch_scheduled_config_backup(), "second run must not overlap")
+        release.set()
+        for _ in range(50):
+            if engine._backup_running.acquire(blocking=False):
+                engine._backup_running.release()
+                break
+            threading.Event().wait(0.05)
+        self.assertTrue(engine._launch_scheduled_config_backup())
+        started.wait(5)
 
     def _run_report_checks(self, times: list[datetime]) -> None:
         from concurrent.futures import Future

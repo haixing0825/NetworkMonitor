@@ -123,6 +123,8 @@ class MonitorEngine:
         self._report_retry_at: datetime | None = None
         # A bounded pool keeps slow HTTP checks from delaying unrelated targets.
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor-check")
+        # Held while a scheduled config backup runs (single-flight).
+        self._backup_running = threading.Lock()
 
     def start(self) -> bool:
         """Start the scheduler, never reviving an older still-stopping thread."""
@@ -506,7 +508,31 @@ class MonitorEngine:
         ):
             self._backup_suppressed_today = True
             self._backup_suppressed_on = wall_now.date()
-            self._executor.submit(self._run_scheduled_config_backup)
+            self._launch_scheduled_config_backup()
+
+    def _launch_scheduled_config_backup(self) -> bool:
+        """Run the backup on its own thread, never on the check pool.
+
+        A batch can take minutes (SSH timeouts across many switches); on the
+        8-worker check pool it would delay unrelated target checks.
+        """
+        if not self._backup_running.acquire(blocking=False):
+            self.logger.warning("上一轮定时交换机配置备份仍在进行，跳过本次触发")
+            return False
+
+        def run() -> None:
+            try:
+                self._run_scheduled_config_backup()
+            finally:
+                self._backup_running.release()
+
+        try:
+            threading.Thread(target=run, name="config-backup", daemon=True).start()
+        except Exception:
+            self._backup_running.release()
+            self.logger.exception("启动定时交换机配置备份线程失败")
+            return False
+        return True
 
     def _check_target(self, task_target: dict[str, Any], stop_event: threading.Event | None) -> None:
         """Execute one network check; internal persistence failures never change it to down."""
