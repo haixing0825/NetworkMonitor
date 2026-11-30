@@ -291,16 +291,41 @@ def host_key_fingerprint(key: Any) -> str:
 
 
 def _load_host_keys(path: Path) -> Any:
+    """Parse the trust file strictly; any unreadable line raises RuntimeError.
+
+    paramiko's own ``HostKeys.load`` silently skips lines it cannot parse
+    (missing fields, unknown key type), which would drop that device's pin
+    and quietly re-trust whatever key it presents next. A damaged trust file
+    must instead make backups refuse to connect until it is repaired.
+    """
     import paramiko
+    from paramiko.hostkeys import HostKeyEntry
 
     keys = paramiko.HostKeys()
-    if path.exists():
+    if not path.exists():
+        return keys
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as error:
+        raise RuntimeError(f"无法读取 SSH 主机密钥信任文件 {path}：{error}") from error
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
         try:
-            keys.load(str(path))
-        except (OSError, ValueError) as error:
-            # A corrupt file must not silently downgrade to "trust anything":
-            # surface it so the caller refuses to connect.
-            raise RuntimeError(f"无法读取 SSH 主机密钥信任文件 {path}：{error}") from error
+            entry = HostKeyEntry.from_line(stripped, lineno)
+        except Exception as error:  # InvalidHostKey, SSHException, ...
+            entry = None
+            detail = str(error)
+        else:
+            detail = "无法识别的格式或密钥类型"
+        if entry is None or entry.key is None:
+            raise RuntimeError(
+                f"SSH 主机密钥信任文件 {path} 第 {lineno} 行已损坏（{detail}），"
+                "为安全起见已拒绝连接。请修复或删除该行后重试（删除后对应设备会重新首次信任）。"
+            )
+        for host_name in entry.hostnames:
+            keys.add(host_name, entry.key.get_name(), entry.key)
     return keys
 
 
@@ -322,9 +347,22 @@ def _save_host_keys_atomic(keys: Any, path: Path) -> None:
 
 
 def _remember_host_key(path: Path, hostname: str, key: Any) -> None:
-    """Persist a first-seen host key; re-read under a lock so parallel workers merge."""
+    """Persist a first-seen host key; re-read under a lock so parallel workers merge.
+
+    The caller decided the host was unknown from a snapshot taken before
+    connecting. If another worker trusted a key for this host meanwhile, a
+    different key here is a changed key, not a new one: refuse it.
+    """
+    import paramiko
+
     with _KNOWN_HOSTS_LOCK:
         keys = _load_host_keys(path)
+        existing = keys.lookup(hostname)
+        if existing:
+            same_type = existing.get(key.get_name())
+            if same_type == key:
+                return
+            raise paramiko.BadHostKeyException(hostname, key, same_type or next(iter(existing.values())))
         keys.add(hostname, key.get_name(), key)
         _save_host_keys_atomic(keys, path)
 
@@ -343,7 +381,10 @@ def forget_host_key(config_dir: Path, address: str, port: int = 22) -> bool:
         keys = _load_host_keys(path)
         if name not in keys:
             return False
-        del keys[name]
+        # HostKeys.__delitem__ drops only the first matching entry; a host can
+        # have one line per key type.
+        while name in keys:
+            del keys[name]
         _save_host_keys_atomic(keys, path)
         return True
 
@@ -359,7 +400,7 @@ def _trust_on_first_use_policy(path: Path, learned: list[str]) -> Any:
 
     class _TrustOnFirstUse(paramiko.MissingHostKeyPolicy):
         def missing_host_key(self, client: Any, hostname: str, key: Any) -> None:
-            _remember_host_key(path, hostname, key)
+            _remember_host_key(path, hostname, key)  # raises if another worker pinned a different key
             client.get_host_keys().add(hostname, key.get_name(), key)
             fingerprint = host_key_fingerprint(key)
             learned.append(fingerprint)
@@ -391,6 +432,12 @@ def _enable_legacy_ssh_algorithms() -> None:
                 setattr(transport, attr, merged)
     except Exception:
         pass
+
+
+def _with_learned_key(result: dict[str, Any], learned: list[str]) -> dict[str, Any]:
+    if learned:
+        result["new_host_key"] = learned[-1]
+    return result
 
 
 def fetch_switch_config_ssh(
@@ -469,11 +516,8 @@ def fetch_switch_config_ssh(
         output = _drain(idle_wait=2.0, max_wait=max(15.0, timeout))
         shell.close()
         if not output.strip():
-            return {"ok": False, "error": "设备返回配置为空，请检查账号权限或厂商命令模板。"}
-        result: dict[str, Any] = {"ok": True, "config_text": output, "vendor": vendor}
-        if learned:
-            result["new_host_key"] = learned[-1]
-        return result
+            return _with_learned_key({"ok": False, "error": "设备返回配置为空，请检查账号权限或厂商命令模板。"}, learned)
+        return _with_learned_key({"ok": True, "config_text": output, "vendor": vendor}, learned)
     except paramiko.BadHostKeyException as error:
         # Raised during key exchange, before authentication: no password sent.
         _logger.error(
@@ -494,7 +538,9 @@ def fetch_switch_config_ssh(
         msg = str(error)
         if password:
             msg = msg.replace(password, "<密码已隐藏>")
-        return {"ok": False, "error": msg}
+        # The key may have been pinned before auth or the shell failed; the
+        # operator still needs to verify that fingerprint.
+        return _with_learned_key({"ok": False, "error": msg}, learned)
     finally:
         try:
             client.close()
@@ -548,6 +594,7 @@ def backup_targets_batch(
             return {
                 "name": name, "address": addr, "ok": False, "changed": False,
                 "error": res.get("error", "备份失败"), "host_key_changed": bool(res.get("host_key_changed")),
+                "new_host_key": res.get("new_host_key", ""),
             }
         saved = save_config_snapshot(
             backup_root,
@@ -569,3 +616,32 @@ def backup_targets_batch(
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(eligible)), thread_name_prefix="cfg-backup") as pool:
         return list(pool.map(_worker, eligible))
+
+
+def summarize_backup_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Split batch results into counts, newly pinned keys, and host-key alerts.
+
+    Scheduled backups run unattended, so a refused key change (possible
+    man-in-the-middle) must be raised as an alert, and keys pinned on first
+    use must be logged for the operator to verify.
+    """
+    ok = [r for r in results if r.get("ok")]
+    changed_keys = [r for r in results if r.get("host_key_changed")]
+    learned = [r for r in results if r.get("new_host_key")]
+    alert = ""
+    if changed_keys:
+        lines = "\n".join(f"> {r.get('name', '')} ({r.get('address', '')})" for r in changed_keys[:20])
+        alert = (
+            "### <font color=\"warning\">交换机 SSH 主机密钥校验失败</font>\n"
+            f"> 以下 {len(changed_keys)} 台设备的 SSH 主机密钥与已信任的不一致，定时配置备份已拒绝连接（未发送密码）。\n"
+            "> 可能遭到中间人攻击，也可能是设备已更换或重新生成了密钥，请人工核实。\n"
+            f"{lines}"
+        )
+    return {
+        "total": len(results),
+        "ok": len(ok),
+        "changed": sum(1 for r in ok if r.get("changed")),
+        "host_key_changed": changed_keys,
+        "new_host_keys": learned,
+        "alert_markdown": alert,
+    }

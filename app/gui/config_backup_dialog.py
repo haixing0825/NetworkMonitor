@@ -329,14 +329,19 @@ class SwitchConfigBackupDialog(tk.Toplevel):
         self.backup_status_var.set(
             f"备份完成：成功 {len(ok_list)} 台（配置有变更 {len(changed)} 台），失败 {len(failed)} 台。"
         )
-        learned = [r for r in ok_list if r.get("new_host_key")]
+        learned = [r for r in results if r.get("new_host_key")]
         if learned:
             self.backup_status_var.set(
                 self.backup_status_var.get() + f" 首次连接 {len(learned)} 台，已记录主机密钥指纹（详见日志）。"
             )
         self._refresh_all()
         if failed:
+            # Key changes first so the 6-line cap never hides the device the
+            # "host key verification failed" title is about.
+            failed.sort(key=lambda r: not r.get("host_key_changed"))
             err_lines = "\n".join(f"· {r['name']} ({r['address']}): {r.get('error', '失败')}" for r in failed[:6])
+            if len(failed) > 6:
+                err_lines += f"\n…… 另有 {len(failed) - 6} 台失败，详见日志"
             if any(r.get("host_key_changed") for r in failed):
                 messagebox.showerror("SSH 主机密钥校验失败", err_lines, parent=self)
             else:
@@ -358,16 +363,21 @@ class SwitchConfigBackupDialog(tk.Toplevel):
         ):
             return
         removed = 0
+        errors: list[str] = []
         for target in picked:
             cred = self._cred_by_id.get(str(target.get("ssh_credential_id") or ""))
             port = int(cred["port"]) if cred else 22
+            label = str(target.get("name") or target.get("address") or "")
             try:
                 if forget_host_key(self._cred_path.parent, str(target.get("address") or ""), port):
                     removed += 1
-            except Exception as error:
-                messagebox.showerror("重置失败", f"无法更新主机密钥信任文件：{error}", parent=self)
-                return
-        self.backup_status_var.set(f"已重置 {removed} 台设备的主机密钥信任，下次备份将重新记录。")
+            except Exception as error:  # keep going: report every device's outcome
+                errors.append(f"· {label}：{error}")
+        status = f"已重置 {removed} 台设备的主机密钥信任，下次备份将重新记录。"
+        if errors:
+            status += f" {len(errors)} 台重置失败。"
+            messagebox.showerror("部分设备重置失败", "\n".join(errors[:6]), parent=self)
+        self.backup_status_var.set(status)
 
     def _jump_to_diff(self, _event: object = None) -> None:
         sel = self.dev_tree.selection()
