@@ -824,6 +824,21 @@ class MonitorDatabase:
         finally:
             connection.close()
 
+    def get_targets_window_stats(
+        self, targets: list[dict[str, Any]], *, hours: int,
+    ) -> dict[str, dict[str, Any]]:
+        """Return full-window availability counts and status-change rows keyed by target key.
+
+        Unlike get_target_history this is not row-limited, so a 30-day report
+        covers all 30 days, and only state changes leave SQLite.
+        """
+        since = (datetime.now() - timedelta(hours=max(1, int(hours)))).isoformat(timespec="seconds")
+        connection = self._connect()
+        try:
+            return {self.target_key(t): _target_window_stats(connection, t, since) for t in targets}
+        finally:
+            connection.close()
+
     def get_target_history(
         self, target: dict[str, Any], *, hours: int = 24, limit: int = 300,
     ) -> list[dict[str, Any]]:
@@ -852,6 +867,54 @@ class MonitorDatabase:
             ]
         finally:
             connection.close()
+
+
+_HAS_WINDOW_FUNCTIONS = sqlite3.sqlite_version_info >= (3, 25, 0)
+
+
+def _target_window_stats(
+    connection: sqlite3.Connection, target: dict[str, Any], since: str,
+) -> dict[str, Any]:
+    """Aggregate availability counts and status-change rows for one target over a window."""
+    params = (target["name"], target["address"], str(target["check_type"]).lower(), since)
+    where = "target_name = ? AND target_addr = ? AND check_type = ? AND check_time >= ?"
+    total, up, down, latency_sum, latency_count = connection.execute(
+        f"""SELECT COUNT(*),
+            SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END),
+            SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END),
+            SUM(latency), COUNT(latency)
+        FROM check_history WHERE {where}""",
+        params,
+    ).fetchone()
+    if _HAS_WINDOW_FUNCTIONS:
+        rows = connection.execute(
+            f"""SELECT status, check_time, error_msg FROM (
+                SELECT status, check_time, error_msg,
+                    LAG(status) OVER (ORDER BY check_time, id) AS prev_status
+                FROM check_history WHERE {where}
+            ) WHERE prev_status IS NULL OR prev_status != status""",
+            params,
+        ).fetchall()
+    else:  # pragma: no cover - SQLite < 3.25 (2018) fallback
+        rows = []
+        previous: str | None = None
+        for row in connection.execute(
+            f"SELECT status, check_time, error_msg FROM check_history WHERE {where} ORDER BY check_time, id",
+            params,
+        ):
+            if row[0] != previous:
+                rows.append(row)
+                previous = row[0]
+    return {
+        "total": int(total or 0),
+        "up": int(up or 0),
+        "down": int(down or 0),
+        "latency_sum": float(latency_sum) if latency_sum is not None else 0.0,
+        "latency_count": int(latency_count or 0),
+        "transitions": [
+            {"status": str(r[0]), "check_time": str(r[1] or ""), "error_msg": str(r[2] or "")} for r in rows
+        ],
+    }
 
 
 def extract_status_transitions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
