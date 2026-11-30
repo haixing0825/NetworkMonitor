@@ -1,6 +1,7 @@
 """Regression tests for the read-only monitoring wall."""
 from __future__ import annotations
 
+import gc
 import tkinter as tk
 import unittest
 
@@ -80,6 +81,10 @@ class MonitorWallPanelTests(unittest.TestCase):
     """The wall can render a shared snapshot without I/O or a worker thread."""
 
     def test_renders_metrics_incident_focus_and_daily_inspection(self) -> None:
+        # Free the Tk interpreter on the main thread: a root left in a reference
+        # cycle and collected later by GC on a worker thread aborts the process
+        # ("Tcl_AsyncDelete: async handler deleted by the wrong thread").
+        self.addCleanup(gc.collect)
         root = tk.Tk()
         root.withdraw()
         try:

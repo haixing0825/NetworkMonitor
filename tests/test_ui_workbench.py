@@ -1,6 +1,7 @@
 """Small, display-safe checks for the personal operations workbench UI."""
 from __future__ import annotations
 
+import gc
 import tkinter as tk
 import queue
 import unittest
@@ -16,6 +17,10 @@ class WorkbenchThemeTests(unittest.TestCase):
     """The chosen light workbench visual language remains intentional."""
 
     def test_light_workbench_theme_registers_primary_and_surface_styles(self) -> None:
+        # Free the Tk interpreter on the main thread: a root left in a reference
+        # cycle and collected later by GC on a worker thread aborts the process
+        # ("Tcl_AsyncDelete: async handler deleted by the wrong thread").
+        self.addCleanup(gc.collect)
         root = tk.Tk()
         root.withdraw()
         try:
@@ -63,6 +68,10 @@ class DashboardPresentationTests(unittest.TestCase):
 
     def test_signal_desk_prioritizes_actionable_exceptions(self) -> None:
         """A single exception should be called out before secondary trend data."""
+        # Free the Tk interpreter on the main thread: a root left in a reference
+        # cycle and collected later by GC on a worker thread aborts the process
+        # ("Tcl_AsyncDelete: async handler deleted by the wrong thread").
+        self.addCleanup(gc.collect)
         root = tk.Tk()
         root.withdraw()
         try:
@@ -96,6 +105,10 @@ class DashboardPresentationTests(unittest.TestCase):
             root.destroy()
 
     def test_dashboard_renders_lightweight_operational_summary(self) -> None:
+        # Free the Tk interpreter on the main thread: a root left in a reference
+        # cycle and collected later by GC on a worker thread aborts the process
+        # ("Tcl_AsyncDelete: async handler deleted by the wrong thread").
+        self.addCleanup(gc.collect)
         root = tk.Tk()
         root.withdraw()
         try:
@@ -167,6 +180,10 @@ class MainWindowWorkbenchTests(unittest.TestCase):
             def get_dashboard_snapshot(self, _targets: list[dict[str, object]]) -> dict[str, object]:
                 return snapshot
 
+        # Free the Tk interpreter on the main thread: a root left in a reference
+        # cycle and collected later by GC on a worker thread aborts the process
+        # ("Tcl_AsyncDelete: async handler deleted by the wrong thread").
+        self.addCleanup(gc.collect)
         root = tk.Tk()
         root.withdraw()
         try:
