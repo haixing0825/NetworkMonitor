@@ -317,6 +317,24 @@ class SwitchConfigBackupAndDiffTests(unittest.TestCase):
             self.assertIn("disk full", by_name["SW-1"]["error"])
             self.assertTrue(by_name["SW-2"]["ok"])
 
+    def test_undecryptable_password_is_reported_and_no_login_attempted(self) -> None:
+        # Regression: a password that no longer decrypts (other machine/user,
+        # replaced salt) became "" and was sent to the switch, surfacing only
+        # as a confusing authentication failure.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "config"
+            creds = save_ssh_credentials(
+                cfg_dir / "ssh_credentials.json",
+                [{"id": "c1", "name": "SW-RO", "username": "ro", "password": "pw", "port": 22, "vendor": "huawei"}],
+            )
+            (cfg_dir / ".cred_salt").write_bytes(b"\x01" * 32)  # key material changed
+            targets = [{"name": "SW-1", "address": "10.0.0.1", "ssh_credential_id": "c1"}]
+            with mock.patch("app.core.config_backup.fetch_switch_config_ssh") as fetch:
+                results = backup_targets_batch(targets, {"c1": creds[0]}, cfg_dir, Path(tmp) / "b")
+            fetch.assert_not_called()
+            self.assertFalse(results[0]["ok"])
+            self.assertIn("无法解密", results[0]["error"])
+
     def test_read_snapshot_text_rejects_paths_outside_the_device_folder(self) -> None:
         from app.core.config_backup import read_snapshot_text
 

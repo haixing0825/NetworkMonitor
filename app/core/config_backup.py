@@ -580,6 +580,14 @@ def backup_targets_batch(
     def _backup_one(target: dict[str, Any], name: str, addr: str) -> dict[str, Any]:
         cred_id = str(target.get("ssh_credential_id") or "").strip()
         cred = decrypt_credential_for_session(credentials_by_id[cred_id], config_dir)
+        if cred.get("decrypt_failed"):
+            return {
+                "name": name, "address": addr, "ok": False, "changed": False,
+                "error": (
+                    f"SSH 凭据模板「{cred.get('name', '')}」的密码无法解密（可能更换了电脑、系统用户，"
+                    "或 config/.cred_salt 被替换），未发起连接。请在「只读 SSH 凭据模板」中重新输入密码并保存。"
+                ),
+            }
         vendor = infer_backup_vendor(str(target.get("ssh_vendor") or cred.get("vendor") or "auto"))
         res = fetch_switch_config_ssh(
             addr,
