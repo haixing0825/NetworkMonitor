@@ -16,6 +16,9 @@ DEFAULT_TIMEOUT_SECONDS = 5.0
 MIN_TIMEOUT_SECONDS = 1.0
 MAX_TIMEOUT_SECONDS = 60.0
 USER_AGENT = "NetworkMonitor/1.0"
+# Only this much of the page is downloaded for keyword matching, so a huge or
+# endless response cannot exhaust memory.
+HTTP_BODY_LIMIT_BYTES = 2 * 1024 * 1024
 # Certificate expiry only needs day resolution, so the extra TLS handshake
 # that reads it is done at most once per host:port per TLS_PROBE_CACHE_SECONDS
 # instead of on every check (every 60s by default).
@@ -102,6 +105,33 @@ def cached_tls_days_left(url: str, timeout: float = 3.0, *, now: float | None = 
     return days_left
 
 
+def _read_capped(response: requests.Response, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    size = 0
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        if not chunk:
+            continue
+        chunks.append(chunk[: limit - size])
+        size += len(chunks[-1])
+        if size >= limit:
+            break
+    return b"".join(chunks)
+
+
+def _decode_body(response: requests.Response, body: bytes) -> str:
+    """Decode with the declared charset, else UTF-8.
+
+    Without a charset in Content-Type, requests assumes ISO-8859-1 for text/*,
+    which garbles UTF-8 Chinese pages so a Chinese keyword never matches.
+    """
+    content_type = str(response.headers.get("Content-Type", "")).lower()
+    encoding = response.encoding if "charset=" in content_type and response.encoding else "utf-8"
+    try:
+        return body.decode(encoding, errors="replace")
+    except LookupError:
+        return body.decode("utf-8", errors="replace")
+
+
 def check(
     address: str,
     *,
@@ -116,17 +146,19 @@ def check(
     check_tls = _as_bool(verify_tls)
     try:
         start = time.perf_counter()
-        response = requests.get(
+        with requests.get(
             url,
             timeout=timeout,
             allow_redirects=True,
             verify=check_tls,
             headers={"User-Agent": USER_AGENT},
-        )
-        latency = round((time.perf_counter() - start) * 1000, 2)
+            stream=True,
+        ) as response:
+            body = _read_capped(response, HTTP_BODY_LIMIT_BYTES)
+            latency = round((time.perf_counter() - start) * 1000, 2)
         if not 200 <= response.status_code < 400:
             return {"status": "down", "latency": latency, "error_msg": f"HTTP 状态码 {response.status_code}"}
-        if marker and marker.casefold() not in response.text.casefold():
+        if marker and marker.casefold() not in _decode_body(response, body).casefold():
             return {
                 "status": "down",
                 "latency": latency,
