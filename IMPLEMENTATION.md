@@ -676,6 +676,14 @@ xvfb-run -a python -m unittest discover -s tests
 | 高 | 配置备份的 SSH 连接使用 `AutoAddPolicy`，不校验交换机主机密钥，局域网内的中间人可以冒充交换机拿到备份密码。现改为 TOFU：密钥变化时在认证前拒绝连接 | `config_backup.py` 中的 `fetch_switch_config_ssh` |
 | 中 | 旧算法兼容函数把 paramiko 5.x 已移除的 SHA1 密钥交换算法和 `ssh-rsa` 也加入了首选列表，遇到只支持这些算法的老交换机时，协商阶段会抛出 `KeyError`。现在只追加 paramiko 实际支持的算法 | `config_backup.py` 中的 `_enable_legacy_ssh_algorithms` |
 | 低 | 读取备份快照时可能被路径穿越；`index.json` 非原子写入；`cryptography` 没写进依赖清单；日志级别写错时保存配置会中断 | 见对应提交 |
+| 中 | 设备详情的“24 小时”曲线只取最近 400 个点，60 秒间隔下实际只有约 6.7 小时，统计数字也只算了这一段。现在读取完整窗口，只在画图时抽样（保留首尾、每段故障和延迟尖峰） | `database.py` 中的 `downsample_history` |
+| 中 | 日报发送失败后当天不再重试。现在失败后每隔 10 分钟重试，当天最多 3 次 | `monitor.py` 中的 `_schedule_report_retry` |
+| 中 | HTTP 检测把整个响应体读进内存；响应头没声明 charset 的 UTF-8 中文页面，中文关键字永远匹配不上。现在最多读 2 MB，并按声明的编码或 UTF-8 解码 | `http_check.py` |
+| 低 | `slow_warning_consecutive` 配置项没有生效。现在要连续 N 次慢响应才发出预警 | `alert.py` |
+| 低 | 定时配置备份占用检测线程池。现在改在独立线程执行，同一时间只允许一个备份 | `monitor.py` 中的 `_launch_scheduled_config_backup` |
+| 低 | Web 线程直接读取界面线程的对象。现在只读取主线程发布的副本 | `web_server.py` 中的 `WebStateHolder`、`main.py` |
+| 低 | 9 个对话框的后台线程出错后，对话框会一直停在“进行中”；网段 SNMP 发现出错后也收不到“完成”信号。现在统一经过 `run_in_background` 处理 | `app/gui/background.py` |
+| 低 | SSH 密码解密失败时，会拿空密码去连设备。现在不发起连接，并给出明确提示 | `ssh_credentials.py`、`config_backup.py` |
 | 性能 | 每次刷新快照都要重新聚合 24 小时数据：200 个目标时，每次刷新从 0.73 秒降到 0.03 秒 | `database.py:700 _hourly_rows` |
 | 性能 | 每收到一个检测结果就在界面线程重建快照，改为每秒最多刷新一次；Web 接口共用一份状态；HTTPS 证书探测增加缓存 | `main_window.py`、`web_server.py:510`、`http_check.py:83` |
 
@@ -698,16 +706,8 @@ xvfb-run -a python -m unittest discover -s tests
 
 | 级别 | 问题 | 位置 |
 |---|---|---|
-| 中 | 设备详情的“24 小时”曲线最多只取 400 个点（`limit=400`）。检测间隔为 60 秒时，实际只覆盖最近约 6.7 小时 | `app/gui/device_detail_dialog.py:309` |
-| 中 | 日报发送失败后，当天的抑制标记不会清除，当天不再重试（只记一条警告日志） | `app/core/monitor.py:428`、`:423` |
-| 低 | 配置项 `slow_warning_consecutive` 有默认值，但代码中没有任何地方读取它。慢响应预警在单次超过阈值时就会触发 | `app/utils/config.py:92`、`app/core/alert.py:41` |
-| 低 | 定时配置备份在监控的检测线程池（8 个线程）里执行，并且会一直等到整批备份完成。设备多、SSH 超时多的时候，会占用一个检测线程很长时间 | `app/core/monitor.py:483`、`app/main.py:70` |
-| 低 | `web_state_provider` 在 HTTP 线程里读取 `MainWindow.targets`、`settings` 和拓扑坐标。这些对象归 Tk 主线程所有，虽然读取时做了浅拷贝，但如果正好在主线程修改时读取，可能读到不一致的数据 | `app/main.py:88` |
-| 低 | 部分对话框的后台线程没有统一捕获异常。异常发生时，对话框可能停在“正在处理”的状态 | `app/gui/*_dialog*.py` 中的 `threading.Thread` |
 | 低 | 运维报告的 `overall_availability` 是各目标可用率的简单平均，没有按采样数加权 | `app/core/ops_reports.py:198` |
-| 低 | HTTP 检测会把整个响应体读进内存（`response.text`），没有大小限制 | `app/core/http_check.py:129` |
 | 低 | 在没有 AppIndicator 的纯 X11 桌面上，pystray 的 Xlib 后端遇到中文标题会失败。异常已被捕获，主程序不受影响 | `app/gui/tray.py` |
-| 低 | `decrypt_secret` 解密失败时直接返回空字符串，用户只会看到“认证失败”，不知道真正原因是密钥变了 | `app/core/ssh_credentials.py:89` |
 
 **硬编码与可维护性**
 
