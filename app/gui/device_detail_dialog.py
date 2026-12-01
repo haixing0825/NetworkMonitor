@@ -1,7 +1,6 @@
 """Unified device detail center: multi-metric charts, SNMP ports/critical toggle, and ops notes."""
 from __future__ import annotations
 
-import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable
@@ -10,6 +9,7 @@ from app.core import snmp_check
 from app.core.assets import validate_warranty_date, warranty_days_left
 from app.core.snmp_check import parse_critical_ports
 from app.utils.database import MonitorDatabase, downsample_history, extract_status_transitions
+from app.gui.background import run_in_background
 
 METRIC_OPTIONS = (
     ("latency", "延迟 (ms)", "#38BDF8", "ms"),
@@ -400,25 +400,25 @@ class DeviceDetailDialog(tk.Toplevel):
         self.snmp_refresh_btn.configure(state=tk.DISABLED)
         self.snmp_status_var.set("正在通过 SNMP 实时采集（含端口带宽采样）...")
 
-        def worker() -> None:
-            data = snmp_check.inspect_device(
-                str(self.target.get("address", "")),
-                port=int(self.target.get("snmp_port", 161)),
-                version=str(self.target.get("snmp_version", "v2c")),
-                community=str(self.target.get("snmp_community", "public")),
-                device_role=str(self.target.get("device_role", "other")),
-                v3_user=str(self.target.get("snmp_v3_user", "")),
-                v3_auth_proto=str(self.target.get("snmp_v3_auth_proto", "SHA")),
-                v3_auth_key=str(self.target.get("snmp_v3_auth_key", "")),
-                v3_priv_proto=str(self.target.get("snmp_v3_priv_proto", "AES")),
-                v3_priv_key=str(self.target.get("snmp_v3_priv_key", "")),
-            )
-            try:
-                self.after(0, lambda: self._render_snmp(data))
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, name="detail-snmp", daemon=True).start()
+        target = dict(self.target)
+        run_in_background(
+            self,
+            lambda: snmp_check.inspect_device(
+                str(target.get("address", "")),
+                port=int(target.get("snmp_port", 161)),
+                version=str(target.get("snmp_version", "v2c")),
+                community=str(target.get("snmp_community", "public")),
+                device_role=str(target.get("device_role", "other")),
+                v3_user=str(target.get("snmp_v3_user", "")),
+                v3_auth_proto=str(target.get("snmp_v3_auth_proto", "SHA")),
+                v3_auth_key=str(target.get("snmp_v3_auth_key", "")),
+                v3_priv_proto=str(target.get("snmp_v3_priv_proto", "AES")),
+                v3_priv_key=str(target.get("snmp_v3_priv_key", "")),
+            ),
+            self._render_snmp,
+            on_error=lambda error: self._render_snmp({"ok": False, "error_msg": str(error)}),
+            name="detail-snmp",
+        )
 
     def _render_snmp(self, data: dict[str, Any]) -> None:
         self._snmp_loading = False

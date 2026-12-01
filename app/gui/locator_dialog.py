@@ -1,12 +1,12 @@
 """ARP / MAC endpoint locator troubleshooting dialog."""
 from __future__ import annotations
 
-import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 from app.core.endpoint_locator import locate_endpoint
+from app.gui.background import run_in_background
 
 
 class EndpointLocatorDialog(tk.Toplevel):
@@ -116,14 +116,13 @@ class EndpointLocatorDialog(tk.Toplevel):
         self.tree.delete(*self.tree.get_children())
         self.summary_var.set("正在并发查询已纳管三层设备 ARP 表与交换机 MAC 转发表，请稍候...")
 
-        def worker() -> None:
-            result = locate_endpoint(query, self._targets, trunk_mac_threshold=threshold)
-            try:
-                self.after(0, lambda: self._on_done(result))
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, name="endpoint-locator", daemon=True).start()
+        run_in_background(
+            self,
+            lambda: locate_endpoint(query, self._targets, trunk_mac_threshold=threshold),
+            self._on_done,
+            on_error=lambda error: self._on_done({"ok": False, "error": str(error)}),
+            name="endpoint-locator",
+        )
 
     def _on_done(self, result: dict[str, Any]) -> None:
         self._scanning = False

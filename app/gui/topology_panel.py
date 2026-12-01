@@ -1,7 +1,6 @@
 """Interactive pure-Tkinter Canvas network topology map and LLDP neighbor discovery dialog."""
 from __future__ import annotations
 
-import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable
@@ -9,6 +8,7 @@ from typing import Any, Callable
 from app.core.snmp_check import discover_lldp_links
 from app.core.topology import NODE_HEIGHT, NODE_WIDTH, build_topology_graph, compute_auto_layout
 from app.gui.theme import PALETTE
+from app.gui.background import run_in_background
 
 _STATE_STYLE = {
     "up": {"fill": "#0D2B24", "outline": "#10B981", "badge": "#10B981", "label": "在线"},
@@ -118,14 +118,20 @@ class LldpDiscoveryDialog(tk.Toplevel):
         self._checked = {}
         self.status_var.set("正在并发扫描 SNMP 设备的 LLDP 邻居信息，请稍候...")
 
-        def worker() -> None:
-            suggestions, scanned = discover_lldp_links(self._targets)
-            try:
-                self.after(0, lambda: self._on_scan_done(suggestions, scanned))
-            except tk.TclError:
-                pass
+        run_in_background(
+            self,
+            lambda: discover_lldp_links(self._targets),
+            lambda outcome: self._on_scan_done(*outcome),
+            on_error=self._on_scan_failed,
+            name="lldp-discovery",
+        )
 
-        threading.Thread(target=worker, name="lldp-discovery", daemon=True).start()
+    def _on_scan_failed(self, error: Exception) -> None:
+        try:
+            self.rescan_btn.configure(state=tk.NORMAL)
+        except tk.TclError:
+            return
+        self.status_var.set(f"LLDP 扫描失败：{error}")
 
     def _on_scan_done(self, suggestions: list[dict[str, Any]], scanned: int) -> None:
         try:
