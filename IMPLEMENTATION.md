@@ -689,6 +689,7 @@ xvfb-run -a python -m unittest discover -s tests
 | 低 | 日报、备份成功后按完成时的日期记账，跨午夜时会把下一天记为“已执行”。现在按领取任务时的日期记账 | `monitor.py` |
 | 维护 | 版本号分散在 5 个文件中。现在有测试逐一核对这 9 处版本号（版本号本身仍需在各文件中手工修改） | `tests/test_version_consistency.py` |
 | 中 | Web 大屏可以不设密码就监听 `0.0.0.0`，局域网内任何人都能看到全部设备的地址、拓扑和故障信息。现在监听非本机地址时必须设置密码，否则拒绝启动，设置对话框也会拦下；升级后受影响的用户启动时会看到说明 | `web_server.py` 中的 `is_loopback_host` |
+| 低 | 运维报告的“整体可用率”其实是各设备可用率的简单平均，标签容易让人误解为全网加权结果。计算口径保持不变（每台设备权重相同，按采样数加权会被检测间隔短的设备主导），标签统一改为“各设备平均可用率”，报告里加了口径说明 | `ops_reports.py`、`ops_dialogs.py`、`web_server.py` |
 | 性能 | 每次刷新快照都要重新聚合 24 小时数据：200 个目标时，每次刷新从 0.73 秒降到 0.03 秒 | `database.py:700 _hourly_rows` |
 | 性能 | 每收到一个检测结果就在界面线程重建快照，改为每秒最多刷新一次；Web 接口共用一份状态；HTTPS 证书探测增加缓存 | `main_window.py`、`web_server.py:510`、`http_check.py:83` |
 
@@ -708,7 +709,6 @@ xvfb-run -a python -m unittest discover -s tests
 
 | 级别 | 问题 | 位置 |
 |---|---|---|
-| 低 | 运维报告的 `overall_availability` 是各目标可用率的简单平均，没有按采样数加权 | `app/core/ops_reports.py:198` |
 | 低 | 在没有 AppIndicator 的纯 X11 桌面上，pystray 的 Xlib 后端遇到中文标题会失败。异常已被捕获，主程序不受影响 | `app/gui/tray.py` |
 
 **硬编码与可维护性**

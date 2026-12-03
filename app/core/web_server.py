@@ -426,7 +426,7 @@ function renderTargets() {{
 function renderIncidents() {{
   const inc = STATE.incidents; if (!inc) return;
   document.getElementById('inc-summary').textContent =
-    `近 ${{inc.days}} 天累计 ${{inc.total_incidents}} 起故障 · 整体可用率 ${{inc.overall_availability != null ? inc.overall_availability.toFixed(2) + '%' : '--'}}`;
+    `近 ${{inc.days}} 天累计 ${{inc.total_incidents}} 起故障 · 各设备平均可用率 ${{inc.overall_availability != null ? inc.overall_availability.toFixed(2) + '%' : '--'}}`;
   const rows = inc.incidents || [];
   document.getElementById('inc-body').innerHTML = rows.length
     ? rows.map(i => `<tr>
