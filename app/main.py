@@ -158,7 +158,11 @@ def run(argv: list[str] | None = None) -> None:
             root.after(2000, publish_web_state_periodically)
 
         root.after(2000, publish_web_state_periodically)
-        web_server.apply_settings(settings)
+        web_ok, web_message = web_server.apply_settings(settings)
+        if not web_ok and not launch_flags["autostart"]:
+            # e.g. an upgraded install exposed on 0.0.0.0 without a password:
+            # explain why the dashboard is off instead of failing silently.
+            root.after(800, lambda: messagebox.showwarning("Web 大屏未启动", web_message, parent=root))
         monitor.start()
         window.sync_monitor_state()
         if launch_flags["autostart"]:

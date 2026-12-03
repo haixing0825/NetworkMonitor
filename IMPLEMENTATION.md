@@ -403,7 +403,7 @@ sequenceDiagram
 
 **鉴权方式**：
 
-- 只有设置了 `web_dashboard_password` 才需要登录。不设密码时，所有接口直接放行（`_is_authenticated`，`web_server.py:580`）。
+- 只有设置了 `web_dashboard_password` 才需要登录，不设密码时所有接口直接放行（`_is_authenticated`）。但**只有监听回环地址时才允许不设密码**：监听 `0.0.0.0`、局域网 IP 或主机名时，`start()` 会拒绝启动，设置对话框也不允许这样保存（`is_loopback_host`）。
 - 密码比较使用 `hmac.compare_digest`。
 - 登录成功后，服务端在内存中生成会话令牌（`secrets.token_urlsafe(32)`，有效期 12 小时），写入 Cookie `nm_ro_session`（`HttpOnly; SameSite=Lax; Path=/`）。程序重启或修改设置后，所有会话失效。
 - 防暴力破解：同一 IP 在 300 秒内输错 5 次，锁定 300 秒，期间返回 429 和 `Retry-After`。
@@ -688,6 +688,7 @@ xvfb-run -a python -m unittest discover -s tests
 | 低 | Linux 单实例锁放在公共的 `/tmp` 下，加锁失败时悄悄放行，第二次启动还会清空正在运行实例的 PID。现在优先放在 `$XDG_RUNTIME_DIR`，以 `O_NOFOLLOW` 和 0600 打开，失败时记录日志 | `autostart.py` |
 | 低 | 日报、备份成功后按完成时的日期记账，跨午夜时会把下一天记为“已执行”。现在按领取任务时的日期记账 | `monitor.py` |
 | 维护 | 版本号分散在 5 个文件中。现在有测试逐一核对这 9 处版本号（版本号本身仍需在各文件中手工修改） | `tests/test_version_consistency.py` |
+| 中 | Web 大屏可以不设密码就监听 `0.0.0.0`，局域网内任何人都能看到全部设备的地址、拓扑和故障信息。现在监听非本机地址时必须设置密码，否则拒绝启动，设置对话框也会拦下；升级后受影响的用户启动时会看到说明 | `web_server.py` 中的 `is_loopback_host` |
 | 性能 | 每次刷新快照都要重新聚合 24 小时数据：200 个目标时，每次刷新从 0.73 秒降到 0.03 秒 | `database.py:700 _hourly_rows` |
 | 性能 | 每收到一个检测结果就在界面线程重建快照，改为每秒最多刷新一次；Web 接口共用一份状态；HTTPS 证书探测增加缓存 | `main_window.py`、`web_server.py:510`、`http_check.py:83` |
 
@@ -698,7 +699,6 @@ xvfb-run -a python -m unittest discover -s tests
 | 级别 | 问题 | 位置 | 建议 |
 |---|---|---|---|
 | 低 | SSH 主机密钥采用 TOFU：**第一次**连接时如果已经被中间人冒充，会把冒充者的密钥记为可信。另外，所用的 paramiko 版本已不再支持只提供 SHA1 密钥交换算法或 `ssh-rsa` 主机密钥的老设备 | `app/core/config_backup.py` | 首次备份后，把日志里记录的指纹与在设备控制台上查到的 SSH 主机密钥指纹逐一核对；需要的话可以增加“预置指纹”功能 |
-| 中 | Web 大屏允许“不设密码，同时监听 `0.0.0.0`”。这种情况下，局域网内任何人都能看到全部设备的地址、拓扑和故障信息 | `web_server.py:580`、`:799` | 监听非回环地址时强制设置密码，或者至少在界面上明确警告 |
 | 中 | Web 大屏只支持 HTTP，PIN 和会话 Cookie 都是明文传输；Cookie 没有 `Secure` 属性 | `web_server.py:747` | 文档中注明只适合可信网段；也可以考虑可选的 TLS |
 | 低 | `/api/health` 不需要鉴权，会暴露版本号 | `web_server.py:650` | 影响很小，可以保持现状 |
 | 低 | Webhook 地址和密钥、SNMP community、v3 密钥、Web 大屏密码都以明文存在 `settings.json` / `targets.json` 中。只有 SSH 密码是加密的 | `app/utils/config.py` | POSIX 系统上这些文件已经是 0600，只有属主能读（有测试固定）。要进一步保护，可以复用 `ssh_credentials` 的加密方式，见 `WORKPLAN.md` C4 |

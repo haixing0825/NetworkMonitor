@@ -14,6 +14,7 @@ from app.core.desktop_alert import as_bool
 from app.integrations.notifiers import parse_custom_headers, render_custom_payload, test_single_channel
 from app.utils.autostart import set_autostart
 from app.gui.background import run_in_background
+from app.core.web_server import exposed_without_password_message, is_loopback_host
 
 DEVICE_ROLE_LABELS = {"switch": "交换机", "server": "服务器", "other": "其他"}
 DEVICE_ROLE_VALUES = {label: value for value, label in DEVICE_ROLE_LABELS.items()}
@@ -1002,6 +1003,10 @@ class SettingsDialog(tk.Toplevel):
                 raise ValueError
         except ValueError:
             messagebox.showerror("输入错误", "Web 大屏端口必须在 1-65535 范围内。", parent=self)
+            return
+        web_host = self.web_host_var.get().strip() or "127.0.0.1"
+        if self.web_enabled_var.get() and not self.web_pass_var.get().strip() and not is_loopback_host(web_host):
+            messagebox.showerror("需要设置访问密码", exposed_without_password_message(web_host), parent=self)
             return
 
         previous_autostart = as_bool(self.settings.get("autostart_enabled", False))
