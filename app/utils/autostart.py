@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Sequence
 
@@ -90,6 +92,21 @@ def set_autostart(enabled: bool) -> tuple[bool, str]:
     return False, "当前操作系统暂不支持自动配置开机自启。"
 
 
+_logger = logging.getLogger("network_monitor")
+
+
+def default_lock_path() -> Path:
+    """Per-user lock location: $XDG_RUNTIME_DIR (private, 0700) when usable.
+
+    The shared /tmp fallback can be pre-created by another user; that case is
+    detected and logged by SingleInstanceGuard instead of silently ignored.
+    """
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    if runtime_dir and os.path.isdir(runtime_dir) and os.access(runtime_dir, os.W_OK):
+        return Path(runtime_dir) / "network-monitor.lock"
+    return Path(tempfile.gettempdir()) / f"network-monitor-{os.getuid()}.lock"
+
+
 class SingleInstanceGuard:
     """Prevent running two instances of NetworkMonitor simultaneously on Windows or Linux."""
 
@@ -117,21 +134,34 @@ class SingleInstanceGuard:
                 return True
 
         if sys.platform.startswith("linux"):
-            try:
-                import fcntl
+            import fcntl
 
-                path = self._lock_path or Path(f"/tmp/network-monitor-{os.getuid()}.lock")
+            path = self._lock_path or default_lock_path()
+            try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                fh = path.open("w", encoding="utf-8")
+                # O_NOFOLLOW: never follow a symlink planted at the lock path.
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            except OSError as error:
+                _logger.warning("无法创建单实例锁 %s（%s），本次启动未启用防多开保护", path, error)
+                return True
+            fh = os.fdopen(fd, "r+", encoding="utf-8")
+            try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fh.write(str(os.getpid()))
-                fh.flush()
-                self._lock_file = fh
-                return True
             except BlockingIOError:
+                fh.close()
                 return False
-            except Exception:
+            except OSError as error:
+                fh.close()
+                _logger.warning("单实例锁 %s 加锁失败（%s），本次启动未启用防多开保护", path, error)
                 return True
+            # Truncate only once we own the lock, so a second launch never
+            # wipes the running instance's PID.
+            fh.seek(0)
+            fh.truncate()
+            fh.write(str(os.getpid()))
+            fh.flush()
+            self._lock_file = fh
+            return True
 
         return True
 
