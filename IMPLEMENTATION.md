@@ -641,9 +641,9 @@ xvfb-run -a python -m unittest discover -s tests
 | 目标 | 命令或流程 | 产物 |
 |---|---|---|
 | Windows 单文件 exe | `python -m PyInstaller --clean --noconfirm build.spec` | `dist/NetworkMonitor.exe`（无控制台窗口，带图标和版本资源） |
-| Windows 安装包 | 用 Inno Setup 编译 `installer/NetworkMonitor.iss`：按用户安装到 `%LOCALAPPDATA%\NetworkMonitor`，不需要管理员权限，卸载时保留数据 | `release/NetworkMonitor-Setup-4.0.0.exe`。**CI 中没有这一步**，需要手动编译 |
+| Windows 安装包 | CI 中自动生成；也可以手动用 Inno Setup 编译 `installer/NetworkMonitor.iss`：按用户安装到 `%LOCALAPPDATA%\NetworkMonitor`，不需要管理员权限，卸载时保留数据 | `release/NetworkMonitor-Setup-4.0.0.exe` |
 | 麒麟 / Debian | `./scripts/build_kylin.sh`：创建 `.venv-kylin`，跑测试，PyInstaller 打包，`dpkg-deb` 生成安装包 | `release/network-monitor_4.0.0_<arch>.deb`，安装到 `/opt/network-monitor`，并创建 `/usr/local/bin/network-monitor` 和桌面入口 |
-| CI 发布 | 推送 `v*` 标签或手动触发，依次执行：Windows 构建并跑测试，Linux x64/arm64 矩阵构建，然后用下载的产物创建或更新 GitHub Release | `.github/workflows/release.yml` |
+| CI 发布 | 推送 `v*` 标签或手动触发（需填写标签），依次执行：先检查标签与 `APP_VERSION` 一致（`scripts/check_release_version.py`）；Windows 跑测试、构建 exe 并用 Inno Setup 生成安装包；Linux x64/arm64 矩阵先在 xvfb 下跑测试再构建；最后用下载的产物创建或更新 GitHub Release | `.github/workflows/release.yml` |
 
 `build.spec` 的要点：
 
@@ -690,6 +690,7 @@ xvfb-run -a python -m unittest discover -s tests
 | 维护 | 版本号分散在 5 个文件中。现在有测试逐一核对这 9 处版本号（版本号本身仍需在各文件中手工修改） | `tests/test_version_consistency.py` |
 | 中 | Web 大屏可以不设密码就监听 `0.0.0.0`，局域网内任何人都能看到全部设备的地址、拓扑和故障信息。现在监听非本机地址时必须设置密码，否则拒绝启动，设置对话框也会拦下；升级后受影响的用户启动时会看到说明 | `web_server.py` 中的 `is_loopback_host` |
 | 低 | 运维报告的“整体可用率”其实是各设备可用率的简单平均，标签容易让人误解为全网加权结果。计算口径保持不变（每台设备权重相同，按采样数加权会被检测间隔短的设备主导），标签统一改为“各设备平均可用率”，报告里加了口径说明 | `ops_reports.py`、`ops_dialogs.py`、`web_server.py` |
+| 维护 | 发布流程：新增标签与 `APP_VERSION` 一致性检查；Linux 构建任务改为先跑测试；去掉过期的 `"2.1.0"` 版本兜底值；Windows 任务用 Inno Setup 生成安装包。**这些改动尚未在 GitHub Actions 上实际运行过** | `.github/workflows/release.yml`、`scripts/check_release_version.py` |
 | 性能 | 每次刷新快照都要重新聚合 24 小时数据：200 个目标时，每次刷新从 0.73 秒降到 0.03 秒 | `database.py:700 _hourly_rows` |
 | 性能 | 每收到一个检测结果就在界面线程重建快照，改为每秒最多刷新一次；Web 接口共用一份状态；HTTPS 证书探测增加缓存 | `main_window.py`、`web_server.py:510`、`http_check.py:83` |
 
@@ -719,4 +720,3 @@ xvfb-run -a python -m unittest discover -s tests
 | TCP 检测超时固定为 3 秒，SNMP 默认超时 3 秒，SSH 备份超时 15 秒，都不能按目标配置 | `tcp_check.py:26`、`snmp_check.py:948`、`config_backup.py:296` |
 | 状态过期阈值固定为 `max(120 秒, interval × 2)` | `app/utils/database.py:771` |
 | `main_window.py`（约 1570 行）和 `snmp_check.py`（约 1450 行）文件过大，界面逻辑和业务逻辑混在一起 | — |
-| Windows 安装包没有接入 CI，需要手动用 Inno Setup 编译。另外，Linux 发布任务不跑测试，`.deb` 版本号的兜底值是过期的 `"2.1.0"` | `.github/workflows/release.yml` |
