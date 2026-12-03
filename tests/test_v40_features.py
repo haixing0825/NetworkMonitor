@@ -173,6 +173,28 @@ class ReadOnlyWebDashboardTests(unittest.TestCase):
         self.assertEqual(codes.count(401), 5, codes)
         self.assertEqual(codes.count(429), 5, codes)
 
+    def test_dashboard_sets_csp_whose_nonce_matches_every_script(self) -> None:
+        import re
+
+        _srv, base = self._start()
+        session = requests.Session()
+        session.post(f"{base}/login", data={"password": "1234"}, timeout=3)
+        nonces = []
+        for _ in range(2):
+            page = session.get(f"{base}/", timeout=3)
+            csp = page.headers["Content-Security-Policy"]
+            nonce = re.search(r"script-src 'nonce-([^']+)'", csp).group(1)
+            scripts = re.findall(r"<script\b[^>]*>", page.text)
+            self.assertTrue(scripts)
+            self.assertTrue(all(f'nonce="{nonce}"' in tag for tag in scripts), scripts)
+            self.assertIn("default-src 'none'", csp)
+            nonces.append(nonce)
+        self.assertNotEqual(nonces[0], nonces[1], "nonce must be fresh per response")
+
+        for path in ("/api/overview", "/login"):
+            resp = session.get(f"{base}{path}", timeout=3, allow_redirects=False)
+            self.assertIn("script-src 'none'", resp.headers["Content-Security-Policy"], path)
+
     def test_successful_login_resets_failure_counter(self) -> None:
         _srv, base = self._start()
         for _ in range(4):
