@@ -718,6 +718,5 @@ xvfb-run -a python -m unittest discover -s tests
 | 检测线程池大小固定为 8，不能配置 | `app/core/monitor.py:118` |
 | TCP 检测超时固定为 3 秒，SNMP 默认超时 3 秒，SSH 备份超时 15 秒，都不能按目标配置 | `tcp_check.py:26`、`snmp_check.py:948`、`config_backup.py:296` |
 | 状态过期阈值固定为 `max(120 秒, interval × 2)` | `app/utils/database.py:771` |
-| 默认示例目标中有公网地址 `8.8.8.8`，在纯内网环境下会一直显示为异常 | `app/utils/config.py:41` |
 | `main_window.py`（约 1570 行）和 `snmp_check.py`（约 1450 行）文件过大，界面逻辑和业务逻辑混在一起 | — |
 | Windows 安装包没有接入 CI，需要手动用 Inno Setup 编译。另外，Linux 发布任务不跑测试，`.deb` 版本号的兜底值是过期的 `"2.1.0"` | `.github/workflows/release.yml` |

@@ -15,30 +15,12 @@ from typing import Any
 
 CONFIG_VERSION = 3
 
+# The app targets offline intranets: ship only a LAN example, never a public
+# address that would show as down (and alert) on every fresh install.
 DEFAULT_TARGETS = [
     {
         "name": "内网网关示例",
         "address": "192.168.1.1",
-        "check_type": "ping",
-        "device_role": "other",
-        "group": "默认",
-        "interval": 60,
-        "alert_enabled": True,
-        "enabled": True,
-        "snmp_port": 161,
-        "snmp_version": "v2c",
-        "snmp_community": "public",
-        "http_expected_text": "",
-        "http_timeout_seconds": 5,
-        "http_verify_tls": True,
-        "asset_tag": "",
-        "location": "",
-        "owner": "",
-        "warranty_until": "",
-    },
-    {
-        "name": "公共 DNS 示例",
-        "address": "8.8.8.8",
         "check_type": "ping",
         "device_role": "other",
         "group": "默认",
