@@ -43,11 +43,26 @@ jobs:
         run: python -B -m unittest discover -s tests -v
       - name: Build NetworkMonitor.exe
         run: python -m PyInstaller --clean --noconfirm build.spec
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          & $iscc installer\NetworkMonitor.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          # Stage flat: the publish job uploads artifacts/* as release files.
+          New-Item -ItemType Directory -Force release-win | Out-Null
+          Copy-Item dist\NetworkMonitor.exe release-win\
+          Copy-Item release\NetworkMonitor-Setup-*.exe release-win\
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/NetworkMonitor.exe
+          path: release-win/*
+          if-no-files-found: error
 
   build-linux:
     name: Build Kylin/Linux (${{ matrix.arch_label }})
@@ -147,7 +162,7 @@ jobs:
               --repo "${{ github.repository }}" \
               --title "网哨 ${TAG} (Windows & 银河麒麟/Linux)" \
               --notes "## 跨平台安装包说明
-          - **Windows (64位)**：下载 \`NetworkMonitor.exe\` 直接双击运行。
+          - **Windows (64位)**：下载 \`NetworkMonitor-Setup-*.exe\` 安装（无需管理员权限，卸载时保留数据），或下载 \`NetworkMonitor.exe\` 直接双击运行。
           - **银河麒麟 V10 / Linux (x86_64)**：下载 \`network-monitor_*_amd64.deb\` 执行 \`sudo dpkg -i\` 安装，或直接运行 \`NetworkMonitor-linux-amd64\`。
           - **银河麒麟 V10 / Linux (ARM64 飞腾/鲲鹏)**：下载 \`network-monitor_*_arm64.deb\` 执行 \`sudo dpkg -i\` 安装，或直接运行 \`NetworkMonitor-linux-arm64\`。"
           fi
