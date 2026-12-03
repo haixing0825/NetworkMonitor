@@ -1067,17 +1067,20 @@ def discover_snmp_devices(
             result_queue.put({"probed": addr, "device": res})
         return res
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(addresses))), thread_name_prefix="snmp-discover") as pool:
-        futures = [pool.submit(worker, addr) for addr in addresses]
-        for fut in futures:
-            if stop_event and stop_event.is_set():
-                break
-            item = fut.result()
-            if item is not None:
-                found.append(item)
-
-    if result_queue is not None:
-        result_queue.put({"done": True})
+    try:
+        with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(addresses))), thread_name_prefix="snmp-discover") as pool:
+            futures = [pool.submit(worker, addr) for addr in addresses]
+            for fut in futures:
+                if stop_event and stop_event.is_set():
+                    break
+                item = fut.result()
+                if item is not None:
+                    found.append(item)
+    finally:
+        # The dialog polls until "done"; a probe that raises must not leave
+        # it scanning forever.
+        if result_queue is not None:
+            result_queue.put({"done": True})
     return found
 
 

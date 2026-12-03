@@ -10,7 +10,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any
 
-from app.utils.database import MonitorDatabase, extract_status_transitions
+from app.utils.database import MonitorDatabase, downsample_history, extract_status_transitions
 from app.utils.netutil import is_safe_host_argument
 
 
@@ -81,11 +81,13 @@ class TargetHistoryDialog(tk.Toplevel):
     def _load_data(self) -> None:
         hours = self._hours_var.get()
         try:
-            self._records = self.database.get_target_history(self.target, hours=hours, limit=400)
+            self._records = self.database.get_target_history(self.target, hours=hours, limit=None)
         except Exception as error:
             self.summary_var.set(f"读取历史记录失败：{error}")
             self._records = []
+            self._chart_records = []
             return
+        self._chart_records = downsample_history(self._records)
 
         total = len(self._records)
         up = sum(1 for r in self._records if r["status"] == "up")
@@ -109,12 +111,13 @@ class TargetHistoryDialog(tk.Toplevel):
             self.tree.insert("", tk.END, values=(ev["time"], change_txt, ev["duration"], ev["error_msg"]), tags=(tag,))
 
     def _draw_chart(self) -> None:
+        records = getattr(self, "_chart_records", self._records)
         if not self.canvas.winfo_exists():
             return
         c = self.canvas
         c.delete("all")
         w, h = max(240, c.winfo_width()), max(140, c.winfo_height())
-        if not self._records:
+        if not records:
             c.create_text(w / 2, h / 2, text="暂无历史采样数据", fill="#94A3B8", font=("Microsoft YaHei UI", 10))
             return
 
@@ -122,7 +125,7 @@ class TargetHistoryDialog(tk.Toplevel):
         plot_w = max(40, w - pad_l - pad_r)
         plot_h = max(40, h - pad_t - pad_b)
 
-        latencies = [float(r["latency"]) for r in self._records if r.get("latency") is not None]
+        latencies = [float(r["latency"]) for r in records if r.get("latency") is not None]
         max_val = max(latencies) if latencies else 10.0
         y_top = max(5.0, max_val * 1.15)
 
@@ -133,10 +136,10 @@ class TargetHistoryDialog(tk.Toplevel):
             c.create_line(pad_l, y, w - pad_r, y, fill="#1E293B", dash=(3, 3))
             c.create_text(pad_l - 6, y, anchor="e", text=f"{val:.0f}", fill="#94A3B8", font=("Segoe UI", 8))
 
-        n = len(self._records)
+        n = len(records)
         step_x = plot_w / max(1, n - 1)
         prev_pt: tuple[float, float] | None = None
-        for idx, rec in enumerate(self._records):
+        for idx, rec in enumerate(records):
             x = pad_l + idx * step_x
             if rec["status"] == "down" or rec.get("latency") is None:
                 c.create_oval(x - 3, pad_t + plot_h - 6, x + 3, pad_t + plot_h, fill="#F43F5E", outline="")
@@ -149,8 +152,8 @@ class TargetHistoryDialog(tk.Toplevel):
             prev_pt = (x, y)
 
         # Start / end timestamps
-        first_t = str(self._records[0].get("check_time", "")).replace("T", " ")[-8:]
-        last_t = str(self._records[-1].get("check_time", "")).replace("T", " ")[-8:]
+        first_t = str(records[0].get("check_time", "")).replace("T", " ")[-8:]
+        last_t = str(records[-1].get("check_time", "")).replace("T", " ")[-8:]
         c.create_text(pad_l, h - 10, anchor="w", text=first_t, fill="#64748B", font=("Segoe UI", 8))
         c.create_text(w - pad_r, h - 10, anchor="e", text=last_t, fill="#64748B", font=("Segoe UI", 8))
 

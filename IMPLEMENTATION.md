@@ -676,6 +676,18 @@ xvfb-run -a python -m unittest discover -s tests
 | 高 | 配置备份的 SSH 连接使用 `AutoAddPolicy`，不校验交换机主机密钥，局域网内的中间人可以冒充交换机拿到备份密码。现改为 TOFU：密钥变化时在认证前拒绝连接 | `config_backup.py` 中的 `fetch_switch_config_ssh` |
 | 中 | 旧算法兼容函数把 paramiko 5.x 已移除的 SHA1 密钥交换算法和 `ssh-rsa` 也加入了首选列表，遇到只支持这些算法的老交换机时，协商阶段会抛出 `KeyError`。现在只追加 paramiko 实际支持的算法 | `config_backup.py` 中的 `_enable_legacy_ssh_algorithms` |
 | 低 | 读取备份快照时可能被路径穿越；`index.json` 非原子写入；`cryptography` 没写进依赖清单；日志级别写错时保存配置会中断 | 见对应提交 |
+| 中 | 设备详情的“24 小时”曲线只取最近 400 个点，60 秒间隔下实际只有约 6.7 小时，统计数字也只算了这一段。现在读取完整窗口，只在画图时抽样（保留首尾、每段故障和延迟尖峰） | `database.py` 中的 `downsample_history` |
+| 中 | 日报发送失败后当天不再重试。现在失败后每隔 10 分钟重试，当天最多 3 次 | `monitor.py` 中的 `_schedule_report_retry` |
+| 中 | HTTP 检测把整个响应体读进内存；响应头没声明 charset 的 UTF-8 中文页面，中文关键字永远匹配不上。现在最多读 2 MB，并按声明的编码或 UTF-8 解码 | `http_check.py` |
+| 低 | `slow_warning_consecutive` 配置项没有生效。现在要连续 N 次慢响应才发出预警 | `alert.py` |
+| 低 | 定时配置备份占用检测线程池。现在改在独立线程执行，同一时间只允许一个备份 | `monitor.py` 中的 `_launch_scheduled_config_backup` |
+| 低 | Web 线程直接读取界面线程的对象。现在只读取主线程发布的副本 | `web_server.py` 中的 `WebStateHolder`、`main.py` |
+| 低 | 9 个对话框的后台线程出错后，对话框会一直停在“进行中”；网段 SNMP 发现出错后也收不到“完成”信号。现在统一经过 `run_in_background` 处理 | `app/gui/background.py` |
+| 低 | SSH 密码解密失败时，会拿空密码去连设备。现在不发起连接，并给出明确提示 | `ssh_credentials.py`、`config_backup.py` |
+| 低 | Web 大屏没有 `Content-Security-Policy`。现在每个响应都带 CSP，页面脚本只能凭每次请求新生成的 nonce 执行；因为页面大量使用内联 `style` 属性，`style-src` 仍需保留 `'unsafe-inline'` | `web_server.py` 中的 `content_security_policy` |
+| 低 | Linux 单实例锁放在公共的 `/tmp` 下，加锁失败时悄悄放行，第二次启动还会清空正在运行实例的 PID。现在优先放在 `$XDG_RUNTIME_DIR`，以 `O_NOFOLLOW` 和 0600 打开，失败时记录日志 | `autostart.py` |
+| 低 | 日报、备份成功后按完成时的日期记账，跨午夜时会把下一天记为“已执行”。现在按领取任务时的日期记账 | `monitor.py` |
+| 维护 | 版本号分散在 5 个文件中。现在有测试逐一核对这 9 处版本号（版本号本身仍需在各文件中手工修改） | `tests/test_version_consistency.py` |
 | 性能 | 每次刷新快照都要重新聚合 24 小时数据：200 个目标时，每次刷新从 0.73 秒降到 0.03 秒 | `database.py:700 _hourly_rows` |
 | 性能 | 每收到一个检测结果就在界面线程重建快照，改为每秒最多刷新一次；Web 接口共用一份状态；HTTPS 证书探测增加缓存 | `main_window.py`、`web_server.py:510`、`http_check.py:83` |
 
@@ -688,35 +700,24 @@ xvfb-run -a python -m unittest discover -s tests
 | 低 | SSH 主机密钥采用 TOFU：**第一次**连接时如果已经被中间人冒充，会把冒充者的密钥记为可信。另外，所用的 paramiko 版本已不再支持只提供 SHA1 密钥交换算法或 `ssh-rsa` 主机密钥的老设备 | `app/core/config_backup.py` | 首次备份后，把日志里记录的指纹与在设备控制台上查到的 SSH 主机密钥指纹逐一核对；需要的话可以增加“预置指纹”功能 |
 | 中 | Web 大屏允许“不设密码，同时监听 `0.0.0.0`”。这种情况下，局域网内任何人都能看到全部设备的地址、拓扑和故障信息 | `web_server.py:580`、`:799` | 监听非回环地址时强制设置密码，或者至少在界面上明确警告 |
 | 中 | Web 大屏只支持 HTTP，PIN 和会话 Cookie 都是明文传输；Cookie 没有 `Secure` 属性 | `web_server.py:747` | 文档中注明只适合可信网段；也可以考虑可选的 TLS |
-| 低 | 没有 `Content-Security-Policy` 响应头。页面输出已经做了 `esc()` 转义，但缺少第二道防线 | `web_server.py:620 _send_bytes` | 增加 `default-src 'self'`。因为脚本是内联的，需要配合 nonce 或 hash 使用 |
 | 低 | `/api/health` 不需要鉴权，会暴露版本号 | `web_server.py:650` | 影响很小，可以保持现状 |
-| 低 | Webhook 地址和密钥、SNMP community、v3 密钥、Web 大屏密码都以明文存在 `settings.json` / `targets.json` 中。只有 SSH 密码是加密的 | `app/utils/config.py` | 可以复用 `ssh_credentials` 的加密方式；至少在 POSIX 系统上把文件权限设为 0600 |
+| 低 | Webhook 地址和密钥、SNMP community、v3 密钥、Web 大屏密码都以明文存在 `settings.json` / `targets.json` 中。只有 SSH 密码是加密的 | `app/utils/config.py` | POSIX 系统上这些文件已经是 0600，只有属主能读（有测试固定）。要进一步保护，可以复用 `ssh_credentials` 的加密方式，见 `WORKPLAN.md` C4 |
 | 低 | SSH 凭据密钥由主机名、登录名和本机盐派生。盐和密文放在同一个 `config/` 目录下，本机上能读这个目录的人都能解密 | `ssh_credentials.py:60` | 属于设计上的取舍。Windows 可以改用 DPAPI，Linux 可以改用 Secret Service |
-| 低 | Linux 单实例锁文件固定在 `/tmp/network-monitor-<uid>.lock`。如果其他用户抢先创建了同名文件，`open("w")` 会抛出权限错误，代码捕获后直接返回 True（`except Exception: return True`），单实例保护就失效了，可能同时运行两个实例并重复告警 | `app/utils/autostart.py:118` | 改放到 `$XDG_RUNTIME_DIR` |
 
 **潜在 Bug 与功能缺陷**
 
 | 级别 | 问题 | 位置 |
 |---|---|---|
-| 中 | 设备详情的“24 小时”曲线最多只取 400 个点（`limit=400`）。检测间隔为 60 秒时，实际只覆盖最近约 6.7 小时 | `app/gui/device_detail_dialog.py:309` |
-| 中 | 日报发送失败后，当天的抑制标记不会清除，当天不再重试（只记一条警告日志） | `app/core/monitor.py:428`、`:423` |
-| 低 | 配置项 `slow_warning_consecutive` 有默认值，但代码中没有任何地方读取它。慢响应预警在单次超过阈值时就会触发 | `app/utils/config.py:92`、`app/core/alert.py:41` |
-| 低 | 定时配置备份在监控的检测线程池（8 个线程）里执行，并且会一直等到整批备份完成。设备多、SSH 超时多的时候，会占用一个检测线程很长时间 | `app/core/monitor.py:483`、`app/main.py:70` |
-| 低 | `web_state_provider` 在 HTTP 线程里读取 `MainWindow.targets`、`settings` 和拓扑坐标。这些对象归 Tk 主线程所有，虽然读取时做了浅拷贝，但如果正好在主线程修改时读取，可能读到不一致的数据 | `app/main.py:88` |
-| 低 | 部分对话框的后台线程没有统一捕获异常。异常发生时，对话框可能停在“正在处理”的状态 | `app/gui/*_dialog*.py` 中的 `threading.Thread` |
 | 低 | 运维报告的 `overall_availability` 是各目标可用率的简单平均，没有按采样数加权 | `app/core/ops_reports.py:198` |
-| 低 | HTTP 检测会把整个响应体读进内存（`response.text`），没有大小限制 | `app/core/http_check.py:129` |
 | 低 | 在没有 AppIndicator 的纯 X11 桌面上，pystray 的 Xlib 后端遇到中文标题会失败。异常已被捕获，主程序不受影响 | `app/gui/tray.py` |
-| 低 | `decrypt_secret` 解密失败时直接返回空字符串，用户只会看到“认证失败”，不知道真正原因是密钥变了 | `app/core/ssh_credentials.py:89` |
 
 **硬编码与可维护性**
 
 | 问题 | 位置 |
 |---|---|
-| 版本号 `4.0.0` 在 5 个文件里各写了一遍，升级版本时需要手动同步 | `app/version.py`、`scripts/build_kylin.sh`、`installer/NetworkMonitor.iss`、`installer/version_info.txt`、`README.md` |
 | 检测线程池大小固定为 8，不能配置 | `app/core/monitor.py:118` |
 | TCP 检测超时固定为 3 秒，SNMP 默认超时 3 秒，SSH 备份超时 15 秒，都不能按目标配置 | `tcp_check.py:26`、`snmp_check.py:948`、`config_backup.py:296` |
 | 状态过期阈值固定为 `max(120 秒, interval × 2)` | `app/utils/database.py:771` |
 | 默认示例目标中有公网地址 `8.8.8.8`，在纯内网环境下会一直显示为异常 | `app/utils/config.py:41` |
 | `main_window.py`（约 1570 行）和 `snmp_check.py`（约 1450 行）文件过大，界面逻辑和业务逻辑混在一起 | — |
-| Windows 安装包没有接入 CI，需要手动用 Inno Setup 编译 | `.github/workflows/release.yml` |
+| Windows 安装包没有接入 CI，需要手动用 Inno Setup 编译。另外，Linux 发布任务不跑测试，`.deb` 版本号的兜底值是过期的 `"2.1.0"` | `.github/workflows/release.yml` |

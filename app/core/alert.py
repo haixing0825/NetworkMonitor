@@ -32,15 +32,20 @@ def is_target_muted(target: dict[str, Any], now: datetime | None = None) -> bool
 
 def evaluate_performance_warnings(
     target: dict[str, Any], result: dict[str, Any], settings: dict[str, Any],
+    *, slow_consecutive_met: bool = True,
 ) -> list[str]:
-    """Check an 'up' result for slow latency, SNMP resource thresholds, or expiring TLS certs."""
+    """Check an 'up' result for slow latency, SNMP resource thresholds, or expiring TLS certs.
+
+    ``slow_consecutive_met`` lets the caller require several consecutive slow
+    results (``slow_warning_consecutive``) before the slow-response warning.
+    """
     if result.get("status") != "up":
         return []
     warnings: list[str] = []
 
     slow_ms = max(0, int(settings.get("slow_warning_threshold_ms", 0) or 0))
     latency = result.get("latency")
-    if slow_ms > 0 and latency is not None:
+    if slow_ms > 0 and latency is not None and slow_consecutive_met:
         try:
             lat_val = float(latency)
             if lat_val >= slow_ms:
@@ -157,6 +162,8 @@ class AlertEngine:
         self._state_store = state_store
         self._states = self._load_states()
         self._warning_cooldowns: dict[str, datetime] = {}
+        # Consecutive slow 'up' results per target, for slow_warning_consecutive.
+        self._slow_streaks: dict[str, int] = {}
         self._recent_failures: collections.deque[tuple[float, str, str]] = collections.deque()
         self._last_correlation_alert: datetime | None = None
         self._latest_status_by_name: dict[str, str] = {}
@@ -211,8 +218,21 @@ class AlertEngine:
     def _key(target: dict[str, Any]) -> str:
         return f"{target['name']}|{target['address']}|{target['check_type']}"
 
+    def _update_slow_streak(self, target: dict[str, Any], result: dict[str, Any]) -> None:
+        slow_ms = max(0, int(self.settings.get("slow_warning_threshold_ms", 0) or 0))
+        slow = False
+        if slow_ms > 0 and result.get("status") == "up" and result.get("latency") is not None:
+            try:
+                slow = float(result["latency"]) >= slow_ms
+            except (TypeError, ValueError):
+                slow = False
+        key = self._key(target)
+        with self._lock:
+            self._slow_streaks[key] = self._slow_streaks.get(key, 0) + 1 if slow else 0
+
     def process(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
         """Process one result, without holding state locks during webhook I/O."""
+        self._update_slow_streak(target, result)
         t_name = str(target.get("name", ""))
         if t_name:
             with self._lock:
@@ -277,7 +297,15 @@ class AlertEngine:
         return action if delivered else None
 
     def _maybe_send_warning(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
-        warnings = evaluate_performance_warnings(target, result, self.settings)
+        try:
+            required = max(1, int(self.settings.get("slow_warning_consecutive", 3) or 1))
+        except (TypeError, ValueError):
+            required = 3
+        with self._lock:
+            streak = self._slow_streaks.get(self._key(target), 0)
+        warnings = evaluate_performance_warnings(
+            target, result, self.settings, slow_consecutive_met=streak >= required,
+        )
         if not warnings:
             return None
         key = self._key(target)

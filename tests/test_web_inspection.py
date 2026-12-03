@@ -7,7 +7,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, patch
 
 from app.core import http_check
 from app.core.monitor import MonitorEngine
@@ -28,11 +28,20 @@ class _DeviceLoginHandler(BaseHTTPRequestHandler):
         """Keep the test output focused on unittest results."""
 
 
+def _fake_response(status_code: int, text: str) -> MagicMock:
+    """A streamed requests.Response stand-in usable as a context manager."""
+    response = MagicMock(status_code=status_code, encoding="utf-8")
+    response.headers = {"Content-Type": "text/html; charset=utf-8"}
+    response.iter_content.return_value = [text.encode("utf-8")]
+    response.__enter__.return_value = response
+    return response
+
+
 class HttpInspectionTests(unittest.TestCase):
     """A website is healthy only when its response and optional marker match."""
 
     def test_accepts_self_signed_device_page_and_expected_text(self) -> None:
-        response = Mock(status_code=200, text="<title>防火墙管理登录</title>")
+        response = _fake_response(200, "<title>防火墙管理登录</title>")
         with patch("app.core.http_check.requests.get", return_value=response) as get:
             result = http_check.check(
                 "https://firewall.example.test/login",
@@ -49,10 +58,11 @@ class HttpInspectionTests(unittest.TestCase):
             allow_redirects=True,
             verify=False,
             headers={"User-Agent": "NetworkMonitor/1.0"},
+            stream=True,
         )
 
     def test_marks_page_down_when_expected_text_is_missing(self) -> None:
-        response = Mock(status_code=200, text="<title>设备维护中</title>")
+        response = _fake_response(200, "<title>设备维护中</title>")
         with patch("app.core.http_check.requests.get", return_value=response):
             result = http_check.check("https://device.example.test", expected_text="登录")
 
@@ -60,14 +70,14 @@ class HttpInspectionTests(unittest.TestCase):
         self.assertIn("预期文本未找到", result["error_msg"])
 
     def test_clamps_timeout_to_a_safe_range(self) -> None:
-        response = Mock(status_code=200, text="ok")
+        response = _fake_response(200, "ok")
         with patch("app.core.http_check.requests.get", return_value=response) as get:
             http_check.check("portal.example.test", timeout_seconds=999)
 
         self.assertEqual(get.call_args.kwargs["timeout"], 60.0)
 
     def test_accepts_false_string_from_hand_edited_json_for_tls_check(self) -> None:
-        response = Mock(status_code=200, text="ok")
+        response = _fake_response(200, "ok")
         with patch("app.core.http_check.requests.get", return_value=response) as get:
             http_check.check("https://device.example.test", verify_tls="false")
 

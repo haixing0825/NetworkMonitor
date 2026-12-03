@@ -17,7 +17,7 @@ from app.core.config_backup import backup_targets_batch, summarize_backup_result
 from app.core.monitor import MonitorEngine
 from app.core.snmp_profiles import load_custom_profiles, set_custom_profiles
 from app.core.ssh_credentials import load_ssh_credentials
-from app.core.web_server import ReadOnlyWebDashboardServer
+from app.core.web_server import ReadOnlyWebDashboardServer, WebStateHolder
 from app.gui.main_window import MainWindow
 from app.integrations.notifiers import MultiChannelNotifier
 from app.utils.autostart import SingleInstanceGuard, parse_launch_args
@@ -95,12 +95,27 @@ def run(argv: list[str] | None = None) -> None:
         )
 
         window_holder: list[MainWindow] = []
+        web_state = WebStateHolder()
+
+        def publish_web_state() -> None:
+            """Main thread only: hand a copy of GUI-owned state to the web server."""
+            if window_holder:
+                win = window_holder[0]
+                web_state.publish(
+                    targets=win.targets, settings=win.settings, topology_positions=win._topology_positions,
+                )
 
         def web_state_provider() -> dict:
-            win = window_holder[0] if window_holder else None
-            cur_targets = list(win.targets) if win else list(monitor.targets)
-            cur_settings = dict(win.settings) if win else dict(alert_engine.settings)
-            cur_positions = dict(win._topology_positions) if win else config.load_topology_layout()
+            # Runs on HTTP worker threads: read only the published copy.
+            published = web_state.read()
+            if published is not None:
+                cur_targets = published["targets"]
+                cur_settings = published["settings"]
+                cur_positions = published["topology_positions"]
+            else:
+                cur_targets = list(monitor.targets)
+                cur_settings = dict(alert_engine.settings)
+                cur_positions = config.load_topology_layout()
             snap = database.get_dashboard_snapshot(cur_targets)
             return {
                 "targets": cur_targets,
@@ -124,6 +139,7 @@ def run(argv: list[str] | None = None) -> None:
             # setLevel raises ValueError on an unknown name, which would abort
             # the save after targets/settings were already written.
             logger.setLevel(getattr(logging, level_name, logging.INFO))
+            publish_web_state()
             logger.info("配置已更新")
 
         root = tk.Tk()
@@ -132,6 +148,16 @@ def run(argv: list[str] | None = None) -> None:
             config_manager=config, web_server=web_server,
         )
         window_holder.append(window)
+        publish_web_state()
+
+        def publish_web_state_periodically() -> None:
+            # Picks up GUI-only changes (e.g. dragged topology nodes); cheap
+            # copies, and skipped entirely while the web dashboard is off.
+            if web_server.is_running:
+                publish_web_state()
+            root.after(2000, publish_web_state_periodically)
+
+        root.after(2000, publish_web_state_periodically)
         web_server.apply_settings(settings)
         monitor.start()
         window.sync_monitor_state()

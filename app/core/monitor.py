@@ -6,7 +6,7 @@ import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
 from app.core import http_check, ping_check, snmp_check, tcp_check
@@ -27,6 +27,8 @@ LAST_REPORT_DATE_KEY = "last_daily_report_date"
 LAST_BACKUP_DATE_KEY = "last_config_backup_date"
 WAKE_JUMP_THRESHOLD_SECONDS = 30.0
 WAKE_GRACE_SECONDS = 20.0
+REPORT_RETRY_DELAY_SECONDS = 10 * 60
+REPORT_MAX_ATTEMPTS_PER_DAY = 3
 
 
 def detect_sleep_resume(prev_wall: float, curr_wall: float, threshold: float = WAKE_JUMP_THRESHOLD_SECONDS) -> bool:
@@ -114,8 +116,16 @@ class MonitorEngine:
         self._backup_suppressed_today: bool = False
         self._backup_suppressed_on: date | None = None
         self._next_report_check: float = 0.0
+        # Same-day retry bookkeeping for a daily report whose webhook failed.
+        self._report_attempts: int = 0
+        self._report_attempts_on: date | None = None
+        self._report_claimed_at: datetime | None = None
+        self._backup_claimed_at: datetime | None = None
+        self._report_retry_at: datetime | None = None
         # A bounded pool keeps slow HTTP checks from delaying unrelated targets.
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor-check")
+        # Held while a scheduled config backup runs (single-flight).
+        self._backup_running = threading.Lock()
 
     def start(self) -> bool:
         """Start the scheduler, never reviving an older still-stopping thread."""
@@ -411,10 +421,14 @@ class MonitorEngine:
             report = build_daily_report(snapshot, first_failures, settings, now=datetime.now())
             delivered = bool(self.alert_engine.notifier.send_markdown(report))
             if delivered:
-                today_iso = date.today().isoformat()
-                self._last_report_date = date.today()
+                # Credit the day the send was claimed for, not the day it
+                # finished: a 23:59:59 claim delivered after midnight must not
+                # mark (and so skip) the next day's report.
+                report_day = (self._report_claimed_at or datetime.now()).date()
+                today_iso = report_day.isoformat()
+                self._last_report_date = report_day
                 self._report_suppressed_today = True
-                self._report_suppressed_on = date.today()
+                self._report_suppressed_on = report_day
                 try:
                     self.database.save_app_state(LAST_REPORT_DATE_KEY, today_iso)
                 except Exception:
@@ -422,8 +436,20 @@ class MonitorEngine:
                 self.logger.info("每日巡检报告已发送（%s）", today_iso)
             else:
                 self.logger.warning("每日巡检报告发送失败（未配置 Webhook 或企业微信返回失败）")
+                self._schedule_report_retry()
         except Exception:
             self.logger.exception("生成或发送每日巡检报告失败")
+            self._schedule_report_retry()
+
+    def _schedule_report_retry(self) -> None:
+        """Re-open today's report window after a failed send, up to the daily cap."""
+        claimed = self._report_claimed_at or datetime.now()
+        if self._report_attempts >= REPORT_MAX_ATTEMPTS_PER_DAY:
+            self.logger.error("每日巡检报告今日已失败 %d 次，不再重试", self._report_attempts)
+            return
+        self._report_retry_at = claimed + timedelta(seconds=REPORT_RETRY_DELAY_SECONDS)
+        self._report_suppressed_today = False
+        self.logger.info("每日巡检报告将于 %s 重试", self._report_retry_at.strftime("%H:%M"))
 
     def _check_daily_report_due(self, now: datetime | None = None) -> None:
         """Evaluate the daily report trigger; resets suppression across midnight."""
@@ -434,6 +460,10 @@ class MonitorEngine:
         # suppression immediately, back-filling the report at every startup.)
         if self._report_suppressed_today and self._report_suppressed_on != wall_now.date():
             self._report_suppressed_today = False
+        if self._report_attempts_on != wall_now.date():
+            self._report_attempts, self._report_attempts_on, self._report_retry_at = 0, wall_now.date(), None
+        if self._report_retry_at is not None and wall_now < self._report_retry_at:
+            return
         if should_send_daily_report(
             wall_now,
             str(settings.get("daily_report_time", "08:00")),
@@ -446,6 +476,9 @@ class MonitorEngine:
             # after a successful send.
             self._report_suppressed_today = True
             self._report_suppressed_on = wall_now.date()
+            self._report_attempts += 1
+            self._report_claimed_at = wall_now
+            self._report_retry_at = None
             self._executor.submit(self._send_daily_report)
 
     def _run_scheduled_config_backup(self) -> None:
@@ -453,10 +486,11 @@ class MonitorEngine:
             return
         try:
             self._config_backup_callback()
-            today_iso = date.today().isoformat()
-            self._last_backup_date = date.today()
+            backup_day = (self._backup_claimed_at or datetime.now()).date()
+            today_iso = backup_day.isoformat()
+            self._last_backup_date = backup_day
             self._backup_suppressed_today = True
-            self._backup_suppressed_on = date.today()
+            self._backup_suppressed_on = backup_day
             try:
                 self.database.save_app_state(LAST_BACKUP_DATE_KEY, today_iso)
             except Exception:
@@ -480,7 +514,32 @@ class MonitorEngine:
         ):
             self._backup_suppressed_today = True
             self._backup_suppressed_on = wall_now.date()
-            self._executor.submit(self._run_scheduled_config_backup)
+            self._backup_claimed_at = wall_now
+            self._launch_scheduled_config_backup()
+
+    def _launch_scheduled_config_backup(self) -> bool:
+        """Run the backup on its own thread, never on the check pool.
+
+        A batch can take minutes (SSH timeouts across many switches); on the
+        8-worker check pool it would delay unrelated target checks.
+        """
+        if not self._backup_running.acquire(blocking=False):
+            self.logger.warning("上一轮定时交换机配置备份仍在进行，跳过本次触发")
+            return False
+
+        def run() -> None:
+            try:
+                self._run_scheduled_config_backup()
+            finally:
+                self._backup_running.release()
+
+        try:
+            threading.Thread(target=run, name="config-backup", daemon=True).start()
+        except Exception:
+            self._backup_running.release()
+            self.logger.exception("启动定时交换机配置备份线程失败")
+            return False
+        return True
 
     def _check_target(self, task_target: dict[str, Any], stop_event: threading.Event | None) -> None:
         """Execute one network check; internal persistence failures never change it to down."""

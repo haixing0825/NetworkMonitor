@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 import re
-import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable
@@ -14,6 +13,7 @@ from app.core.assets import validate_warranty_date
 from app.core.desktop_alert import as_bool
 from app.integrations.notifiers import parse_custom_headers, render_custom_payload, test_single_channel
 from app.utils.autostart import set_autostart
+from app.gui.background import run_in_background
 
 DEVICE_ROLE_LABELS = {"switch": "交换机", "server": "服务器", "other": "其他"}
 DEVICE_ROLE_VALUES = {label: value for value, label in DEVICE_ROLE_LABELS.items()}
@@ -492,14 +492,15 @@ class TargetEditDialog(tk.Toplevel):
         self.test_result_label.configure(background="#EEF3F8", foreground="#172033")
         self.test_result_label.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(10, 0))
 
-        def worker() -> None:
-            result = probe_target_once(probe_target, self._settings)
-            try:
-                self.after(0, lambda: self._on_test_done(probe_target, result))
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, name="target-probe", daemon=True).start()
+        run_in_background(
+            self,
+            lambda: probe_target_once(probe_target, self._settings),
+            lambda result: self._on_test_done(probe_target, result),
+            on_error=lambda error: self._on_test_done(
+                probe_target, {"status": "down", "latency": None, "error_msg": f"测试异常：{error}"},
+            ),
+            name="target-probe",
+        )
 
     def _on_test_done(self, probe_target: dict[str, Any], result: dict[str, Any]) -> None:
         self._testing = False
@@ -915,14 +916,13 @@ class SettingsDialog(tk.Toplevel):
         if btn is not None:
             btn.configure(state=tk.DISABLED)
 
-        def worker() -> None:
-            ok, msg = test_single_channel(channel, draft, logging.getLogger("webhook-test"))
-            try:
-                self.after(0, lambda: self._on_channel_test_done(channel, ok, msg))
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, name=f"webhook-test-{channel}", daemon=True).start()
+        run_in_background(
+            self,
+            lambda: test_single_channel(channel, draft, logging.getLogger("webhook-test")),
+            lambda outcome: self._on_channel_test_done(channel, *outcome),
+            on_error=lambda error: self._on_channel_test_done(channel, False, f"测试异常：{error}"),
+            name=f"webhook-test-{channel}",
+        )
 
     def _on_channel_test_done(self, channel: str, ok: bool, message: str) -> None:
         btn = self._channel_test_buttons.get(channel)

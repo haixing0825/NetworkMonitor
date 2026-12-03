@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from app.core import snmp_check
 from app.gui.config_dialog import DEFAULT_GROUP, DEVICE_ROLE_LABELS, expand_ip_range, normalize_target
+from app.gui.background import run_in_background
 
 
 class SnmpDetailDialog(tk.Toplevel):
@@ -116,20 +117,20 @@ class SnmpDetailDialog(tk.Toplevel):
         self.refresh_btn.configure(state=tk.DISABLED)
         self.status_var.set("正在采集 SNMP 设备状态...")
 
-        def worker() -> None:
-            data = snmp_check.inspect_device(
-                str(self.target.get("address", "")),
-                port=int(self.target.get("snmp_port", 161)),
-                version=str(self.target.get("snmp_version", "v2c")),
-                community=str(self.target.get("snmp_community", "public")),
-                device_role=str(self.target.get("device_role", "other")),
-            )
-            try:
-                self.after(0, lambda: self._render(data))
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, name="snmp-inspect", daemon=True).start()
+        target = dict(self.target)
+        run_in_background(
+            self,
+            lambda: snmp_check.inspect_device(
+                str(target.get("address", "")),
+                port=int(target.get("snmp_port", 161)),
+                version=str(target.get("snmp_version", "v2c")),
+                community=str(target.get("snmp_community", "public")),
+                device_role=str(target.get("device_role", "other")),
+            ),
+            self._render,
+            on_error=lambda error: self._render({"ok": False, "error_msg": str(error)}),
+            name="snmp-inspect",
+        )
 
     def _render(self, data: dict[str, Any]) -> None:
         self._loading = False

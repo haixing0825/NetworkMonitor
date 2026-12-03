@@ -182,12 +182,20 @@ def save_ssh_credentials(path: Path, credentials: list[dict[str, Any]]) -> list[
 
 
 def decrypt_credential_for_session(credential: dict[str, Any], config_dir: Path) -> dict[str, Any]:
-    """Return an in-memory connection dict with decrypted password; never log this dict."""
+    """Return an in-memory connection dict with decrypted password; never log this dict.
+
+    ``decrypt_failed`` is True when a stored password exists but cannot be
+    decrypted (machine/user changed or the salt file was replaced); callers
+    must not attempt a login with the resulting empty password.
+    """
+    stored = str(credential.get("password_enc") or "")
+    password = decrypt_secret(stored, config_dir)
     return {
+        "decrypt_failed": bool(stored) and not password,
         "id": str(credential.get("id") or ""),
         "name": str(credential.get("name") or ""),
         "username": str(credential.get("username") or ""),
-        "password": decrypt_secret(str(credential.get("password_enc") or ""), config_dir),
+        "password": password,
         "port": int(credential.get("port", 22)),
         "vendor": str(credential.get("vendor") or "auto").lower(),
     }

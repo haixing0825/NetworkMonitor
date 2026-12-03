@@ -840,19 +840,25 @@ class MonitorDatabase:
             connection.close()
 
     def get_target_history(
-        self, target: dict[str, Any], *, hours: int = 24, limit: int = 300,
+        self, target: dict[str, Any], *, hours: int = 24, limit: int | None = 300,
     ) -> list[dict[str, Any]]:
-        """Return chronological check history for one target within the last N hours."""
+        """Return chronological check history for one target within the last N hours.
+
+        ``limit`` keeps only the newest rows; pass ``None`` for the whole window
+        (bounded by ``hours``) and use :func:`downsample_history` for charts.
+        """
         cutoff = (datetime.now() - timedelta(hours=max(1, int(hours)))).isoformat(timespec="seconds")
         connection = self._connect()
         try:
-            rows = connection.execute(
-                """SELECT status, latency, error_msg, detail, check_time, metrics_json
+            sql = """SELECT status, latency, error_msg, detail, check_time, metrics_json
                 FROM check_history
                 WHERE target_name = ? AND target_addr = ? AND check_type = ? AND check_time >= ?
-                ORDER BY check_time DESC LIMIT ?""",
-                (target["name"], target["address"], str(target["check_type"]).lower(), cutoff, max(1, int(limit))),
-            ).fetchall()
+                ORDER BY check_time DESC"""
+            params: list[Any] = [target["name"], target["address"], str(target["check_type"]).lower(), cutoff]
+            if limit is not None:
+                sql += " LIMIT ?"
+                params.append(max(1, int(limit)))
+            rows = connection.execute(sql, params).fetchall()
             rows.reverse()
             return [
                 {
@@ -915,6 +921,36 @@ def _target_window_stats(
             {"status": str(r[0]), "check_time": str(r[1] or ""), "error_msg": str(r[2] or "")} for r in rows
         ],
     }
+
+
+CHART_MAX_POINTS = 400
+
+
+def downsample_history(records: list[dict[str, Any]], max_points: int = CHART_MAX_POINTS) -> list[dict[str, Any]]:
+    """Reduce chronological samples to at most ``max_points`` for drawing.
+
+    The first and last samples are always kept so the chart spans the whole
+    window. The rest is split into equal consecutive buckets and each bucket
+    is represented by its first ``down`` sample if any (outages stay visible),
+    otherwise by its highest-latency sample (spikes stay visible).
+    """
+    total = len(records)
+    if total <= max_points or max_points < 3:
+        return list(records)
+    inner = records[1:-1]
+    buckets = max_points - 2
+    picked: list[dict[str, Any]] = [records[0]]
+    for index in range(buckets):
+        chunk = inner[index * len(inner) // buckets:(index + 1) * len(inner) // buckets]
+        if not chunk:
+            continue
+        choice = next((rec for rec in chunk if rec.get("status") == "down"), None)
+        if choice is None:
+            with_latency = [rec for rec in chunk if rec.get("latency") is not None]
+            choice = max(with_latency, key=lambda rec: float(rec["latency"])) if with_latency else chunk[0]
+        picked.append(choice)
+    picked.append(records[-1])
+    return picked
 
 
 def extract_status_transitions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:

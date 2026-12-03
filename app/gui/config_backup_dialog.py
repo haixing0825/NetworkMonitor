@@ -1,7 +1,6 @@
 """Switch configuration backup, encrypted read-only SSH credentials, and visual Diff viewer."""
 from __future__ import annotations
 
-import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -16,6 +15,7 @@ from app.core.config_backup import (
     read_snapshot_text,
 )
 from app.core.ssh_credentials import load_ssh_credentials, save_ssh_credentials
+from app.gui.background import run_in_background
 
 _VENDOR_CHOICES = ("auto", *tuple(VENDOR_BACKUP_COMMANDS.keys()))
 _VENDOR_LABELS = {"auto": "自动识别 (默认华为/通用)", **{k: v["label"] for k, v in VENDOR_BACKUP_COMMANDS.items()}}
@@ -305,16 +305,16 @@ class SwitchConfigBackupDialog(tk.Toplevel):
         self.backup_sel_btn.configure(state=tk.DISABLED)
         self.backup_status_var.set(f"正在并发拉取 {len(eligible)} 台设备的运行配置，请稍候...")
 
-        def worker() -> None:
-            results = backup_targets_batch(
-                eligible, self._cred_by_id, self._cred_path.parent, self._backup_root,
-            )
-            try:
-                self.after(0, lambda: self._on_backup_done(results))
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, name="switch-config-backup", daemon=True).start()
+        run_in_background(
+            self,
+            lambda: backup_targets_batch(eligible, self._cred_by_id, self._cred_path.parent, self._backup_root),
+            self._on_backup_done,
+            on_error=lambda error: self._on_backup_done([{
+                "name": "全部设备", "address": "-", "ok": False, "changed": False,
+                "error": f"备份任务异常：{error}",
+            }]),
+            name="switch-config-backup",
+        )
 
     def _on_backup_done(self, results: list[dict[str, Any]]) -> None:
         self._backing_up = False

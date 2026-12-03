@@ -119,7 +119,27 @@ def _render_login_html(error_msg: str = "") -> str:
 </html>"""
 
 
-def _render_dashboard_html(*, auth_enabled: bool) -> str:
+def content_security_policy(script_nonce: str | None = None) -> str:
+    """CSP for every response; only the dashboard page gets a script nonce.
+
+    Inline ``style=""`` attributes are used throughout the page and cannot be
+    nonce-protected, so styles stay 'unsafe-inline'; scripts only run with the
+    per-response nonce, and nothing may load from another origin.
+    """
+    script_src = f"'nonce-{script_nonce}'" if script_nonce else "'none'"
+    return (
+        "default-src 'none'; "
+        f"script-src {script_src}; "
+        "style-src 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "form-action 'self'; "
+        "frame-ancestors 'self'; "
+        "base-uri 'none'"
+    )
+
+
+def _render_dashboard_html(*, auth_enabled: bool, script_nonce: str = "") -> str:
     logout_btn = (
         '<form method="POST" action="/logout" style="display:inline">'
         '<button type="submit" class="btn ghost">退出</button></form>'
@@ -274,7 +294,7 @@ def _render_dashboard_html(*, auth_enabled: bool) -> str:
   <span id="clock"></span>
 </footer>
 
-<script>
+<script nonce="{html.escape(script_nonce)}">
 const STATE = {{ overview:null, targets:[], topology:null, incidents:null, topoScale:1, topoX:0, topoY:0, topoFitted:false }};
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
 
@@ -472,6 +492,35 @@ setInterval(refreshAll, 10000);
 </html>"""
 
 
+class WebStateHolder:
+    """Thread-safe hand-off of GUI-owned state to the web server threads.
+
+    The Tk main thread publishes copies; HTTP worker threads only read the
+    last published value and never touch MainWindow's live lists/dicts.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] | None = None
+
+    def publish(
+        self, *, targets: list[dict[str, Any]], settings: dict[str, Any],
+        topology_positions: dict[str, dict[str, float]],
+    ) -> None:
+        state = {
+            "targets": [dict(target) for target in targets],
+            "settings": dict(settings),
+            "topology_positions": {key: dict(value) for key, value in topology_positions.items()},
+        }
+        with self._lock:
+            self._state = state
+
+    def read(self) -> dict[str, Any] | None:
+        """Return the last published state (treat as read-only), or None."""
+        with self._lock:
+            return self._state
+
+
 class ReadOnlyWebDashboardServer:
     """Embedded stdlib ThreadingHTTPServer serving strictly read-only monitoring views."""
 
@@ -633,7 +682,9 @@ class ReadOnlyWebDashboardServer:
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "SAMEORIGIN")
-                for k, v in (extra_headers or {}).items():
+                headers = dict(extra_headers or {})
+                headers.setdefault("Content-Security-Policy", content_security_policy())
+                for k, v in headers.items():
                     self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(body)
@@ -668,8 +719,12 @@ class ReadOnlyWebDashboardServer:
                     return
 
                 if path in ("/", "/index.html"):
-                    html_doc = _render_dashboard_html(auth_enabled=bool(parent_srv._password))
-                    self._send_bytes(200, html_doc.encode("utf-8"), "text/html; charset=utf-8")
+                    nonce = secrets.token_urlsafe(16)
+                    html_doc = _render_dashboard_html(auth_enabled=bool(parent_srv._password), script_nonce=nonce)
+                    self._send_bytes(
+                        200, html_doc.encode("utf-8"), "text/html; charset=utf-8",
+                        {"Content-Security-Policy": content_security_policy(nonce)},
+                    )
                     return
 
                 state = parent_srv._cached_state()

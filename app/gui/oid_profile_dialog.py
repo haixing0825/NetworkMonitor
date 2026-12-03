@@ -1,7 +1,6 @@
 """Visual editor and live SNMP probe tester for config/custom_oid_profiles.json."""
 from __future__ import annotations
 
-import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -15,6 +14,7 @@ from app.core.snmp_profiles import (
     normalize_oid_profile,
     save_custom_profiles,
 )
+from app.gui.background import run_in_background
 
 
 def _join_csv(items: Any) -> str:
@@ -294,14 +294,13 @@ class CustomOidProfileDialog(tk.Toplevel):
         self.probe_btn.configure(state=tk.DISABLED, text="探测中...")
         self._set_probe_output(f"正在向 {ip}:{port} 发起 SNMP OID 探测，请稍候...")
 
-        def worker() -> None:
-            res = probe_oid_profile(ip, draft, port=port, community=comm)
-            try:
-                self.after(0, lambda: self._on_probe_done(res))
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, name="oid-profile-probe", daemon=True).start()
+        run_in_background(
+            self,
+            lambda: probe_oid_profile(ip, draft, port=port, community=comm),
+            self._on_probe_done,
+            on_error=lambda error: self._on_probe_done({"ok": False, "error": str(error)}),
+            name="oid-profile-probe",
+        )
 
     def _on_probe_done(self, res: dict[str, Any]) -> None:
         self._probing = False
