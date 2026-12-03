@@ -13,7 +13,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.core.alert import AlertEngine
-from app.core.config_backup import backup_targets_batch
+from app.core.config_backup import backup_targets_batch, summarize_backup_results
 from app.core.monitor import MonitorEngine
 from app.core.snmp_profiles import load_custom_profiles, set_custom_profiles
 from app.core.ssh_credentials import load_ssh_credentials
@@ -74,10 +74,21 @@ def run(argv: list[str] | None = None) -> None:
             results = backup_targets_batch(
                 monitor.targets, creds, config.config_dir, config.config_backups_dir,
             )
-            ok_cnt = sum(1 for r in results if r.get("ok"))
-            chg_cnt = sum(1 for r in results if r.get("ok") and r.get("changed"))
+            summary = summarize_backup_results(results)
             if results:
-                logger.info("定时交换机配置备份完成：共 %d 台，成功 %d 台，有变更 %d 台", len(results), ok_cnt, chg_cnt)
+                logger.info(
+                    "定时交换机配置备份完成：共 %d 台，成功 %d 台，有变更 %d 台",
+                    summary["total"], summary["ok"], summary["changed"],
+                )
+            for item in summary["new_host_keys"]:
+                logger.warning(
+                    "定时备份首次信任 %s (%s) 的 SSH 主机密钥 %s，请与设备核对",
+                    item.get("name"), item.get("address"), item.get("new_host_key"),
+                )
+            for item in summary["host_key_changed"]:
+                logger.error("定时备份拒绝连接 %s (%s)：SSH 主机密钥已变化", item.get("name"), item.get("address"))
+            if summary["alert_markdown"] and not notifier.send_markdown(summary["alert_markdown"]):
+                logger.error("SSH 主机密钥变化告警发送失败（未配置或渠道不可用）")
 
         monitor = MonitorEngine(
             targets, database, alert_engine, event_queue, logger, config_backup_callback=run_scheduled_config_backup,

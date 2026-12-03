@@ -11,6 +11,7 @@ from app.core.config_backup import (
     VENDOR_BACKUP_COMMANDS,
     backup_targets_batch,
     diff_config_snapshots,
+    forget_host_key,
     list_device_snapshots,
     read_snapshot_text,
 )
@@ -95,6 +96,9 @@ class SwitchConfigBackupDialog(tk.Toplevel):
             btns, textvariable=self.bind_vendor_var, values=tuple(_VENDOR_LABELS.values()), state="readonly", width=18,
         ).pack(side=tk.LEFT, padx=(6, 8))
         ttk.Button(btns, text="绑定选中设备", command=self._bind_selected, style="Secondary.TButton").pack(side=tk.LEFT)
+        ttk.Button(
+            btns, text="重置主机密钥信任", command=self._forget_selected_host_keys, style="Secondary.TButton",
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
         self.backup_all_btn = ttk.Button(btns, text="备份全部已绑定", command=lambda: self._run_backup(only_selected=False), style="Primary.TButton")
         self.backup_all_btn.pack(side=tk.RIGHT)
@@ -325,10 +329,55 @@ class SwitchConfigBackupDialog(tk.Toplevel):
         self.backup_status_var.set(
             f"备份完成：成功 {len(ok_list)} 台（配置有变更 {len(changed)} 台），失败 {len(failed)} 台。"
         )
+        learned = [r for r in results if r.get("new_host_key")]
+        if learned:
+            self.backup_status_var.set(
+                self.backup_status_var.get() + f" 首次连接 {len(learned)} 台，已记录主机密钥指纹（详见日志）。"
+            )
         self._refresh_all()
         if failed:
+            # Key changes first so the 6-line cap never hides the device the
+            # "host key verification failed" title is about.
+            failed.sort(key=lambda r: not r.get("host_key_changed"))
             err_lines = "\n".join(f"· {r['name']} ({r['address']}): {r.get('error', '失败')}" for r in failed[:6])
-            messagebox.showwarning("部分设备备份失败", err_lines, parent=self)
+            if len(failed) > 6:
+                err_lines += f"\n…… 另有 {len(failed) - 6} 台失败，详见日志"
+            if any(r.get("host_key_changed") for r in failed):
+                messagebox.showerror("SSH 主机密钥校验失败", err_lines, parent=self)
+            else:
+                messagebox.showwarning("部分设备备份失败", err_lines, parent=self)
+
+    def _forget_selected_host_keys(self) -> None:
+        sel = self.dev_tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在设备列表中选择要重置主机密钥信任的设备。", parent=self)
+            return
+        picked = [self._targets[int(i)] for i in sel if 0 <= int(i) < len(self._targets)]
+        names = "、".join(str(t.get("name") or t.get("address") or "") for t in picked[:5])
+        if not messagebox.askyesno(
+            "重置主机密钥信任",
+            f"将清除以下设备已记录的 SSH 主机密钥：{names}\n\n"
+            "仅在确认设备已更换或重新生成了 SSH 密钥时执行。"
+            "下次备份会重新记录其新密钥，请届时在日志中核对指纹。是否继续？",
+            parent=self,
+        ):
+            return
+        removed = 0
+        errors: list[str] = []
+        for target in picked:
+            cred = self._cred_by_id.get(str(target.get("ssh_credential_id") or ""))
+            port = int(cred["port"]) if cred else 22
+            label = str(target.get("name") or target.get("address") or "")
+            try:
+                if forget_host_key(self._cred_path.parent, str(target.get("address") or ""), port):
+                    removed += 1
+            except Exception as error:  # keep going: report every device's outcome
+                errors.append(f"· {label}：{error}")
+        status = f"已重置 {removed} 台设备的主机密钥信任，下次备份将重新记录。"
+        if errors:
+            status += f" {len(errors)} 台重置失败。"
+            messagebox.showerror("部分设备重置失败", "\n".join(errors[:6]), parent=self)
+        self.backup_status_var.set(status)
 
     def _jump_to_diff(self, _event: object = None) -> None:
         sel = self.dev_tree.selection()

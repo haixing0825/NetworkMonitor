@@ -85,6 +85,7 @@ config/topology_layout.json    拓扑节点坐标
 config/custom_oid_profiles.json 自定义 OID 模板
 config/ssh_credentials.json    SSH 凭据模板（密码加密存储）
 config/.cred_salt              凭据加密盐（每次安装随机生成）
+config/ssh_known_hosts         已信任的交换机 SSH 主机密钥（OpenSSH known_hosts 格式）
 config/backups/                配置迁移前的快照
 data/monitor.db                SQLite 数据库
 data/config_backups/<设备>/     交换机配置快照和 index.json
@@ -313,7 +314,13 @@ sequenceDiagram
   B->>C: decrypt_credential_for_session（只在内存中解密）
   B->>S: 地址、账号、厂商模板
   S->>S: validate_readonly_command（检查是否含写命令关键字）
-  S->>D: paramiko 连接（AutoAddPolicy），invoke_shell
+  S->>D: paramiko 连接，用 config/ssh_known_hosts 校验主机密钥
+  alt 主机密钥与已信任的不一致
+    S-->>B: 认证前拒绝连接（不发送密码），host_key_changed=true
+  else 首次连接
+    S->>S: 记录主机密钥及其 SHA256 指纹（TOFU）
+  end
+  S->>D: 密码认证，invoke_shell
   S->>D: 关闭分页命令，再发送查看配置命令
   D-->>S: 配置文本
   B->>F: save_config_snapshot：归一化，计算 SHA256
@@ -339,6 +346,11 @@ sequenceDiagram
 - 写命令拦截（`_FORBIDDEN_WRITE_TOKENS`）：`configure`、`conf t`、`system-view`、`sys `、`write`、`save`、`reboot`、`reload`、`delete`、`erase`、`format`、`reset `、`undo `。
 - 归一化（`normalize_running_config`）：去掉 ANSI 控制字符、`---- More ----` 分页残留，以及“最后修改时间”之类每次都会变的行，避免产生无意义的 Diff。
 - `read_snapshot_text` 只接受裸文件名，并且必须是普通文件，防止路径穿越。
+- **主机密钥校验**（`config_backup.py` 中的 `_trust_on_first_use_policy`、`forget_host_key`）：
+  - 采用首次使用即信任（TOFU）：第一次连接某台设备时，把它的主机密钥写入 `config/ssh_known_hosts`，并在日志中记录 SHA256 指纹，供人工与设备核对。
+  - 之后每次连接都按这份文件校验。密钥不一致时，paramiko 在认证之前就会抛出 `BadHostKeyException`，所以**密码不会发给冒充者**；这台设备的结果会带上 `host_key_changed`，界面弹出错误提示。
+  - 设备确实更换了、或者重新生成了密钥时，在配置备份窗口选中该设备，点击“重置主机密钥信任”，下次备份会重新记录。
+  - 多个备份线程同时写这份文件时，会先加锁，重新读取文件、合并后再原子写回。
 - **凭据加密**（`app/core/ssh_credentials.py:60`）：
   - 密钥由 PBKDF2-HMAC-SHA256 派生，迭代 120,000 次，输入为 `主机名|登录用户名|NetworkMonitor`，盐为 `config/.cred_salt` 中的 32 字节随机值。
   - 存储格式为 `enc:v1:<Fernet token>`。
@@ -661,6 +673,8 @@ xvfb-run -a python -m unittest discover -s tests
 | 中 | 晚启动时立即补发当天日报，并对所有交换机执行 SSH 备份 | `monitor.py:428`、`:467` |
 | 中 | 当天日报已发送后重启，备份日期没有恢复，会重复备份 | `monitor.py:374` |
 | 中 | 单台设备备份抛出异常时整批中断 | `config_backup.py:382` |
+| 高 | 配置备份的 SSH 连接使用 `AutoAddPolicy`，不校验交换机主机密钥，局域网内的中间人可以冒充交换机拿到备份密码。现改为 TOFU：密钥变化时在认证前拒绝连接 | `config_backup.py` 中的 `fetch_switch_config_ssh` |
+| 中 | 旧算法兼容函数把 paramiko 5.x 已移除的 SHA1 密钥交换算法和 `ssh-rsa` 也加入了首选列表，遇到只支持这些算法的老交换机时，协商阶段会抛出 `KeyError`。现在只追加 paramiko 实际支持的算法 | `config_backup.py` 中的 `_enable_legacy_ssh_algorithms` |
 | 低 | 读取备份快照时可能被路径穿越；`index.json` 非原子写入；`cryptography` 没写进依赖清单；日志级别写错时保存配置会中断 | 见对应提交 |
 | 性能 | 每次刷新快照都要重新聚合 24 小时数据：200 个目标时，每次刷新从 0.73 秒降到 0.03 秒 | `database.py:700 _hourly_rows` |
 | 性能 | 每收到一个检测结果就在界面线程重建快照，改为每秒最多刷新一次；Web 接口共用一份状态；HTTPS 证书探测增加缓存 | `main_window.py`、`web_server.py:510`、`http_check.py:83` |
@@ -671,7 +685,7 @@ xvfb-run -a python -m unittest discover -s tests
 
 | 级别 | 问题 | 位置 | 建议 |
 |---|---|---|---|
-| 高 | 配置备份的 SSH 连接使用 `AutoAddPolicy`，不校验交换机主机密钥。局域网内的中间人可以冒充交换机，拿到备份账号的明文密码 | `app/core/config_backup.py:312` | 首次连接时记录指纹（TOFU），存到 `known_hosts`；指纹变化时拒绝连接并提示 |
+| 低 | SSH 主机密钥采用 TOFU：**第一次**连接时如果已经被中间人冒充，会把冒充者的密钥记为可信。另外，所用的 paramiko 版本已不再支持只提供 SHA1 密钥交换算法或 `ssh-rsa` 主机密钥的老设备 | `app/core/config_backup.py` | 首次备份后，把日志里记录的指纹与在设备控制台上查到的 SSH 主机密钥指纹逐一核对；需要的话可以增加“预置指纹”功能 |
 | 中 | Web 大屏允许“不设密码，同时监听 `0.0.0.0`”。这种情况下，局域网内任何人都能看到全部设备的地址、拓扑和故障信息 | `web_server.py:580`、`:799` | 监听非回环地址时强制设置密码，或者至少在界面上明确警告 |
 | 中 | Web 大屏只支持 HTTP，PIN 和会话 Cookie 都是明文传输；Cookie 没有 `Secure` 属性 | `web_server.py:747` | 文档中注明只适合可信网段；也可以考虑可选的 TLS |
 | 低 | 没有 `Content-Security-Policy` 响应头。页面输出已经做了 `esc()` 转义，但缺少第二道防线 | `web_server.py:620 _send_bytes` | 增加 `default-src 'self'`。因为脚本是内联的，需要配合 nonce 或 hash 使用 |
