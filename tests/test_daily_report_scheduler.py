@@ -211,13 +211,16 @@ class DailyReportSendTests(unittest.TestCase):
         self.assertEqual(seen, ["config-backup"])
         self.assertFalse(engine._launch_scheduled_config_backup(), "second run must not overlap")
         release.set()
-        for _ in range(50):
-            if engine._backup_running.acquire(blocking=False):
-                engine._backup_running.release()
-                break
-            threading.Event().wait(0.05)
+
+        def wait_until_idle() -> None:
+            # The run also persists its date after the callback returns; wait
+            # for the whole run so tearDown never races its SQLite write.
+            self.assertTrue(engine._backup_running.acquire(timeout=5))
+            engine._backup_running.release()
+
+        wait_until_idle()
         self.assertTrue(engine._launch_scheduled_config_backup())
-        started.wait(5)
+        wait_until_idle()
 
     def _run_report_checks(self, times: list[datetime]) -> None:
         from concurrent.futures import Future
@@ -248,6 +251,20 @@ class DailyReportSendTests(unittest.TestCase):
         # The cap is per day: tomorrow's report is attempted normally.
         self._run_report_checks([datetime(2026, 12, 2, 8, 0)])
         self.assertEqual(len(self.notifier.messages), REPORT_MAX_ATTEMPTS_PER_DAY + 1)
+
+    def test_delivery_is_credited_to_the_claimed_day_not_the_finish_day(self) -> None:
+        # Regression: success was recorded with the real date.today(), so a
+        # report claimed just before midnight and delivered after it marked
+        # the *next* day as sent and that day's report was skipped.
+        self.engine._init_daily_report_state(now=datetime(2026, 12, 1, 7, 0))
+        self.settings["daily_report_time"] = "23:59"
+        self._run_report_checks([datetime(2026, 12, 1, 23, 59, 30)])
+        self.assertEqual(self.engine._last_report_date, date(2026, 12, 1))
+        self.assertEqual(self.database.load_app_state()[LAST_REPORT_DATE_KEY], "2026-12-01")
+
+        self.settings["daily_report_time"] = "08:00"
+        self._run_report_checks([datetime(2026, 12, 2, 8, 0)])
+        self.assertEqual(len(self.notifier.messages), 2)
 
     def test_retry_stops_once_a_report_is_delivered(self) -> None:
         self.notifier.succeed = False

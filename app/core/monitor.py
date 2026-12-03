@@ -120,6 +120,7 @@ class MonitorEngine:
         self._report_attempts: int = 0
         self._report_attempts_on: date | None = None
         self._report_claimed_at: datetime | None = None
+        self._backup_claimed_at: datetime | None = None
         self._report_retry_at: datetime | None = None
         # A bounded pool keeps slow HTTP checks from delaying unrelated targets.
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor-check")
@@ -420,10 +421,14 @@ class MonitorEngine:
             report = build_daily_report(snapshot, first_failures, settings, now=datetime.now())
             delivered = bool(self.alert_engine.notifier.send_markdown(report))
             if delivered:
-                today_iso = date.today().isoformat()
-                self._last_report_date = date.today()
+                # Credit the day the send was claimed for, not the day it
+                # finished: a 23:59:59 claim delivered after midnight must not
+                # mark (and so skip) the next day's report.
+                report_day = (self._report_claimed_at or datetime.now()).date()
+                today_iso = report_day.isoformat()
+                self._last_report_date = report_day
                 self._report_suppressed_today = True
-                self._report_suppressed_on = date.today()
+                self._report_suppressed_on = report_day
                 try:
                     self.database.save_app_state(LAST_REPORT_DATE_KEY, today_iso)
                 except Exception:
@@ -481,10 +486,11 @@ class MonitorEngine:
             return
         try:
             self._config_backup_callback()
-            today_iso = date.today().isoformat()
-            self._last_backup_date = date.today()
+            backup_day = (self._backup_claimed_at or datetime.now()).date()
+            today_iso = backup_day.isoformat()
+            self._last_backup_date = backup_day
             self._backup_suppressed_today = True
-            self._backup_suppressed_on = date.today()
+            self._backup_suppressed_on = backup_day
             try:
                 self.database.save_app_state(LAST_BACKUP_DATE_KEY, today_iso)
             except Exception:
@@ -508,6 +514,7 @@ class MonitorEngine:
         ):
             self._backup_suppressed_today = True
             self._backup_suppressed_on = wall_now.date()
+            self._backup_claimed_at = wall_now
             self._launch_scheduled_config_backup()
 
     def _launch_scheduled_config_backup(self) -> bool:
