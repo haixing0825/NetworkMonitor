@@ -37,3 +37,6 @@ release/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Output of scripts/run_all_checks.py
+test-reports/
