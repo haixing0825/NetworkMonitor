@@ -5,7 +5,7 @@
 <h1 align="center">网哨 · 桌面网络监控系统 (NetworkMonitor)</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v4.0.0-0EA5E9?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v4.0.1-0EA5E9?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Kylin%20OS%20V10-10B981?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-6366F1?style=flat-square" alt="License" />
   <img src="https://img.shields.io/badge/Author-%E6%B5%B7%E6%98%9F%20(Haixing)-F59E0B?style=flat-square" alt="Author" />

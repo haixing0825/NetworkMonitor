@@ -1,6 +1,6 @@
 # 网哨 (NetworkMonitor) 项目实施文档
 
-> 本文基于分支 `audit/fixes-and-optimizations` 的实际源码编写，应用版本 `4.0.0`（`app/version.py`）。
+> 本文基于分支 `audit/fixes-and-optimizations` 的实际源码编写，应用版本 `4.0.1`（`app/version.py`）。
 > 文中的文件路径都相对仓库根目录，`文件:行号` 表示定义所在位置。凡是代码中找不到的内容，都直接注明“代码中未发现”。
 
 ---
@@ -411,7 +411,7 @@ sequenceDiagram
 
 | 方法 | 路径 | 需要鉴权 | 参数 | 返回 |
 |---|---|---|---|---|
-| GET | `/api/health` | 否 | — | `{"status":"ok","version":"4.0.0"}` |
+| GET | `/api/health` | 否 | — | `{"status":"ok","version":"4.0.1"}` |
 | GET | `/login` | 否 | — | 登录页 HTML。未设密码或已登录时 303 跳转到 `/` |
 | POST | `/login` | 否 | 表单 `password=...`，请求体不超过 4096 字节 | 成功：303 跳转到 `/` 并设置 Cookie<br/>失败：401 加登录页<br/>被锁定：429<br/>`Content-Length` 不合法：400 `{"error":"bad_request"}` |
 | POST | `/logout` | 否 | Cookie | 注销会话，303 跳转到 `/login`，并清除 Cookie |
@@ -641,8 +641,8 @@ xvfb-run -a python -m unittest discover -s tests
 | 目标 | 命令或流程 | 产物 |
 |---|---|---|
 | Windows 单文件 exe | `python -m PyInstaller --clean --noconfirm build.spec` | `dist/NetworkMonitor.exe`（无控制台窗口，带图标和版本资源） |
-| Windows 安装包 | CI 中自动生成；也可以手动用 Inno Setup 编译 `installer/NetworkMonitor.iss`：按用户安装到 `%LOCALAPPDATA%\NetworkMonitor`，不需要管理员权限，卸载时保留数据 | `release/NetworkMonitor-Setup-4.0.0.exe` |
-| 麒麟 / Debian | `./scripts/build_kylin.sh`：创建 `.venv-kylin`，跑测试，PyInstaller 打包，`dpkg-deb` 生成安装包 | `release/network-monitor_4.0.0_<arch>.deb`，安装到 `/opt/network-monitor`，并创建 `/usr/local/bin/network-monitor` 和桌面入口 |
+| Windows 安装包 | CI 中自动生成；也可以手动用 Inno Setup 编译 `installer/NetworkMonitor.iss`：按用户安装到 `%LOCALAPPDATA%\NetworkMonitor`，不需要管理员权限，卸载时保留数据 | `release/NetworkMonitor-Setup-4.0.1.exe` |
+| 麒麟 / Debian | `./scripts/build_kylin.sh`：创建 `.venv-kylin`，跑测试，PyInstaller 打包，`dpkg-deb` 生成安装包 | `release/network-monitor_4.0.1_<arch>.deb`，安装到 `/opt/network-monitor`，并创建 `/usr/local/bin/network-monitor` 和桌面入口 |
 | CI 发布 | 推送 `v*` 标签或手动触发（需填写标签），依次执行：先检查标签与 `APP_VERSION` 一致（`scripts/check_release_version.py`）；Windows 跑测试、构建 exe 并用 Inno Setup 生成安装包；Linux x64/arm64 矩阵先在 xvfb 下跑测试再构建；最后用下载的产物创建或更新 GitHub Release | `.github/workflows/release.yml` |
 
 `build.spec` 的要点：
