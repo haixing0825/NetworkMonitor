@@ -173,7 +173,7 @@ class OpsReportDialog(tk.Toplevel):
         self._report_data = build_ops_report_data(self.database, self.targets, days=days)
         overall = "--" if self._report_data["overall_availability"] is None else f"{self._report_data['overall_availability']:.2f}%"
         self.kpi_var.set(
-            f"近 {days} 天统计 · {self._report_data['total_targets']} 个目标 · 平均可用率 {overall} · 归档故障 {self._report_data['total_incidents']} 起"
+            f"近 {days} 天统计 · {self._report_data['total_targets']} 个目标 · 各设备平均可用率 {overall} · 归档故障 {self._report_data['total_incidents']} 起"
         )
         self.tree.delete(*self.tree.get_children())
         self._incident_by_iid: dict[str, dict[str, Any]] = {}

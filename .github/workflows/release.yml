@@ -7,16 +7,30 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.1.0)"
+        description: "Release tag, must equal app/version.py (e.g. v4.0.0)"
         required: true
-        default: "v2.1.0"
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    name: Check tag matches app/version.py
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="$(python3 scripts/check_release_version.py "$TAG")"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
   build-windows:
     name: Build Windows (x64)
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,14 +43,30 @@ jobs:
         run: python -B -m unittest discover -s tests -v
       - name: Build NetworkMonitor.exe
         run: python -m PyInstaller --clean --noconfirm build.spec
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          & $iscc installer\NetworkMonitor.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          # Stage flat: the publish job uploads artifacts/* as release files.
+          New-Item -ItemType Directory -Force release-win | Out-Null
+          Copy-Item dist\NetworkMonitor.exe release-win\
+          Copy-Item release\NetworkMonitor-Setup-*.exe release-win\
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/NetworkMonitor.exe
+          path: release-win/*
+          if-no-files-found: error
 
   build-linux:
     name: Build Kylin/Linux (${{ matrix.arch_label }})
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -51,20 +81,23 @@ jobs:
       - name: Install system packages (Tkinter & CJK fonts)
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk python3-venv python3-pip fonts-noto-cjk iputils-ping binutils
-      - name: Build single-file binary & .deb package
-        env:
-          TAG_NAME: ${{ github.ref_name }}
+          sudo apt-get install -y python3-tk python3-venv python3-pip fonts-noto-cjk iputils-ping binutils xvfb
+      - name: Install Python dependencies
         run: |
           python3 -m venv .venv-build
+          .venv-build/bin/python -m pip install --upgrade pip
+          .venv-build/bin/python -m pip install -r requirements.txt
+      - name: Run unit tests
+        # Tk-based tests need a display; the system python3 is the one bundled.
+        run: xvfb-run -a .venv-build/bin/python -B -m unittest discover -s tests -v
+      - name: Build single-file binary & .deb package
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        run: |
           source .venv-build/bin/activate
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
           python -m PyInstaller --clean --noconfirm build.spec
           chmod +x dist/NetworkMonitor
           ARCH=$(dpkg --print-architecture)
-          VER="${TAG_NAME#v}"
-          if ! [[ "$VER" =~ ^[0-9] ]]; then VER="2.1.0"; fi
           PKG_DIR="build/deb/network-monitor_${VER}_${ARCH}"
           mkdir -p "${PKG_DIR}/DEBIAN" "${PKG_DIR}/opt/network-monitor" "${PKG_DIR}/usr/local/bin" "${PKG_DIR}/usr/share/applications"
           cp dist/NetworkMonitor "${PKG_DIR}/opt/network-monitor/NetworkMonitor"
@@ -109,7 +142,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, build-linux]
+    needs: [version, build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -129,7 +162,7 @@ jobs:
               --repo "${{ github.repository }}" \
               --title "网哨 ${TAG} (Windows & 银河麒麟/Linux)" \
               --notes "## 跨平台安装包说明
-          - **Windows (64位)**：下载 \`NetworkMonitor.exe\` 直接双击运行。
+          - **Windows (64位)**：下载 \`NetworkMonitor-Setup-*.exe\` 安装（无需管理员权限，卸载时保留数据），或下载 \`NetworkMonitor.exe\` 直接双击运行。
           - **银河麒麟 V10 / Linux (x86_64)**：下载 \`network-monitor_*_amd64.deb\` 执行 \`sudo dpkg -i\` 安装，或直接运行 \`NetworkMonitor-linux-amd64\`。
           - **银河麒麟 V10 / Linux (ARM64 飞腾/鲲鹏)**：下载 \`network-monitor_*_arm64.deb\` 执行 \`sudo dpkg -i\` 安装，或直接运行 \`NetworkMonitor-linux-arm64\`。"
           fi

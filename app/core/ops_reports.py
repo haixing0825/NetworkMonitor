@@ -195,6 +195,9 @@ def build_ops_report_data(
 
     incidents.sort(key=lambda item: item["started_at"], reverse=True)
     known_avails = [t["availability"] for t in target_summaries if t["availability"] is not None]
+    # Deliberately the plain mean of per-target availabilities: every device
+    # counts equally, regardless of its check interval (a sample-weighted
+    # figure would be dominated by short-interval targets). Labelled as such.
     overall_avail = round(sum(known_avails) / len(known_avails), 2) if known_avails else None
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -262,9 +265,10 @@ def render_html_ops_report(data: dict[str, Any]) -> str:
   <div class="sub">生成时间：{esc(str(data['generated_at']).replace('T', ' '))}</div>
   <div class="kpis">
     <div class="kpi"><div class="label">监控目标总数</div><div class="val">{data['total_targets']}</div></div>
-    <div class="kpi"><div class="label">整体平均可用率</div><div class="val" style="color:#16854B;">{overall}</div></div>
+    <div class="kpi"><div class="label">各设备平均可用率</div><div class="val" style="color:#16854B;">{overall}</div></div>
     <div class="kpi"><div class="label">累计故障事件数</div><div class="val" style="color:{'#D14343' if data['total_incidents'] else '#16854B'};">{data['total_incidents']}</div></div>
   </div>
+  <div class="sub">注：“各设备平均可用率”为每台设备可用率的简单平均，每台设备权重相同，与检测间隔和采样次数无关。</div>
   <h2>目标可用率与延迟汇总</h2>
   <table>
     <thead><tr><th>名称</th><th>分组</th><th>地址</th><th>类型</th><th>可用率</th><th>平均延迟</th><th>故障次数</th></tr></thead>

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import html
+import ipaddress
 import json
 import logging
 import secrets
@@ -117,6 +118,29 @@ def _render_login_html(error_msg: str = "") -> str:
   </form>
 </body>
 </html>"""
+
+
+def is_loopback_host(host: str) -> bool:
+    """True only for addresses reachable from this machine alone.
+
+    0.0.0.0 / :: (all interfaces), LAN addresses and host names count as
+    exposed: a name may resolve to any interface.
+    """
+    value = str(host or "").strip().strip("[]").lower()
+    if value == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def exposed_without_password_message(host: str) -> str:
+    return (
+        f"Web 大屏监听的是非本机地址 {host}，但没有设置访问密码/PIN，已拒绝启动："
+        "否则局域网内任何人都能查看全部设备地址、拓扑与故障信息。"
+        "请在「系统设置 → 报告与启动」中设置访问密码，或把监听地址改为 127.0.0.1。"
+    )
 
 
 def content_security_policy(script_nonce: str | None = None) -> str:
@@ -402,7 +426,7 @@ function renderTargets() {{
 function renderIncidents() {{
   const inc = STATE.incidents; if (!inc) return;
   document.getElementById('inc-summary').textContent =
-    `近 ${{inc.days}} 天累计 ${{inc.total_incidents}} 起故障 · 整体可用率 ${{inc.overall_availability != null ? inc.overall_availability.toFixed(2) + '%' : '--'}}`;
+    `近 ${{inc.days}} 天累计 ${{inc.total_incidents}} 起故障 · 各设备平均可用率 ${{inc.overall_availability != null ? inc.overall_availability.toFixed(2) + '%' : '--'}}`;
   const rows = inc.incidents || [];
   document.getElementById('inc-body').innerHTML = rows.length
     ? rows.map(i => `<tr>
@@ -660,6 +684,10 @@ class ReadOnlyWebDashboardServer:
         self._port = bind_port
         self._password = str(password or "").strip()
         self._reset_runtime_state()
+        if not self._password and not is_loopback_host(bind_host):
+            message = exposed_without_password_message(bind_host)
+            self._logger.warning(message)
+            return False, message
 
         parent_srv = self
 

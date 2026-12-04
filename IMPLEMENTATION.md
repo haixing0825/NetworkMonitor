@@ -403,7 +403,7 @@ sequenceDiagram
 
 **鉴权方式**：
 
-- 只有设置了 `web_dashboard_password` 才需要登录。不设密码时，所有接口直接放行（`_is_authenticated`，`web_server.py:580`）。
+- 只有设置了 `web_dashboard_password` 才需要登录，不设密码时所有接口直接放行（`_is_authenticated`）。但**只有监听回环地址时才允许不设密码**：监听 `0.0.0.0`、局域网 IP 或主机名时，`start()` 会拒绝启动，设置对话框也不允许这样保存（`is_loopback_host`）。
 - 密码比较使用 `hmac.compare_digest`。
 - 登录成功后，服务端在内存中生成会话令牌（`secrets.token_urlsafe(32)`，有效期 12 小时），写入 Cookie `nm_ro_session`（`HttpOnly; SameSite=Lax; Path=/`）。程序重启或修改设置后，所有会话失效。
 - 防暴力破解：同一 IP 在 300 秒内输错 5 次，锁定 300 秒，期间返回 429 和 `Retry-After`。
@@ -641,9 +641,9 @@ xvfb-run -a python -m unittest discover -s tests
 | 目标 | 命令或流程 | 产物 |
 |---|---|---|
 | Windows 单文件 exe | `python -m PyInstaller --clean --noconfirm build.spec` | `dist/NetworkMonitor.exe`（无控制台窗口，带图标和版本资源） |
-| Windows 安装包 | 用 Inno Setup 编译 `installer/NetworkMonitor.iss`：按用户安装到 `%LOCALAPPDATA%\NetworkMonitor`，不需要管理员权限，卸载时保留数据 | `release/NetworkMonitor-Setup-4.0.0.exe`。**CI 中没有这一步**，需要手动编译 |
+| Windows 安装包 | CI 中自动生成；也可以手动用 Inno Setup 编译 `installer/NetworkMonitor.iss`：按用户安装到 `%LOCALAPPDATA%\NetworkMonitor`，不需要管理员权限，卸载时保留数据 | `release/NetworkMonitor-Setup-4.0.0.exe` |
 | 麒麟 / Debian | `./scripts/build_kylin.sh`：创建 `.venv-kylin`，跑测试，PyInstaller 打包，`dpkg-deb` 生成安装包 | `release/network-monitor_4.0.0_<arch>.deb`，安装到 `/opt/network-monitor`，并创建 `/usr/local/bin/network-monitor` 和桌面入口 |
-| CI 发布 | 推送 `v*` 标签或手动触发，依次执行：Windows 构建并跑测试，Linux x64/arm64 矩阵构建，然后用下载的产物创建或更新 GitHub Release | `.github/workflows/release.yml` |
+| CI 发布 | 推送 `v*` 标签或手动触发（需填写标签），依次执行：先检查标签与 `APP_VERSION` 一致（`scripts/check_release_version.py`）；Windows 跑测试、构建 exe 并用 Inno Setup 生成安装包；Linux x64/arm64 矩阵先在 xvfb 下跑测试再构建；最后用下载的产物创建或更新 GitHub Release | `.github/workflows/release.yml` |
 
 `build.spec` 的要点：
 
@@ -688,6 +688,9 @@ xvfb-run -a python -m unittest discover -s tests
 | 低 | Linux 单实例锁放在公共的 `/tmp` 下，加锁失败时悄悄放行，第二次启动还会清空正在运行实例的 PID。现在优先放在 `$XDG_RUNTIME_DIR`，以 `O_NOFOLLOW` 和 0600 打开，失败时记录日志 | `autostart.py` |
 | 低 | 日报、备份成功后按完成时的日期记账，跨午夜时会把下一天记为“已执行”。现在按领取任务时的日期记账 | `monitor.py` |
 | 维护 | 版本号分散在 5 个文件中。现在有测试逐一核对这 9 处版本号（版本号本身仍需在各文件中手工修改） | `tests/test_version_consistency.py` |
+| 中 | Web 大屏可以不设密码就监听 `0.0.0.0`，局域网内任何人都能看到全部设备的地址、拓扑和故障信息。现在监听非本机地址时必须设置密码，否则拒绝启动，设置对话框也会拦下；升级后受影响的用户启动时会看到说明 | `web_server.py` 中的 `is_loopback_host` |
+| 低 | 运维报告的“整体可用率”其实是各设备可用率的简单平均，标签容易让人误解为全网加权结果。计算口径保持不变（每台设备权重相同，按采样数加权会被检测间隔短的设备主导），标签统一改为“各设备平均可用率”，报告里加了口径说明 | `ops_reports.py`、`ops_dialogs.py`、`web_server.py` |
+| 维护 | 发布流程：新增标签与 `APP_VERSION` 一致性检查；Linux 构建任务改为先跑测试；去掉过期的 `"2.1.0"` 版本兜底值；Windows 任务用 Inno Setup 生成安装包。**这些改动尚未在 GitHub Actions 上实际运行过** | `.github/workflows/release.yml`、`scripts/check_release_version.py` |
 | 性能 | 每次刷新快照都要重新聚合 24 小时数据：200 个目标时，每次刷新从 0.73 秒降到 0.03 秒 | `database.py:700 _hourly_rows` |
 | 性能 | 每收到一个检测结果就在界面线程重建快照，改为每秒最多刷新一次；Web 接口共用一份状态；HTTPS 证书探测增加缓存 | `main_window.py`、`web_server.py:510`、`http_check.py:83` |
 
@@ -698,7 +701,6 @@ xvfb-run -a python -m unittest discover -s tests
 | 级别 | 问题 | 位置 | 建议 |
 |---|---|---|---|
 | 低 | SSH 主机密钥采用 TOFU：**第一次**连接时如果已经被中间人冒充，会把冒充者的密钥记为可信。另外，所用的 paramiko 版本已不再支持只提供 SHA1 密钥交换算法或 `ssh-rsa` 主机密钥的老设备 | `app/core/config_backup.py` | 首次备份后，把日志里记录的指纹与在设备控制台上查到的 SSH 主机密钥指纹逐一核对；需要的话可以增加“预置指纹”功能 |
-| 中 | Web 大屏允许“不设密码，同时监听 `0.0.0.0`”。这种情况下，局域网内任何人都能看到全部设备的地址、拓扑和故障信息 | `web_server.py:580`、`:799` | 监听非回环地址时强制设置密码，或者至少在界面上明确警告 |
 | 中 | Web 大屏只支持 HTTP，PIN 和会话 Cookie 都是明文传输；Cookie 没有 `Secure` 属性 | `web_server.py:747` | 文档中注明只适合可信网段；也可以考虑可选的 TLS |
 | 低 | `/api/health` 不需要鉴权，会暴露版本号 | `web_server.py:650` | 影响很小，可以保持现状 |
 | 低 | Webhook 地址和密钥、SNMP community、v3 密钥、Web 大屏密码都以明文存在 `settings.json` / `targets.json` 中。只有 SSH 密码是加密的 | `app/utils/config.py` | POSIX 系统上这些文件已经是 0600，只有属主能读（有测试固定）。要进一步保护，可以复用 `ssh_credentials` 的加密方式，见 `WORKPLAN.md` C4 |
@@ -708,7 +710,6 @@ xvfb-run -a python -m unittest discover -s tests
 
 | 级别 | 问题 | 位置 |
 |---|---|---|
-| 低 | 运维报告的 `overall_availability` 是各目标可用率的简单平均，没有按采样数加权 | `app/core/ops_reports.py:198` |
 | 低 | 在没有 AppIndicator 的纯 X11 桌面上，pystray 的 Xlib 后端遇到中文标题会失败。异常已被捕获，主程序不受影响 | `app/gui/tray.py` |
 
 **硬编码与可维护性**
@@ -718,6 +719,4 @@ xvfb-run -a python -m unittest discover -s tests
 | 检测线程池大小固定为 8，不能配置 | `app/core/monitor.py:118` |
 | TCP 检测超时固定为 3 秒，SNMP 默认超时 3 秒，SSH 备份超时 15 秒，都不能按目标配置 | `tcp_check.py:26`、`snmp_check.py:948`、`config_backup.py:296` |
 | 状态过期阈值固定为 `max(120 秒, interval × 2)` | `app/utils/database.py:771` |
-| 默认示例目标中有公网地址 `8.8.8.8`，在纯内网环境下会一直显示为异常 | `app/utils/config.py:41` |
 | `main_window.py`（约 1570 行）和 `snmp_check.py`（约 1450 行）文件过大，界面逻辑和业务逻辑混在一起 | — |
-| Windows 安装包没有接入 CI，需要手动用 Inno Setup 编译。另外，Linux 发布任务不跑测试，`.deb` 版本号的兜底值是过期的 `"2.1.0"` | `.github/workflows/release.yml` |

@@ -21,7 +21,7 @@
   - **HTTP(S) 网页巡检**：支持页面关键字匹配、单目标超时、自签名证书跳过校验，以及 **HTTPS 证书到期天数自动检测与提前预警**。
   - **SNMP（v1/v2c/v3）深度监控**：内置 **14 套主流与国产信创厂商 OID 模板**（华为 VRP / 华为 iBMC / 华三 / 思科 / 锐捷 / 中兴 / 迈普 / 深信服 / 奇安信网神 / 启明星辰 / 天融信 / 山石网科 / 迪普 / 浪潮曙光 BMC）+ **可视化自定义 OID 模板（`config/custom_oid_profiles.json`）与在线探测测试**；支持运行时长（`sysUpTime`）、交换机端口 UP/DOWN、**实时进/出带宽（Mbps）**、**端口错包/丢包增量告警**、**风扇/电源硬件健康**、**光模块 DDM 收发光功率预警**、**关键端口精准告警**、服务器 CPU / 内存 / 磁盘分区使用率，结构化 `metrics_json` 落库。
 - **内置局域网只读 Web 大屏（纯 Python 标准库）**：
-  - 默认关闭；开启后支持自定义监听地址、端口与可选访问密码/PIN（Cookie Session 鉴权）。
+  - 默认关闭；开启后支持自定义监听地址、端口与访问密码/PIN（Cookie Session 鉴权）；仅监听本机（127.0.0.1）时密码可选，监听局域网地址时必须设置密码。
   - 100% 离线自包含（零外部 CDN），严格只读，支持局域网大屏机/浏览器实时查看 NOC 大屏、交互式网络拓扑图（共享本地布局坐标）、设备状态列表与近 7 天故障事件。
 - **交换机配置定时备份与 Diff 归档（严格只读）**：
   - 基于纯 Python `paramiko`（兼容老旧交换机 SSH KEX/Cipher 算法），支持创建本机加密保存的可复用「只读 SSH 凭据模板」并按设备绑定。
@@ -133,6 +133,20 @@ app/
 ```
 
 ## 自动化测试
+
+一键运行全部检查（环境、语法编译、ruff 静态检查、全部单元测试、端到端冒烟测试），最后汇总结果：
+
+```powershell
+python scripts/run_all_checks.py                # 默认全部检查
+python scripts/run_all_checks.py --no-smoke     # 跳过端到端冒烟测试
+python scripts/run_all_checks.py --with-build   # 额外检查 PyInstaller 打包（较慢）
+```
+
+- 冒烟测试会在临时目录中用独立配置真实启动程序，监控指向程序自身的 Ping / TCP / HTTP 目标，确认它们经过检测、入库后，Web 接口中全部显示为正常。不会读写你的真实配置。
+- Linux 没有图形界面时，脚本会自动使用 `xvfb-run`（需先 `apt install xvfb`）。
+- 每个阶段的完整输出保存在 `test-reports/<时间>/` 下；有任何一项失败时退出码为 1。
+
+只跑单元测试：
 
 ```powershell
 python -m unittest discover -s tests -v
