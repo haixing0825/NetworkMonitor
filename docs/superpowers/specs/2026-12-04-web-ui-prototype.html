@@ -1,0 +1,2336 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>网哨 NetworkMonitor · 苹果风格高保真设计画板</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    color: #1D1D1F;
+    background: #F5F5F7;
+  }
+
+  .num {
+    font-family: "SF Mono", "Cascadia Mono", "JetBrains Mono", ui-monospace, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── 顶部设计画板演示控制条（仅用于审稿切换视图与状态） ── */
+  .proto-bar {
+    height: 38px;
+    background: #1D1D1F;
+    color: #F5F5F7;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    font-size: 12px;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+    user-select: none;
+    z-index: 200;
+    position: relative;
+  }
+  .proto-bar-left, .proto-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .proto-tag {
+    background: rgba(41, 151, 255, 0.2);
+    color: #64B5F6;
+    border: 1px solid rgba(41, 151, 255, 0.35);
+    padding: 1px 8px;
+    border-radius: 99px;
+    font-weight: 600;
+    font-size: 11px;
+  }
+  .proto-seg {
+    display: inline-flex;
+    background: rgba(255,255,255,0.1);
+    padding: 2px;
+    border-radius: 7px;
+    gap: 2px;
+  }
+  .proto-seg button {
+    border: none;
+    background: transparent;
+    color: #AEAEB2;
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    font-family: inherit;
+  }
+  .proto-seg button:hover { color: #FFFFFF; }
+  .proto-seg button.active {
+    background: #3A3A3C;
+    color: #FFFFFF;
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.3);
+  }
+
+  /* ── 应用主舞台 ── */
+  .app-root {
+    --bg: #F5F5F7;
+    --surface: #FFFFFF;
+    --surface-subtle: #FAFAFC;
+    --sidebar-bg: #EFEFF4;
+    --topbar-bg: rgba(255, 255, 255, 0.84);
+    --line: rgba(0, 0, 0, 0.08);
+    --line-strong: rgba(0, 0, 0, 0.13);
+    --ink: #1D1D1F;
+    --ink-secondary: #6E6E73;
+    --ink-tertiary: #8E8E93;
+    --accent: #0066CC;
+    --accent-hover: #0055B3;
+    --accent-soft: rgba(0, 102, 204, 0.10);
+    --danger: #D70015;
+    --danger-bg: #FFF1F0;
+    --danger-border: rgba(215, 0, 21, 0.22);
+    --warn: #B25000;
+    --warn-bg: #FFF8EB;
+    --ok: #248A3D;
+    --suppressed: #6E56CF;
+    --suppressed-bg: #F5F2FF;
+
+    height: calc(100vh - 38px);
+    display: flex;
+    background: var(--bg);
+    color: var(--ink);
+    position: relative;
+    overflow: hidden;
+  }
+
+  @supports (backdrop-filter: blur(20px)) {
+    .app-root {
+      --sidebar-bg: rgba(242, 242, 247, 0.82);
+    }
+  }
+
+  /* ── 左侧苹果风毛玻璃侧边栏 ── */
+  .sidebar {
+    width: 208px;
+    flex-shrink: 0;
+    background: var(--sidebar-bg);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px 14px;
+    user-select: none;
+  }
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 8px 16px;
+  }
+  .brand-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: linear-gradient(180deg, #1A7EF7 0%, #0062CC 100%);
+    box-shadow: 0 2px 5px rgba(0, 102, 204, 0.28), inset 0 1px 0 rgba(255,255,255,0.28);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+  }
+  .brand-name {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+    line-height: 1.2;
+  }
+  .brand-sub {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+
+  .nav-section-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-tertiary);
+    padding: 10px 10px 4px;
+  }
+  .nav-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .nav-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    font-size: 13.5px;
+    font-family: inherit;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.12s ease;
+  }
+  .nav-item:hover {
+    background: rgba(0, 0, 0, 0.045);
+  }
+  .nav-item.active {
+    background: rgba(0, 102, 204, 0.12);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .nav-item-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .nav-item svg {
+    width: 16px;
+    height: 16px;
+    opacity: 0.78;
+  }
+  .nav-item.active svg {
+    opacity: 1;
+    color: var(--accent);
+  }
+  .nav-count {
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .nav-count.danger {
+    background: var(--danger);
+    color: #fff;
+    padding: 0 6px;
+    border-radius: 99px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 18px;
+  }
+  .sidebar-spacer { flex: 1; }
+  .sidebar-divider {
+    height: 1px;
+    background: var(--line);
+    margin: 8px 6px;
+  }
+  .local-hint {
+    padding: 8px 10px 2px;
+    font-size: 11.5px;
+    color: var(--ink-tertiary);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* ── 右侧工作区外框 ── */
+  .main-stage {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    position: relative;
+  }
+
+  /* ── 顶栏：哨位条（Sentinel Bar） ── */
+  .topbar {
+    height: 52px;
+    flex-shrink: 0;
+    background: var(--topbar-bg);
+    backdrop-filter: saturate(180%) blur(18px);
+    -webkit-backdrop-filter: saturate(180%) blur(18px);
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 24px;
+    gap: 16px;
+    z-index: 20;
+  }
+  .sentinel-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .sentinel-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 11px;
+    border-radius: 99px;
+    font-size: 13px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    cursor: pointer;
+  }
+  .sentinel-pill.has-fault {
+    background: var(--danger-bg);
+    color: var(--danger);
+    border-color: var(--danger-border);
+  }
+  .sentinel-pill.all-ok {
+    background: rgba(36, 138, 61, 0.09);
+    color: var(--ok);
+    border-color: rgba(36, 138, 61, 0.18);
+  }
+  .sentinel-pill.paused {
+    background: var(--warn-bg);
+    color: var(--warn);
+    border-color: rgba(178, 80, 0, 0.25);
+  }
+  .sentinel-meta {
+    color: var(--ink-secondary);
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .inspection-capsule {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 10px;
+    border-radius: 99px;
+    background: rgba(0,0,0,0.04);
+    color: var(--ink-secondary);
+    font-size: 12px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: all 0.15s;
+  }
+  .inspection-capsule:hover {
+    background: rgba(0,0,0,0.07);
+    color: var(--ink);
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .icon-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink-secondary);
+    font-size: 12.5px;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .icon-toggle.active {
+    color: var(--ink);
+  }
+  .switch-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+  .ios-switch {
+    width: 36px;
+    height: 20px;
+    border-radius: 99px;
+    background: #D1D1D6;
+    position: relative;
+    transition: background 0.18s ease;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+  }
+  .ios-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #FFFFFF;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.22);
+    transition: transform 0.18s cubic-bezier(0.2, 0, 0, 1);
+  }
+  .ios-switch.on {
+    background: #34C759;
+  }
+  .ios-switch.on::after {
+    transform: translateX(16px);
+  }
+
+  /* ── 状态横幅（7.6 节：暂停监控 / 连接断开 / 数据过期） ── */
+  .state-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 24px;
+    font-size: 13px;
+    font-weight: 500;
+    border-bottom: 1px solid var(--line);
+  }
+  .state-banner.paused {
+    display: flex;
+    background: #FFF8E6;
+    color: #8A4B00;
+    border-bottom-color: rgba(178, 80, 0, 0.2);
+  }
+  .state-banner.disconnected {
+    display: flex;
+    background: #FFF1F0;
+    color: #B80012;
+    border-bottom-color: rgba(215, 0, 21, 0.2);
+  }
+
+  /* ── 按钮体系（7.5 节：每页最多一个主按钮） ── */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 13px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    font-family: inherit;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+  }
+  .btn svg { width: 15px; height: 15px; }
+  .btn-primary {
+    background: var(--accent);
+    color: #FFFFFF;
+    border: 1px solid rgba(0,0,0,0.06);
+    box-shadow: 0 1px 2px rgba(0, 102, 204, 0.22);
+  }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-secondary {
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--line-strong);
+    box-shadow: 0 1px 1px rgba(0,0,0,0.02);
+  }
+  .btn-secondary:hover { background: #F2F2F5; }
+  .btn-quiet {
+    background: transparent;
+    color: var(--accent);
+    border: none;
+    padding: 0 8px;
+  }
+  .btn-quiet:hover { background: var(--accent-soft); }
+
+  /* ── 页面滚动容器 ── */
+  .page-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 24px 28px;
+  }
+  .page-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  .page-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+  }
+  .page-subtitle {
+    margin: 3px 0 0;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+  .page-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* ── 苹果风筛选栏（Segmented Control + 搜索 + 分组） ── */
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .segmented {
+    display: inline-flex;
+    background: rgba(118, 118, 128, 0.12);
+    padding: 3px;
+    border-radius: 9px;
+    gap: 2px;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 4px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .seg-btn:hover { color: var(--ink); }
+  .seg-btn.active {
+    background: var(--surface);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 0.5px 1px rgba(0,0,0,0.06);
+  }
+  .seg-count {
+    font-size: 11.5px;
+    color: var(--ink-tertiary);
+  }
+  .seg-btn.active .seg-count { color: var(--ink-secondary); }
+
+  .toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .search-box svg {
+    position: absolute;
+    left: 9px;
+    width: 14px;
+    height: 14px;
+    color: var(--ink-tertiary);
+    pointer-events: none;
+  }
+  .search-input {
+    width: 215px;
+    height: 32px;
+    padding: 0 10px 0 30px;
+    border-radius: 8px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .search-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(0, 102, 204, 0.15);
+  }
+  .apple-select {
+    height: 32px;
+    padding: 0 28px 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 13px;
+    font-family: inherit;
+    cursor: pointer;
+    outline: none;
+  }
+
+  /* ── 目标数据表格卡片（7.1 节：正常不着色，只有异常才变红） ── */
+  .table-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.03);
+    overflow: hidden;
+  }
+  table.nm-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+  }
+  .nm-table thead th {
+    background: #FAFAFC;
+    color: var(--ink-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--line);
+    user-select: none;
+    white-space: nowrap;
+  }
+  .nm-table tbody tr {
+    height: 40px;
+    border-bottom: 1px solid rgba(0,0,0,0.05);
+    cursor: pointer;
+    transition: background 0.1s ease;
+  }
+  .nm-table.compact tbody tr {
+    height: 31px;
+    font-size: 13px;
+  }
+  .nm-table tbody tr:last-child { border-bottom: none; }
+  .nm-table tbody tr:hover { background: #F6F8FB; }
+  .nm-table tbody tr.selected {
+    background: rgba(0, 102, 204, 0.07) !important;
+  }
+  /* 故障行高优先级视觉提示 */
+  .nm-table tbody tr.row-down {
+    background: var(--danger-bg);
+  }
+  .nm-table tbody tr.row-down:hover {
+    background: #FFE6E4;
+  }
+  .nm-table tbody td {
+    padding: 0 14px;
+    vertical-align: middle;
+    white-space: nowrap;
+  }
+  .nm-table tbody tr.row-down td:first-child {
+    box-shadow: inset 3px 0 0 var(--danger);
+  }
+
+  /* 状态形状 + 颜色双重编码（7.2 节） */
+  .status-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .shape-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    display: inline-block;
+  }
+  .shape-square {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    background: var(--danger);
+    display: inline-block;
+  }
+  .shape-triangle {
+    width: 0;
+    height: 0;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-bottom: 8.5px solid var(--warn);
+    display: inline-block;
+  }
+  .shape-ring {
+    width: 7.5px;
+    height: 7.5px;
+    border-radius: 50%;
+    border: 1.6px solid var(--ink-tertiary);
+    display: inline-block;
+  }
+  .shape-suppressed {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    background: var(--suppressed);
+    display: inline-block;
+  }
+  .status-down-text { color: var(--danger); font-weight: 700; }
+  .status-warn-text { color: var(--warn); font-weight: 600; }
+  .status-ok-text { color: var(--ink); font-weight: 400; }
+  .status-unk-text { color: var(--ink-secondary); }
+  .status-sup-text { color: var(--suppressed); font-weight: 600; }
+
+  .proto-chip {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    background: rgba(0,0,0,0.045);
+    padding: 1px 7px;
+    border-radius: 5px;
+  }
+  .mini-meters {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+  .meter-bar {
+    width: 44px;
+    height: 5px;
+    border-radius: 99px;
+    background: rgba(0,0,0,0.08);
+    overflow: hidden;
+    display: inline-block;
+    vertical-align: middle;
+    margin-left: 4px;
+  }
+  .meter-bar > i {
+    display: block;
+    height: 100%;
+    border-radius: 99px;
+    background: #6E6E73;
+  }
+  .meter-bar > i.high { background: var(--warn); }
+  .meter-bar > i.crit { background: var(--danger); }
+
+  .row-more-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    font-size: 15px;
+    line-height: 1;
+  }
+  .row-more-btn:hover { background: rgba(0,0,0,0.07); color: var(--ink); }
+
+  /* ── 空状态（7.6 节） ── */
+  .empty-box {
+    padding: 56px 24px;
+    text-align: center;
+  }
+  .empty-box h3 {
+    margin: 12px 0 6px;
+    font-size: 17px;
+    font-weight: 600;
+  }
+  .empty-box p {
+    margin: 0 auto 20px;
+    max-width: 380px;
+    color: var(--ink-secondary);
+    font-size: 13.5px;
+  }
+
+  /* ── 右侧滑出详情面板（Overlay Sheet，不挤压主表格，200ms 曲线） ── */
+  .drawer-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.14);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s cubic-bezier(0.2, 0, 0, 1);
+    z-index: 40;
+  }
+  .drawer-backdrop.open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .detail-sheet {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    bottom: 8px;
+    width: 520px;
+    max-width: calc(100vw - 24px);
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: saturate(180%) blur(24px);
+    -webkit-backdrop-filter: saturate(180%) blur(24px);
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.11), 0 2px 8px rgba(0, 0, 0, 0.06);
+    transform: translateX(calc(100% + 20px));
+    transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1);
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .detail-sheet.open {
+    transform: translateX(0);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .detail-sheet, .drawer-backdrop { transition: none; }
+  }
+
+  .sheet-header {
+    padding: 16px 20px 14px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .sheet-title {
+    font-size: 17px;
+    font-weight: 700;
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sheet-meta {
+    margin-top: 4px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .close-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(0,0,0,0.06);
+    color: var(--ink-secondary);
+    cursor: pointer;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .close-btn:hover { background: rgba(0,0,0,0.12); color: var(--ink); }
+
+  .sheet-actions {
+    padding: 10px 20px;
+    background: #FAFAFC;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .sheet-actions .btn { height: 29px; padding: 0 10px; font-size: 12.5px; }
+
+  .sheet-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .sheet-card {
+    background: #F8F8FA;
+    border: 1px solid rgba(0,0,0,0.06);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .sheet-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+  .sheet-section-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  /* 实时流式 Ping 终端盒 */
+  .live-ping-box {
+    display: none;
+    background: #14171F;
+    color: #E5E7EB;
+    border-radius: 10px;
+    padding: 11px 13px;
+    font-size: 12px;
+    line-height: 1.55;
+  }
+  .live-ping-box.active { display: block; }
+
+  /* 交换机 24 口物理面板矩阵 */
+  .port-grid {
+    display: grid;
+    grid-template-columns: repeat(12, 1fr);
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .port-cell {
+    height: 30px;
+    border-radius: 6px;
+    border: 1px solid rgba(0,0,0,0.1);
+    background: #FFFFFF;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-size: 10.5px;
+    cursor: pointer;
+    position: relative;
+    transition: transform 0.1s;
+  }
+  .port-cell:hover { transform: translateY(-1px); border-color: var(--accent); }
+  .port-cell.up { border-bottom: 2.5px solid var(--ok); }
+  .port-cell.down-crit {
+    background: var(--danger-bg);
+    border-color: var(--danger);
+    color: var(--danger);
+    font-weight: 700;
+  }
+  .port-cell.down-idle {
+    background: #F2F2F5;
+    color: #98989D;
+  }
+  .port-star {
+    position: absolute;
+    top: 1px;
+    right: 2px;
+    font-size: 8px;
+    color: #F59E0B;
+  }
+
+  /* ── 概览页与苹果风分组设置页 ── */
+  .overview-grid {
+    display: grid;
+    grid-template-columns: 1.5fr 1fr;
+    gap: 16px;
+  }
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .kpi-tile {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .kpi-tile .label { font-size: 12.5px; color: var(--ink-secondary); }
+  .kpi-tile .val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+
+  .settings-layout {
+    display: grid;
+    grid-template-columns: 180px 1fr;
+    gap: 20px;
+    max-width: 880px;
+  }
+  .ios-group {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    overflow: hidden;
+    margin-bottom: 18px;
+  }
+  .ios-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    border-bottom: 1px solid rgba(0,0,0,0.05);
+    gap: 16px;
+  }
+  .ios-row:last-child { border-bottom: none; }
+  .ios-row-title { font-size: 14px; font-weight: 500; }
+  .ios-row-desc { font-size: 12px; color: var(--ink-secondary); margin-top: 2px; }
+
+  /* ════════════════════════════════════════════════════════════════
+     沉浸式深色监控大屏（NOC Wall · 深曜石色 #090B10 替代纯黑 #000000）
+     ════════════════════════════════════════════════════════════════ */
+  .noc-wall {
+    display: none;
+    height: calc(100vh - 38px);
+    background: #090B10;
+    color: #F5F5F7;
+    flex-direction: column;
+    padding: 16px 22px 18px;
+    gap: 14px;
+    overflow-y: auto;
+  }
+  .noc-wall.active {
+    display: flex;
+  }
+  .noc-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px;
+    background: #12151E;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 12px;
+  }
+  .noc-kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr) 1.25fr;
+    gap: 12px;
+  }
+  .noc-kpi {
+    background: #131620;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 12px;
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .noc-kpi.fault-active {
+    background: rgba(255, 69, 58, 0.11);
+    border-color: rgba(255, 69, 58, 0.55);
+  }
+  .noc-kpi .k { font-size: 12.5px; color: #98989D; }
+  .noc-kpi .v { font-size: 38px; font-weight: 700; line-height: 1.1; margin-top: 6px; }
+
+  .noc-main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 2.05fr 1fr;
+    gap: 14px;
+    min-height: 0;
+  }
+  .noc-panel {
+    background: #131620;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 12px;
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+  }
+  .noc-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .noc-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+  .noc-node-card {
+    background: #181C28;
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 10px;
+    padding: 12px 13px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .noc-node-card:hover {
+    background: #1F2433;
+    border-color: rgba(255,255,255,0.18);
+  }
+  .noc-node-card.down {
+    background: rgba(255, 69, 58, 0.10);
+    border-color: rgba(255, 69, 58, 0.52);
+  }
+  .noc-node-card.warn {
+    border-color: rgba(255, 159, 10, 0.42);
+  }
+  .noc-bar {
+    height: 4px;
+    border-radius: 99px;
+    background: rgba(255,255,255,0.09);
+    overflow: hidden;
+    margin-top: 4px;
+  }
+  .noc-bar > span { display: block; height: 100%; border-radius: 99px; }
+
+  .heatmap-row {
+    display: grid;
+    grid-template-columns: 112px repeat(24, 1fr);
+    gap: 3px;
+    align-items: center;
+    font-size: 12px;
+    margin-bottom: 6px;
+  }
+  .heat-cell {
+    height: 14px;
+    border-radius: 3px;
+    background: rgba(48, 209, 88, 0.68);
+  }
+  .heat-cell.down { background: #FF453A; }
+  .heat-cell.mix { background: #FF9F0A; }
+
+  /* Toast 提示 */
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%) translateY(20px);
+    background: rgba(29, 29, 31, 0.92);
+    color: #fff;
+    padding: 8px 16px;
+    border-radius: 99px;
+    font-size: 13px;
+    opacity: 0;
+    pointer-events: none;
+    transition: all 0.2s ease;
+    z-index: 300;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.2);
+  }
+  .toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  @media (max-width: 1100px) {
+    .noc-kpi-row { grid-template-columns: repeat(2, 1fr); }
+    .noc-main, .overview-grid { grid-template-columns: 1fr; }
+    .noc-cards-grid { grid-template-columns: repeat(2, 1fr); }
+  }
+</style>
+</head>
+<body>
+
+<!-- 顶部画板交互切换器（审稿辅助栏） -->
+<div class="proto-bar">
+  <div class="proto-bar-left">
+    <span class="proto-tag">设计画板交互稿</span>
+    <span style="color:#AEAEB2;">快速切换页面：</span>
+    <div class="proto-seg" id="proto-view-seg">
+      <button class="active" data-goto="targets">工作台 · 目标页</button>
+      <button data-goto="drawer">目标 + 右侧详情抽屉</button>
+      <button data-goto="overview">概览页（含今日巡检）</button>
+      <button data-goto="settings">苹果风分组设置页</button>
+      <button data-goto="wall">沉浸式深色 NOC 大屏</button>
+    </div>
+  </div>
+  <div class="proto-bar-right">
+    <span style="color:#AEAEB2;">7.6 节状态模拟：</span>
+    <div class="proto-seg" id="proto-state-seg">
+      <button class="active" data-sim="mixed">实战混合态</button>
+      <button data-sim="all_ok">全部正常（无色克制）</button>
+      <button data-sim="paused">监控已暂停</button>
+      <button data-sim="disconnected">后台重连中</button>
+      <button data-sim="empty">空状态</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════ 浅色苹果风个人运维工作台 ══════════════ -->
+<div class="app-root" id="workbench-root">
+  <!-- 半透明毛玻璃侧栏 -->
+  <aside class="sidebar">
+    <div class="brand-row">
+      <div class="brand-icon">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+      </div>
+      <div>
+        <div class="brand-name">网哨</div>
+        <div class="brand-sub">网络监控工作台</div>
+      </div>
+    </div>
+
+    <div class="nav-list" id="sidebar-nav">
+      <button class="nav-item" data-nav="overview">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          概览
+        </span>
+        <span class="nav-count danger" id="nav-fault-badge">2</span>
+      </button>
+      <button class="nav-item active" data-nav="targets">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="20" height="6" rx="1.5"/><rect x="2" y="14" width="20" height="6" rx="1.5"/><circle cx="6" cy="7" r="1"/><circle cx="6" cy="17" r="1"/></svg>
+          目标
+        </span>
+        <span class="nav-count num" id="nav-total-count">12</span>
+      </button>
+      <button class="nav-item" data-nav="topology">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><path d="M10.5 7.5 6.5 16.5M13.5 7.5l4 9"/></svg>
+          拓扑
+        </span>
+      </button>
+      <button class="nav-item" data-nav="wall">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+          大屏
+        </span>
+        <span style="font-size:11px;color:var(--ink-tertiary);">F11</span>
+      </button>
+      <button class="nav-item" data-nav="tools">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          工具
+        </span>
+      </button>
+      <button class="nav-item" data-nav="data">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          数据与报告
+        </span>
+      </button>
+    </div>
+
+    <div class="sidebar-spacer"></div>
+    <div class="sidebar-divider"></div>
+    <button class="nav-item" data-nav="settings">
+      <span class="nav-item-left">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        设置
+      </span>
+      <span style="font-size:11px;color:var(--ink-tertiary);">v4.1</span>
+    </button>
+    <div class="local-hint">
+      <span class="shape-dot" style="width:6px;height:6px;"></span>
+      <span>本机守护运行中 · 纯内网离线</span>
+    </div>
+  </aside>
+
+  <!-- 右侧主内容舞台 -->
+  <div class="main-stage">
+    <!-- 顶栏：哨位条 -->
+    <header class="topbar">
+      <div class="sentinel-left">
+        <div class="sentinel-pill has-fault" id="sentinel-pill" title="点击筛选全部异常设备">
+          <span class="shape-square" id="sentinel-icon"></span>
+          <span id="sentinel-text">2 项故障 · 1 台受上游影响</span>
+        </div>
+        <div class="inspection-capsule" id="inspection-capsule" title="点击开始或查看今日网页巡检">
+          <span>今日网页巡检</span>
+          <strong class="num" style="color:var(--ink);">4/4 正常</strong>
+        </div>
+        <span class="sentinel-meta num" id="sentinel-time">更新于 18:22:18</span>
+      </div>
+
+      <div class="topbar-right">
+        <button class="icon-toggle active" id="sound-btn" title="本机故障提示音开关">
+          <span id="sound-icon">🔊</span>
+          <span id="sound-label">告警音已开</span>
+        </button>
+        <label class="switch-wrap" id="monitor-switch-wrap">
+          <span>监控运行</span>
+          <button type="button" class="ios-switch on" id="monitor-switch" aria-label="监控开关"></button>
+        </label>
+        <button class="btn btn-secondary" id="btn-check-now">立即检测</button>
+      </div>
+    </header>
+
+    <!-- 7.6 节：暂停 / 断连横幅 -->
+    <div class="state-banner" id="state-banner">
+      <span id="banner-msg">监控已于 18:15 暂停 — 暂停期间不发起检测与告警（定时交换机备份已同步挂起）。</span>
+      <button class="btn btn-secondary" id="banner-action" style="height:26px;font-size:12px;">恢复监控</button>
+    </div>
+
+    <!-- ── 页面 1：目标页（默认核心页） ── -->
+    <main class="page-body" id="page-targets">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">监控目标</h1>
+          <p class="page-subtitle">点击任意行在右侧滑出设备详情、端口矩阵与快捷排障；异常设备自动置顶。</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-secondary" onclick="showToast('已触发今日网页巡检（共 4 个 HTTP/HTTPS 目标）')">网页巡检</button>
+          <button class="btn btn-secondary" onclick="showToast('打开网段 SNMP 自动发现滑出面板')">SNMP 发现</button>
+          <button class="btn btn-secondary" onclick="showToast('打开 CSV / 文本批量导入面板')">批量导入</button>
+          <button class="btn btn-primary" onclick="showToast('打开新建监控目标面板（含保存前测试连接）')">+ 添加目标</button>
+        </div>
+      </div>
+
+      <div class="filter-bar">
+        <div class="segmented" id="category-seg">
+          <button class="seg-btn active" data-cat="all">全部 <span class="seg-count num" id="cnt-all">12</span></button>
+          <button class="seg-btn" data-cat="down">仅看异常 <span class="seg-count num" id="cnt-down">2</span></button>
+          <button class="seg-btn" data-cat="switch">网络与安全 <span class="seg-count num">6</span></button>
+          <button class="seg-btn" data-cat="server">服务器 <span class="seg-count num">2</span></button>
+          <button class="seg-btn" data-cat="web">网页与业务 <span class="seg-count num">4</span></button>
+        </div>
+
+        <div class="toolbar-right">
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input type="text" class="search-input" id="search-input" placeholder="搜索名称、IP、机柜位置…" />
+          </div>
+          <select class="apple-select" id="group-select">
+            <option value="all">全部分组</option>
+            <option value="核心机房">核心机房</option>
+            <option value="办公楼汇聚">办公楼汇聚</option>
+            <option value="安全边界">安全边界</option>
+            <option value="业务系统">业务系统</option>
+          </select>
+          <button class="btn btn-secondary" id="density-btn" title="切换标准 40px / 紧凑 31px 行高">紧凑行高</button>
+        </div>
+      </div>
+
+      <div class="table-card" id="targets-table-wrap">
+        <table class="nm-table" id="targets-table">
+          <thead>
+            <tr>
+              <th style="width:128px;">状态</th>
+              <th>设备名称</th>
+              <th>地址 / 端点</th>
+              <th>协议</th>
+              <th>分组与位置</th>
+              <th style="text-align:right;">响应延迟</th>
+              <th>关键指标 / 故障原因</th>
+              <th style="width:105px;">最近检测</th>
+              <th style="width:42px;"></th>
+            </tr>
+          </thead>
+          <tbody id="targets-tbody"></tbody>
+        </table>
+      </div>
+    </main>
+
+    <!-- ── 页面 2：概览页（保留今日网页巡检卡片与维保临期提醒） ── -->
+    <main class="page-body" id="page-overview" style="display:none;">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">运行概览</h1>
+          <p class="page-subtitle">异常优先工作流：先处置断联根因设备，再确认慢响应、证书与维保提醒。</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-primary" onclick="switchNav('wall')">进入沉浸大屏</button>
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-tile">
+          <div class="label">纳管目标总数</div>
+          <div class="val num">12</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="label">当前故障（未抑制）</div>
+          <div class="val num" style="color:var(--danger);">2</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="label">24 小时综合可用率</div>
+          <div class="val num">98.4%</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="label">今日网页巡检</div>
+          <div class="val num" style="font-size:20px;margin-top:8px;display:flex;align-items:center;justify-content:space-between;">
+            <span>已完成 4/4</span>
+            <button class="btn btn-secondary" style="height:26px;font-size:12px;" onclick="showToast('正在重新执行今日网页巡检…')">重检</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="overview-grid">
+        <div class="table-card" style="padding:16px 18px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <strong style="font-size:15px;">待处置异常与根因分析</strong>
+            <span style="font-size:12px;color:var(--ink-secondary);">点击直接定位并打开排障面板</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div style="padding:12px 14px;border-radius:10px;background:var(--danger-bg);border:1px solid var(--danger-border);cursor:pointer;" onclick="switchNav('targets');openDrawerById('sw-agg-3f')">
+              <div style="display:flex;justify-content:space-between;">
+                <strong style="color:var(--danger);">■ 汇聚交换机-H3C-3F（10.10.3.1）</strong>
+                <span class="num" style="font-size:12px;color:var(--danger);">持续 6 分钟</span>
+              </div>
+              <div style="font-size:12.5px;color:#7A1C24;margin-top:4px;">SNMP 与 ICMP 连续 3 次超时 · 已自动抑制下游 1 台接入交换机连坐告警</div>
+            </div>
+            <div style="padding:12px 14px;border-radius:10px;background:var(--danger-bg);border:1px solid var(--danger-border);cursor:pointer;" onclick="switchNav('targets');openDrawerById('web-archive')">
+              <div style="display:flex;justify-content:space-between;">
+                <strong style="color:var(--danger);">■ 电子档案系统-Web（https://10.10.20.45:8443）</strong>
+                <span class="num" style="font-size:12px;color:var(--danger);">HTTP 502</span>
+              </div>
+              <div style="font-size:12.5px;color:#7A1C24;margin-top:4px;">反向代理返回 502 Bad Gateway，页面关键字校验未通过</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-card" style="padding:16px 18px;">
+          <strong style="font-size:15px;display:block;margin-bottom:12px;">预警与资产维保提醒</strong>
+          <div style="display:flex;flex-direction:column;gap:10px;font-size:13px;">
+            <div style="padding:10px 12px;border-radius:9px;background:var(--warn-bg);">
+              <div style="font-weight:600;color:var(--warn);">▲ TLS 证书即将到期（剩余 9 天）</div>
+              <div style="color:var(--ink-secondary);font-size:12px;margin-top:2px;">OA办公门户-HTTPS（10.10.20.10:443）</div>
+            </div>
+            <div style="padding:10px 12px;border-radius:9px;background:#F5F5F8;">
+              <div style="font-weight:600;">资产维保临期（剩余 18 天）</div>
+              <div style="color:var(--ink-secondary);font-size:12px;margin-top:2px;">出口防火墙-深信服AF · 中心机房 A01-12U · 负责人：张工</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- ── 页面 3：苹果风分组设置页（7.5 节） ── -->
+    <main class="page-body" id="page-settings" style="display:none;">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">系统设置</h1>
+          <p class="page-subtitle">采用 macOS 系统设置风格的圆角分组列表，修改后自动原子写入并备份。</p>
+        </div>
+      </div>
+      <div class="settings-layout">
+        <div class="nav-list">
+          <button class="nav-item active">通知与机器人</button>
+          <button class="nav-item" onclick="showToast('切换到告警阈值与冷却策略分区')">告警策略</button>
+          <button class="nav-item" onclick="showToast('切换到 Ping/HTTP/SNMP 检测参数分区')">检测参数</button>
+          <button class="nav-item" onclick="showToast('切换到局域网只读大屏与开机自启分区')">局域网大屏与启动</button>
+          <button class="nav-item" onclick="showToast('网哨 v4.1 · Apache-2.0')">关于网哨</button>
+        </div>
+        <div>
+          <div class="ios-group">
+            <div class="ios-row">
+              <div>
+                <div class="ios-row-title">企业微信群机器人推送</div>
+                <div class="ios-row-desc">故障触发、故障恢复与每日 08:30 巡检报告自动推送（Webhook 已脱敏保存）</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button class="btn btn-secondary" style="height:28px;font-size:12px;" onclick="showToast('已发送企业微信测试消息')">测试</button>
+                <button class="ios-switch on" onclick="this.classList.toggle('on')"></button>
+              </div>
+            </div>
+            <div class="ios-row">
+              <div>
+                <div class="ios-row-title">钉钉 / 飞书机器人（HMAC-SHA256 加签）</div>
+                <div class="ios-row-desc">支持多渠道独立开关与交互式告警卡片</div>
+              </div>
+              <button class="ios-switch" onclick="this.classList.toggle('on')"></button>
+            </div>
+          </div>
+
+          <div class="ios-group">
+            <div class="ios-row">
+              <div>
+                <div class="ios-row-title">开机自动静默启动到托盘</div>
+                <div class="ios-row-desc">兼容 Windows 注册表启动项与银河麒麟 V10 UKUI 自启动规范</div>
+              </div>
+              <button class="ios-switch on" onclick="this.classList.toggle('on')"></button>
+            </div>
+            <div class="ios-row">
+              <div>
+                <div class="ios-row-title">局域网只读监控大屏（端口 8765）</div>
+                <div class="ios-row-desc">监听非 127.0.0.1 地址时强制校验访问 PIN 码，物理隔离全部修改类接口</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="proto-chip num">0.0.0.0:8765 · 已设密码</span>
+                <button class="ios-switch on" onclick="this.classList.toggle('on')"></button>
+              </div>
+            </div>
+            <div class="ios-row">
+              <div>
+                <div class="ios-row-title">桌面快捷方式</div>
+                <div class="ios-row-desc">在当前系统桌面生成“网哨”启动图标</div>
+              </div>
+              <button class="btn btn-secondary" style="height:28px;font-size:12px;" onclick="showToast('已在桌面创建快捷方式')">创建快捷方式</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- ── 占位演示页（拓扑 / 工具 / 数据） ── -->
+    <main class="page-body" id="page-placeholder" style="display:none;">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title" id="ph-title">网络拓扑</h1>
+          <p class="page-subtitle" id="ph-desc">基于上游设备依赖自动分层渲染，支持拖拽保存布局与 LLDP 邻居自动发现。</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-primary" onclick="switchNav('targets')">返回目标列表</button>
+        </div>
+      </div>
+      <div class="table-card" style="padding:36px;text-align:center;color:var(--ink-secondary);">
+        此画板重点展示 <strong>工作台目标页、右侧滑出设备详情抽屉、概览页、分组设置页与沉浸式深色大屏</strong>。<br/>确认这套苹果风格视觉基调后，拓扑、工具箱滑出面板与数据导出页将按同一套令牌逐页展开。
+      </div>
+    </main>
+
+    <!-- ── 右侧滑出设备详情抽屉（Overlay Sheet） ── -->
+    <div class="drawer-backdrop" id="drawer-backdrop"></div>
+    <aside class="detail-sheet" id="detail-sheet" aria-label="设备详情">
+      <div class="sheet-header">
+        <div>
+          <h2 class="sheet-title" id="d-title">核心交换机-S12700</h2>
+          <div class="sheet-meta">
+            <span class="num" id="d-addr">10.10.1.1</span>
+            <span>·</span>
+            <span id="d-profile">华为 VRP (SNMP v3)</span>
+            <span>·</span>
+            <span id="d-location">中心机房 A01-04U</span>
+          </div>
+        </div>
+        <button class="close-btn" id="drawer-close" title="关闭 (Esc)">✕</button>
+      </div>
+
+      <div class="sheet-actions">
+        <button class="btn btn-secondary" id="btn-live-ping">持续 Ping</button>
+        <button class="btn btn-secondary" onclick="showToast('已启动路由追踪流式任务')">路由追踪</button>
+        <button class="btn btn-secondary" onclick="showToast('打开 TCP 端口探测')">端口测试</button>
+        <button class="btn btn-secondary" onclick="showToast('已通过本机管理接口唤起系统 SSH 终端')">SSH 终端</button>
+        <button class="btn btn-secondary" onclick="showToast('已对该目标静默告警 30 分钟')">静默 30m</button>
+        <button class="btn btn-quiet" onclick="showToast('打开目标编辑弹层')">编辑目标</button>
+      </div>
+
+      <div class="sheet-scroll">
+        <!-- 流式持续 Ping 终端演示 -->
+        <div class="live-ping-box num" id="live-ping-box">
+          <div style="display:flex;justify-content:space-between;color:#9CA3AF;margin-bottom:4px;">
+            <span id="ping-header">正在持续 Ping 10.10.1.1 (SSE 流式输出)…</span>
+            <span style="color:#F87171;cursor:pointer;" onclick="stopLivePing()">■ 停止</span>
+          </div>
+          <div id="ping-lines"></div>
+        </div>
+
+        <!-- 硬件与运行摘要 -->
+        <div class="sheet-card">
+          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;">
+            <div>
+              <div style="font-size:11.5px;color:var(--ink-secondary);">当前延迟</div>
+              <div class="num" style="font-size:18px;font-weight:700;margin-top:2px;" id="d-latency">2.4 ms</div>
+            </div>
+            <div>
+              <div style="font-size:11.5px;color:var(--ink-secondary);">CPU / 内存</div>
+              <div class="num" style="font-size:18px;font-weight:700;margin-top:2px;" id="d-cpumem">18% / 42%</div>
+            </div>
+            <div>
+              <div style="font-size:11.5px;color:var(--ink-secondary);">风扇 / 电源</div>
+              <div style="font-size:14px;font-weight:600;color:var(--ok);margin-top:5px;" id="d-hw">双电源正常</div>
+            </div>
+            <div>
+              <div style="font-size:11.5px;color:var(--ink-secondary);">光模块收光</div>
+              <div class="num" style="font-size:15px;font-weight:600;margin-top:4px;" id="d-ddm">-2.4 dBm</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 多指标 SVG 平滑趋势图 -->
+        <div class="sheet-card">
+          <div class="sheet-section-head">
+            <span class="sheet-section-title">历史趋势曲线</span>
+            <div style="display:flex;gap:6px;">
+              <div class="segmented" style="padding:2px;" id="metric-seg">
+                <button class="seg-btn active" style="padding:2px 8px;font-size:11.5px;" data-m="latency">延迟</button>
+                <button class="seg-btn" style="padding:2px 8px;font-size:11.5px;" data-m="cpu">CPU</button>
+                <button class="seg-btn" style="padding:2px 8px;font-size:11.5px;" data-m="mem">内存</button>
+              </div>
+              <div class="segmented" style="padding:2px;" id="range-seg">
+                <button class="seg-btn active" style="padding:2px 7px;font-size:11.5px;" data-r="1h">1h</button>
+                <button class="seg-btn" style="padding:2px 7px;font-size:11.5px;" data-r="6h">6h</button>
+                <button class="seg-btn" style="padding:2px 7px;font-size:11.5px;" data-r="24h">24h</button>
+              </div>
+            </div>
+          </div>
+          <div id="svg-chart-wrap" style="height:132px;width:100%;"></div>
+        </div>
+
+        <!-- 交换机 24 口物理面板与关键端口一键勾选 -->
+        <div class="sheet-card" id="snmp-ports-card">
+          <div class="sheet-section-head">
+            <span class="sheet-section-title">接口状态与关键端口（点击端口切换 ★ 关键口告警）</span>
+            <span class="num" style="font-size:12px;color:var(--ink-secondary);">入 418 Mbps · 出 296 Mbps</span>
+          </div>
+          <div class="port-grid num" id="port-grid"></div>
+          <div style="display:flex;gap:14px;margin-top:9px;font-size:11.5px;color:var(--ink-secondary);">
+            <span><i style="display:inline-block;width:8px;height:3px;background:var(--ok);vertical-align:middle;margin-right:4px;"></i>UP 在线</span>
+            <span><i style="display:inline-block;width:8px;height:8px;background:var(--danger-bg);border:1px solid var(--danger);vertical-align:middle;margin-right:4px;border-radius:2px;"></i>关键口 DOWN 告警</span>
+            <span>★ 已纳管关键上联/业务口</span>
+          </div>
+        </div>
+
+        <!-- 状态跳变时间线与运维备注 -->
+        <div class="sheet-card">
+          <div class="sheet-section-head">
+            <span class="sheet-section-title">近期状态跳变 & 运维档案备注</span>
+            <span style="font-size:11.5px;color:var(--ink-tertiary);">自动保存</span>
+          </div>
+          <div style="font-size:12.5px;color:var(--ink-secondary);display:flex;flex-direction:column;gap:6px;margin-bottom:10px;" class="num">
+            <div>18:16:02 · 连续 3 次周期稳定 · 错包增量 0</div>
+            <div>09:12:40 · 每日交换机只读配置备份完成（无配置变更）</div>
+          </div>
+          <textarea rows="2" style="width:100%;border-radius:8px;border:1px solid var(--line-strong);padding:8px 10px;font-family:inherit;font-size:12.5px;resize:none;" placeholder="记录上联口、运营商专线号、机柜跳线或排障备注…">1/0/24 口上联出口防火墙深信服 AF；1/0/3 口接三楼汇聚 H3C（当前对端断联排查中）。</textarea>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<!-- ══════════════ 深曜石色沉浸式 NOC 监控大屏（#090B10） ══════════════ -->
+<section class="noc-wall" id="noc-wall">
+  <div class="noc-topbar">
+    <div style="display:flex;align-items:center;gap:12px;">
+      <div class="brand-icon" style="width:32px;height:32px;">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+      </div>
+      <div>
+        <div style="font-size:16px;font-weight:700;letter-spacing:-0.01em;">网哨 · 实时网络监控大屏</div>
+        <div style="font-size:12px;color:#98989D;">与局域网只读大屏共享同一套响应式视图 · 正常克制，故障高亮</div>
+      </div>
+    </div>
+
+    <div style="display:flex;align-items:center;gap:14px;">
+      <span class="num" style="font-size:12.5px;color:#98989D;background:#1A1E2B;padding:4px 10px;border-radius:99px;">第 1 / 2 页 · 12s 自动轮播</span>
+      <span class="num" style="font-size:16px;font-weight:600;color:#F5F5F7;" id="noc-clock">18:22:18</span>
+      <button class="btn btn-secondary" style="background:#1B2030;color:#F5F5F7;border-color:rgba(255,255,255,0.14);height:30px;" onclick="exitWall()">返回工作台 (Esc)</button>
+    </div>
+  </div>
+
+  <div id="noc-banner" style="display:none;padding:8px 16px;border-radius:10px;background:rgba(255,159,10,0.16);border:1px solid rgba(255,159,10,0.45);color:#FFD60A;font-size:13px;justify-content:space-between;align-items:center;">
+    <span id="noc-banner-text">▲ 监控已于 18:15 暂停 — 当前大屏展示的是暂停前最后一次采集快照</span>
+    <button class="btn btn-secondary" style="height:26px;font-size:12px;background:#262114;color:#FFD60A;border-color:rgba(255,159,10,0.4);" onclick="setSimMode('mixed')">恢复监控</button>
+  </div>
+
+  <!-- 5 张大屏核心态势卡 + 环形可用率 -->
+  <div class="noc-kpi-row">
+    <div class="noc-kpi">
+      <span class="k">纳管目标总数</span>
+      <span class="v num" id="noc-total">12</span>
+    </div>
+    <div class="noc-kpi">
+      <span class="k">运行正常</span>
+      <span class="v num" style="color:#30D158;" id="noc-up">8</span>
+    </div>
+    <div class="noc-kpi fault-active" id="noc-fault-card">
+      <span class="k" style="color:#FF8A80;">■ 当前故障（待处置）</span>
+      <span class="v num" style="color:#FF453A;" id="noc-down">2</span>
+    </div>
+    <div class="noc-kpi">
+      <span class="k">▲ 变慢预警 / 受上游抑制</span>
+      <span class="v num" style="color:#FF9F0A;" id="noc-warn">2</span>
+    </div>
+    <div class="noc-kpi" style="flex-direction:row;align-items:center;justify-content:space-between;">
+      <div>
+        <span class="k">全网实时可用率</span>
+        <div class="v num" style="font-size:34px;color:#F5F5F7;" id="noc-avail-text">83.3%</div>
+        <span style="font-size:11.5px;color:#636366;">今日巡检 4/4 已完成</span>
+      </div>
+      <svg width="68" height="68" viewBox="0 0 68 68">
+        <circle cx="34" cy="34" r="27" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="6.5"/>
+        <circle id="noc-donut" cx="34" cy="34" r="27" fill="none" stroke="#30D158" stroke-width="6.5"
+                stroke-linecap="round" stroke-dasharray="141 170" transform="rotate(-90 34 34)"/>
+      </svg>
+    </div>
+  </div>
+
+  <!-- 大屏主体：左侧 3x3 节点态势卡片 + 右侧根因告警与 24h 热力图 -->
+  <div class="noc-main">
+    <div class="noc-panel">
+      <div class="noc-panel-head">
+        <strong style="font-size:14.5px;">核心节点态势（异常置顶 · 点击卡片直达设备排障）</strong>
+        <span style="font-size:12px;color:#98989D;">包含 SNMP CPU/内存水位与交换机在线端口比</span>
+      </div>
+      <div class="noc-cards-grid" id="noc-cards-grid"></div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      <div class="noc-panel" style="flex:1;">
+        <div class="noc-panel-head">
+          <strong style="font-size:14.5px;">活动故障与根因抑制队列</strong>
+          <span class="num" style="font-size:12px;color:#FF453A;" id="noc-inc-badge">2 项活动故障</span>
+        </div>
+        <div id="noc-incidents" style="display:flex;flex-direction:column;gap:8px;font-size:13px;"></div>
+      </div>
+
+      <div class="noc-panel">
+        <div class="noc-panel-head">
+          <strong style="font-size:14.5px;">近 24 小时稳定性热力图</strong>
+          <span style="font-size:11.5px;color:#98989D;">每格代表 1 小时真实历史统计</span>
+        </div>
+        <div id="noc-heatmap"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div class="toast" id="toast"></div>
+
+<script>
+  const INITIAL_TARGETS = [
+    {
+      id: "sw-agg-3f", name: "汇聚交换机-H3C-3F", addr: "10.10.3.1", proto: "SNMP v2c",
+      cat: "switch", group: "办公楼汇聚", location: "3F 弱电间 A柜", status: "down",
+      latency: null, summary: "SNMP / Ping 连续 3 次无响应（上游核心口 Gi1/0/3 Down）",
+      checkedAt: "18:22:15", cpu: 0, mem: 0, portsUp: 0, portsTotal: 28,
+      vendor: "H3C Comware V7", ddm: "--", hw: "失联待查",
+      series: { latency: [3.1, 3.4, 3.2, 4.0, 18.5, 85, 0, 0, 0, 0], cpu: [22,24,21,25,38,0,0,0,0,0], mem: [48,48,49,49,50,0,0,0,0,0] }
+    },
+    {
+      id: "web-archive", name: "电子档案系统-Web", addr: "https://10.10.20.45:8443", proto: "HTTPS",
+      cat: "web", group: "业务系统", location: "中心机房 虚拟化集群", status: "down",
+      latency: 186.0, summary: "HTTP 502 Bad Gateway · 页面关键字未匹配",
+      checkedAt: "18:22:14", cpu: null, mem: null,
+      vendor: "HTTPS 页面与证书巡检", ddm: "TLS 剩余 142 天", hw: "502 异常",
+      series: { latency: [42, 45, 48, 51, 110, 240, 195, 188, 190, 186], cpu: [10,12,15,14,20,30,28,25,26,24], mem: [60,61,61,62,64,65,65,64,64,64] }
+    },
+    {
+      id: "sw-acc-3f-east", name: "接入交换机-3F东区", addr: "10.10.3.12", proto: "SNMP v2c",
+      cat: "switch", group: "办公楼汇聚", location: "3F 东弱电井", status: "suppressed",
+      latency: null, summary: "受上游「汇聚交换机-H3C-3F」断联影响，已自动抑制连坐告警",
+      checkedAt: "18:22:15", cpu: null, mem: null, portsUp: 0, portsTotal: 24,
+      vendor: "华为 S5735-L24T4S", ddm: "--", hw: "受上游抑制",
+      series: { latency: [2.8, 2.9, 2.7, 3.0, 12.0, 0, 0, 0, 0, 0], cpu: [12,14,13,12,15,0,0,0,0,0], mem: [36,36,36,37,37,0,0,0,0,0] }
+    },
+    {
+      id: "web-oa", name: "OA办公门户-HTTPS", addr: "https://10.10.20.10:443", proto: "HTTPS",
+      cat: "web", group: "业务系统", location: "中心机房 A03-08U", status: "warn",
+      latency: 648.0, summary: "响应偏慢 (648ms) · HTTPS 证书剩余 9 天到期",
+      checkedAt: "18:22:18", cpu: null, mem: null,
+      vendor: "HTTPS 页面与证书巡检", ddm: "证书剩 9 天", hw: "慢响应预警",
+      series: { latency: [120, 145, 210, 390, 520, 610, 580, 640, 665, 648], cpu: [35,38,42,50,55,58,54,52,56,55], mem: [71,71,72,73,74,74,73,74,74,74] }
+    },
+    {
+      id: "sw-core-1", name: "核心交换机-S12700", addr: "10.10.1.1", proto: "SNMP v3",
+      cat: "switch", group: "核心机房", location: "中心机房 A01-04U", status: "up",
+      latency: 1.8, summary: "CPU 18% · 内存 42% · 端口 22/24 UP · 收光 -2.4dBm",
+      checkedAt: "18:22:18", cpu: 18, mem: 42, portsUp: 22, portsTotal: 24,
+      vendor: "华为 VRP S12700E", ddm: "-2.4 dBm", hw: "双电源正常",
+      series: { latency: [1.7, 1.9, 1.8, 1.6, 2.1, 1.9, 1.8, 1.7, 1.9, 1.8], cpu: [16,18,17,19,21,18,17,18,19,18], mem: [41,41,42,42,42,42,41,42,42,42] }
+    },
+    {
+      id: "fw-sangfor", name: "出口防火墙-深信服AF", addr: "10.10.1.254", proto: "SNMP v3",
+      cat: "switch", group: "安全边界", location: "中心机房 A01-12U", status: "up",
+      latency: 2.1, summary: "CPU 26% · 内存 54% · 会话数正常 · 维保剩 18 天",
+      checkedAt: "18:22:17", cpu: 26, mem: 54, portsUp: 8, portsTotal: 8,
+      vendor: "深信服 AF-8040 (信创模板)", ddm: "-1.9 dBm", hw: "双电/风扇正常",
+      series: { latency: [2.0, 2.2, 2.1, 2.4, 2.0, 2.1, 2.3, 2.1, 2.0, 2.1], cpu: [24,25,28,27,26,25,29,26,25,26], mem: [53,53,54,54,54,55,54,54,54,54] }
+    },
+    {
+      id: "fw-qianxin", name: "内网边界-奇安信网神", addr: "10.10.1.253", proto: "SNMP v2c",
+      cat: "switch", group: "安全边界", location: "中心机房 A01-14U", status: "up",
+      latency: 2.5, summary: "CPU 14% · 内存 39% · 端口 6/6 UP",
+      checkedAt: "18:22:16", cpu: 14, mem: 39, portsUp: 6, portsTotal: 6,
+      vendor: "奇安信网神 SecGate 3600", ddm: "-2.8 dBm", hw: "硬件正常",
+      series: { latency: [2.3, 2.5, 2.4, 2.6, 2.5, 2.4, 2.5, 2.3, 2.6, 2.5], cpu: [13,15,14,14,16,15,14,13,14,14], mem: [39,39,39,40,39,39,39,39,39,39] }
+    },
+    {
+      id: "srv-ibmc", name: "浪潮虚拟化宿主机-01", addr: "10.10.10.11", proto: "SNMP v3",
+      cat: "server", group: "核心机房", location: "中心机房 B02-20U", status: "up",
+      latency: 1.4, summary: "CPU 62% · 内存 76% · /data 分区 68% · 41°C",
+      checkedAt: "18:22:18", cpu: 62, mem: 76,
+      vendor: "浪潮曙光 BMC / Linux Host", ddm: "41.0 °C", hw: "RAID 正常",
+      series: { latency: [1.3, 1.4, 1.5, 1.4, 1.3, 1.6, 1.4, 1.4, 1.5, 1.4], cpu: [55,58,64,61,59,63,66,60,61,62], mem: [74,75,75,75,76,76,76,76,76,76] }
+    },
+    {
+      id: "srv-db", name: "核心数据库-PostgreSQL", addr: "10.10.10.21:5432", proto: "TCP",
+      cat: "server", group: "核心机房", location: "中心机房 B02-24U", status: "up",
+      latency: 3.2, summary: "TCP 5432 端口握手正常",
+      checkedAt: "18:22:17", cpu: 31, mem: 64,
+      vendor: "TCP 端口连通性探测", ddm: "--", hw: "端口开放",
+      series: { latency: [3.0, 3.1, 3.4, 3.2, 3.1, 3.3, 3.5, 3.2, 3.1, 3.2], cpu: [28,30,32,31,29,33,31,30,31,31], mem: [64,64,64,64,64,64,64,64,64,64] }
+    },
+    {
+      id: "ac-ruijie", name: "无线控制器-锐捷AC", addr: "10.10.2.10", proto: "SNMP v2c",
+      cat: "switch", group: "核心机房", location: "中心机房 A02-10U", status: "up",
+      latency: 2.9, summary: "CPU 19% · 内存 46% · 在线 AP 42/42",
+      checkedAt: "18:22:16", cpu: 19, mem: 46, portsUp: 4, portsTotal: 4,
+      vendor: "锐捷 RG-WS6812", ddm: "-2.1 dBm", hw: "运行正常",
+      series: { latency: [2.8, 3.0, 2.9, 2.7, 2.9, 3.1, 2.8, 2.9, 3.0, 2.9], cpu: [18,19,20,19,18,21,19,19,20,19], mem: [46,46,46,46,46,46,46,46,46,46] }
+    },
+    {
+      id: "web-fin", name: "内网财务核算平台", addr: "http://10.10.20.30:8080", proto: "HTTP",
+      cat: "web", group: "业务系统", location: "中心机房 虚拟化集群", status: "up",
+      latency: 28.4, summary: "HTTP 200 OK · 关键字「登录」匹配通过",
+      checkedAt: "18:22:15", cpu: null, mem: null,
+      vendor: "HTTP 业务巡检", ddm: "--", hw: "HTTP 200",
+      series: { latency: [26, 29, 27, 31, 28, 27, 30, 29, 28, 28.4], cpu: [15,16,15,17,16,15,16,15,16,15], mem: [50,50,50,50,50,50,50,50,50,50] }
+    },
+    {
+      id: "web-git", name: "研发内网 GitLab", addr: "https://10.10.20.60:443", proto: "HTTPS",
+      cat: "web", group: "业务系统", location: "中心机房 B03-06U", status: "up",
+      latency: 34.1, summary: "HTTP 200 OK · TLS 证书剩余 264 天",
+      checkedAt: "18:22:15", cpu: null, mem: null,
+      vendor: "HTTPS 页面与证书巡检", ddm: "证书剩 264 天", hw: "HTTP 200",
+      series: { latency: [33, 35, 34, 32, 36, 34, 35, 33, 34, 34.1], cpu: [22,24,23,25,22,23,24,22,23,23], mem: [68,68,68,68,68,68,68,68,68,68] }
+    }
+  ];
+
+  // 状态全局模型
+  let simMode = "mixed"; // mixed | all_ok | paused | disconnected | empty
+  let currentCat = "all";
+  let currentGroup = "all";
+  let searchQuery = "";
+  let compactMode = false;
+  let soundOn = true;
+  let selectedId = "sw-core-1";
+  let currentMetric = "latency";
+  let pingTimer = null;
+  const criticalPorts = new Set([1, 3, 23, 24]);
+  const downPorts = new Set([3, 14, 19]);
+
+  function getEffectiveTargets() {
+    if (simMode === "empty") return [];
+    return INITIAL_TARGETS.map(item => {
+      if (simMode === "all_ok") {
+        return {
+          ...item,
+          status: "up",
+          latency: item.latency || 2.3,
+          summary: item.cpu != null
+            ? `CPU ${item.cpu || 16}% · 内存 ${item.mem || 40}% · 运行稳定`
+            : "HTTP 200 OK · 连通与证书校验全部正常"
+        };
+      }
+      return item;
+    });
+  }
+
+  function statusMeta(status) {
+    if (status === "down") return { shape: "shape-square", cls: "status-down-text", text: "故障", order: 0 };
+    if (status === "suppressed") return { shape: "shape-suppressed", cls: "status-sup-text", text: "受上游影响", order: 1 };
+    if (status === "warn") return { shape: "shape-triangle", cls: "status-warn-text", text: "变慢预警", order: 2 };
+    if (status === "up") return { shape: "shape-dot", cls: "status-ok-text", text: "正常", order: 3 };
+    return { shape: "shape-ring", cls: "status-unk-text", text: "未知", order: 4 };
+  }
+
+  function renderTopSentinel() {
+    const list = getEffectiveTargets();
+    const downCount = list.filter(t => t.status === "down").length;
+    const supCount = list.filter(t => t.status === "suppressed").length;
+    const pill = document.getElementById("sentinel-pill");
+    const icon = document.getElementById("sentinel-icon");
+    const text = document.getElementById("sentinel-text");
+    const badge = document.getElementById("nav-fault-badge");
+    const totalEl = document.getElementById("nav-total-count");
+    const banner = document.getElementById("state-banner");
+    const bannerMsg = document.getElementById("banner-msg");
+    const bannerAction = document.getElementById("banner-action");
+    const monSwitch = document.getElementById("monitor-switch");
+
+    totalEl.textContent = String(list.length);
+    banner.className = "state-banner";
+
+    if (simMode === "paused") {
+      monSwitch.classList.remove("on");
+      pill.className = "sentinel-pill paused";
+      icon.className = "shape-triangle";
+      text.textContent = "监控已暂停（自 18:15 起）";
+      banner.classList.add("paused");
+      bannerMsg.textContent = "监控已于 18:15 暂停 — 暂停期间停止主动探测、声光告警与定时 SSH 备份；重启后自动恢复。";
+      bannerAction.textContent = "恢复监控";
+    } else if (simMode === "disconnected") {
+      monSwitch.classList.add("on");
+      pill.className = "sentinel-pill has-fault";
+      icon.className = "shape-ring";
+      text.textContent = "正在重新连接本机后台…";
+      banner.classList.add("disconnected");
+      bannerMsg.textContent = "与本机守护进程的实时推送连接已中断，正在每 5 秒自动重连；当前界面数据可能已过期。";
+      bannerAction.textContent = "立即重连";
+    } else {
+      monSwitch.classList.add("on");
+      if (downCount > 0) {
+        pill.className = "sentinel-pill has-fault";
+        icon.className = "shape-square";
+        text.textContent = supCount > 0 ? `${downCount} 项故障 · ${supCount} 台受上游影响` : `${downCount} 项故障待处理`;
+      } else {
+        pill.className = "sentinel-pill all-ok";
+        icon.className = "shape-dot";
+        text.textContent = list.length ? `全部 ${list.length} 个目标运行正常` : "尚未添加监控目标";
+      }
+    }
+
+    if (downCount > 0) {
+      badge.style.display = "inline-block";
+      badge.textContent = String(downCount);
+    } else {
+      badge.style.display = "none";
+    }
+
+    document.getElementById("cnt-all").textContent = String(list.length);
+    document.getElementById("cnt-down").textContent = String(downCount + supCount);
+  }
+
+  function renderTargetsTable() {
+    const wrap = document.getElementById("targets-table-wrap");
+    const list = getEffectiveTargets();
+
+    if (list.length === 0) {
+      wrap.innerHTML = `
+        <div class="empty-box">
+          <div style="font-size:34px;">📡</div>
+          <h3>还没有监控目标</h3>
+          <p>你可以手动添加第一台核心交换机或业务网页，也可以直接扫描局域网开启 SNMP 的设备一键纳管。</p>
+          <div style="display:inline-flex;gap:10px;">
+            <button class="btn btn-primary" onclick="setSimMode('mixed')">+ 添加监控目标（恢复示例数据）</button>
+            <button class="btn btn-secondary" onclick="showToast('打开网段 SNMP 自动发现')">网段 SNMP 自动发现</button>
+            <button class="btn btn-secondary" onclick="showToast('打开 CSV 批量导入')">批量导入</button>
+          </div>
+        </div>`;
+      return;
+    }
+
+    // 确保表格骨架存在
+    if (!document.getElementById("targets-tbody")) {
+      wrap.innerHTML = `
+        <table class="nm-table ${compactMode ? 'compact' : ''}" id="targets-table">
+          <thead>
+            <tr>
+              <th style="width:128px;">状态</th>
+              <th>设备名称</th>
+              <th>地址 / 端点</th>
+              <th>协议</th>
+              <th>分组与位置</th>
+              <th style="text-align:right;">响应延迟</th>
+              <th>关键指标 / 故障原因</th>
+              <th style="width:105px;">最近检测</th>
+              <th style="width:42px;"></th>
+            </tr>
+          </thead>
+          <tbody id="targets-tbody"></tbody>
+        </table>`;
+    }
+
+    const filtered = list
+      .filter(t => {
+        if (currentCat === "down") return t.status === "down" || t.status === "suppressed" || t.status === "warn";
+        if (currentCat !== "all") return t.cat === currentCat;
+        return true;
+      })
+      .filter(t => currentGroup === "all" || t.group === currentGroup)
+      .filter(t => {
+        if (!searchQuery) return true;
+        const q = searchQuery.toLowerCase();
+        return t.name.toLowerCase().includes(q) || t.addr.toLowerCase().includes(q) || t.location.toLowerCase().includes(q);
+      })
+      .sort((a, b) => statusMeta(a.status).order - statusMeta(b.status).order);
+
+    const tbody = document.getElementById("targets-tbody");
+    tbody.innerHTML = filtered.map(t => {
+      const m = statusMeta(t.status);
+      const isDown = t.status === "down";
+      const isSelected = document.getElementById("detail-sheet").classList.contains("open") && t.id === selectedId;
+      const latStr = t.latency == null ? "—" : `${t.latency.toFixed(1)} ms`;
+      const latStyle = t.status === "warn" ? "color:var(--warn);font-weight:600;" : (isDown ? "color:var(--danger);" : "");
+
+      let detailHtml = "";
+      if (t.status === "down") {
+        detailHtml = `<span style="color:var(--danger);font-weight:500;">${t.summary}</span>`;
+      } else if (t.status === "suppressed") {
+        detailHtml = `<span style="color:var(--suppressed);">${t.summary}</span>`;
+      } else if (t.status === "warn") {
+        detailHtml = `<span style="color:var(--warn);">${t.summary}</span>`;
+      } else if (t.cpu != null && t.mem != null) {
+        const cpuCls = t.cpu >= 80 ? "crit" : (t.cpu >= 60 ? "high" : "");
+        const memCls = t.mem >= 85 ? "crit" : (t.mem >= 70 ? "high" : "");
+        detailHtml = `
+          <span class="mini-meters num">
+            <span>CPU ${t.cpu}%<span class="meter-bar"><i class="${cpuCls}" style="width:${t.cpu}%"></i></span></span>
+            <span>内存 ${t.mem}%<span class="meter-bar"><i class="${memCls}" style="width:${t.mem}%"></i></span></span>
+            ${t.portsTotal ? `<span>端口 ${t.portsUp}/${t.portsTotal}</span>` : ""}
+          </span>`;
+      } else {
+        detailHtml = `<span style="color:var(--ink-secondary);font-size:13px;">${t.summary}</span>`;
+      }
+
+      return `
+        <tr class="${isDown ? 'row-down' : ''} ${isSelected ? 'selected' : ''}" onclick="openDrawerById('${t.id}')">
+          <td>
+            <span class="status-cell">
+              <span class="${m.shape}"></span>
+              <span class="${m.cls}">${m.text}</span>
+            </span>
+          </td>
+          <td style="font-weight:600;">${t.name}</td>
+          <td class="num" style="color:var(--ink-secondary);font-size:13px;">${t.addr}</td>
+          <td><span class="proto-chip num">${t.proto}</span></td>
+          <td style="color:var(--ink-secondary);font-size:13px;">${t.group} · ${t.location}</td>
+          <td class="num" style="text-align:right;${latStyle}">${latStr}</td>
+          <td>${detailHtml}</td>
+          <td class="num" style="color:var(--ink-tertiary);font-size:12.5px;">${t.checkedAt}</td>
+          <td><button class="row-more-btn" onclick="event.stopPropagation();showToast('展开行快捷菜单：静默 / Ping / SSH / 复制 / 删除')">⋯</button></td>
+        </tr>`;
+    }).join("");
+  }
+
+  function openDrawerById(id) {
+    const list = getEffectiveTargets();
+    const target = list.find(t => t.id === id) || list[0];
+    if (!target) return;
+    selectedId = target.id;
+    const m = statusMeta(target.status);
+
+    document.getElementById("d-title").innerHTML = `<span class="${m.shape}"></span> ${target.name}`;
+    document.getElementById("d-addr").textContent = target.addr;
+    document.getElementById("d-profile").textContent = target.vendor;
+    document.getElementById("d-location").textContent = target.location;
+    document.getElementById("d-latency").textContent = target.latency == null ? "超时" : `${target.latency.toFixed(1)} ms`;
+    document.getElementById("d-latency").style.color = target.status === "down" ? "var(--danger)" : "var(--ink)";
+    document.getElementById("d-cpumem").textContent = target.cpu != null ? `${target.cpu}% / ${target.mem}%` : "N/A";
+    document.getElementById("d-hw").textContent = target.hw;
+    document.getElementById("d-hw").style.color = target.status === "down" ? "var(--danger)" : (target.status === "warn" ? "var(--warn)" : "var(--ok)");
+    document.getElementById("d-ddm").textContent = target.ddm;
+
+    document.getElementById("snmp-ports-card").style.display = target.portsTotal ? "block" : "none";
+    renderPortMatrix();
+    renderSvgChart(target);
+
+    document.getElementById("drawer-backdrop").classList.add("open");
+    document.getElementById("detail-sheet").classList.add("open");
+    syncProtoViewActive("drawer");
+    renderTargetsTable();
+  }
+
+  function closeDrawer() {
+    stopLivePing();
+    document.getElementById("drawer-backdrop").classList.remove("open");
+    document.getElementById("detail-sheet").classList.remove("open");
+    if (document.getElementById("page-targets").style.display !== "none") syncProtoViewActive("targets");
+    renderTargetsTable();
+  }
+
+  function renderPortMatrix() {
+    const grid = document.getElementById("port-grid");
+    let html = "";
+    for (let p = 1; p <= 24; p++) {
+      const isCrit = criticalPorts.has(p);
+      const isDown = simMode !== "all_ok" && downPorts.has(p);
+      let cls = "up";
+      if (isDown && isCrit) cls = "down-crit";
+      else if (isDown) cls = "down-idle";
+      html += `
+        <div class="port-cell ${cls}" onclick="toggleCritPort(${p})" title="GE1/0/${p} · 点击切换关键端口告警监控">
+          ${isCrit ? '<span class="port-star">★</span>' : ''}
+          <span>${String(p).padStart(2, '0')}</span>
+        </div>`;
+    }
+    grid.innerHTML = html;
+  }
+
+  function toggleCritPort(port) {
+    if (criticalPorts.has(port)) {
+      criticalPorts.delete(port);
+      showToast(`已取消端口 GE1/0/${port} 的关键口精准告警`);
+    } else {
+      criticalPorts.add(port);
+      showToast(`已将端口 GE1/0/${port} 标记为关键口（DOWN 立即触发告警）`);
+    }
+    renderPortMatrix();
+  }
+
+  function renderSvgChart(target) {
+    const wrap = document.getElementById("svg-chart-wrap");
+    const vals = (target.series && target.series[currentMetric]) || [2,2.2,2.1,2.0,2.3,2.1,2.0,2.2,2.1,2.0];
+    const maxV = Math.max(...vals, 10) * 1.15;
+    const w = 440, h = 122, padL = 34, padR = 10, padT = 12, padB = 22;
+    const plotW = w - padL - padR, plotH = h - padT - padB;
+    const strokeColor = target.status === "down" ? "#D70015" : "#0066CC";
+    const fillId = "grad-" + currentMetric;
+
+    const pts = vals.map((v, idx) => {
+      const x = padL + (idx / (vals.length - 1)) * plotW;
+      const y = padT + plotH - (v / maxV) * plotH;
+      return [x, y];
+    });
+    const linePath = pts.map((p, i) => (i === 0 ? `M ${p[0].toFixed(1)} ${p[1].toFixed(1)}` : `L ${p[0].toFixed(1)} ${p[1].toFixed(1)}`)).join(" ");
+    const areaPath = `${linePath} L ${pts[pts.length-1][0].toFixed(1)} ${(padT+plotH).toFixed(1)} L ${pts[0][0].toFixed(1)} ${(padT+plotH).toFixed(1)} Z`;
+    const unit = currentMetric === "latency" ? "ms" : "%";
+
+    wrap.innerHTML = `
+      <svg viewBox="0 0 ${w} ${h}" width="100%" height="100%" class="num">
+        <defs>
+          <linearGradient id="${fillId}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.20"/>
+            <stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.0"/>
+          </linearGradient>
+        </defs>
+        <line x1="${padL}" y1="${padT}" x2="${w-padR}" y2="${padT}" stroke="rgba(0,0,0,0.06)" stroke-dasharray="3 3"/>
+        <line x1="${padL}" y1="${padT+plotH/2}" x2="${w-padR}" y2="${padT+plotH/2}" stroke="rgba(0,0,0,0.06)" stroke-dasharray="3 3"/>
+        <line x1="${padL}" y1="${padT+plotH}" x2="${w-padR}" y2="${padT+plotH}" stroke="rgba(0,0,0,0.1)"/>
+        <text x="2" y="${padT+9}" font-size="11" fill="#8E8E93">${Math.round(maxV)}${unit}</text>
+        <text x="2" y="${padT+plotH}" font-size="11" fill="#8E8E93">0${unit}</text>
+        <path d="${areaPath}" fill="url(#${fillId})"/>
+        <path d="${linePath}" fill="none" stroke="${strokeColor}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        ${pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="2.6" fill="#FFFFFF" stroke="${strokeColor}" stroke-width="1.8"/>`).join("")}
+        <text x="${padL}" y="${h-4}" font-size="11" fill="#8E8E93">60 分钟前</text>
+        <text x="${w-52}" y="${h-4}" font-size="11" fill="#8E8E93">刚刚</text>
+      </svg>`;
+  }
+
+  // 实时流式持续 Ping 模拟
+  function startLivePing() {
+    const box = document.getElementById("live-ping-box");
+    const lines = document.getElementById("ping-lines");
+    const target = getEffectiveTargets().find(t => t.id === selectedId) || INITIAL_TARGETS[0];
+    document.getElementById("ping-header").textContent = `正在持续 Ping ${target.addr} (后台子进程流式推送)…`;
+    box.classList.add("active");
+    lines.innerHTML = "";
+    let seq = 1;
+    clearInterval(pingTimer);
+    const pushLine = () => {
+      const div = document.createElement("div");
+      if (target.status === "down") {
+        div.style.color = "#FCA5A5";
+        div.textContent = `Request timeout for icmp_seq ${seq} (1000 ms)`;
+      } else {
+        const jitter = ((target.latency || 2.0) + (Math.random() * 0.8 - 0.4)).toFixed(2);
+        div.textContent = `64 bytes from ${target.addr.replace(/^https?:\/\//,'').split(':')[0]}: icmp_seq=${seq} ttl=64 time=${jitter} ms`;
+      }
+      lines.appendChild(div);
+      if (lines.children.length > 5) lines.removeChild(lines.firstChild);
+      seq++;
+    };
+    pushLine();
+    pingTimer = setInterval(pushLine, 900);
+  }
+
+  function stopLivePing() {
+    clearInterval(pingTimer);
+    document.getElementById("live-ping-box").classList.remove("active");
+  }
+
+  // 渲染深色 NOC 监控大屏
+  function renderNocWall() {
+    const list = getEffectiveTargets();
+    const down = list.filter(t => t.status === "down");
+    const nocBanner = document.getElementById("noc-banner");
+    const nocBannerText = document.getElementById("noc-banner-text");
+    if (simMode === "paused") {
+      nocBanner.style.display = "flex";
+      nocBannerText.textContent = "▲ 监控已于 18:15 暂停 — 当前大屏展示的是暂停前最后一次采集快照";
+    } else if (simMode === "disconnected") {
+      nocBanner.style.display = "flex";
+      nocBannerText.textContent = "○ 与后台服务实时连接中断，正在自动重连…";
+    } else {
+      nocBanner.style.display = "none";
+    }
+    const warn = list.filter(t => t.status === "warn" || t.status === "suppressed");
+    const up = list.filter(t => t.status === "up");
+    const ratio = list.length ? Math.round((up.length / list.length) * 1000) / 10 : 100;
+
+    document.getElementById("noc-total").textContent = String(list.length);
+    document.getElementById("noc-up").textContent = String(up.length);
+    document.getElementById("noc-down").textContent = String(down.length);
+    document.getElementById("noc-warn").textContent = String(warn.length);
+    document.getElementById("noc-avail-text").textContent = list.length ? `${ratio}%` : "--";
+    document.getElementById("noc-fault-card").classList.toggle("fault-active", down.length > 0);
+    document.getElementById("noc-inc-badge").textContent = down.length ? `${down.length} 项活动故障` : "当前零故障";
+    document.getElementById("noc-inc-badge").style.color = down.length ? "#FF453A" : "#30D158";
+
+    const circum = 170;
+    const filled = Math.round((ratio / 100) * circum);
+    const donut = document.getElementById("noc-donut");
+    donut.setAttribute("stroke-dasharray", `${filled} ${circum}`);
+    donut.setAttribute("stroke", down.length > 0 ? "#FF9F0A" : "#30D158");
+
+    const sorted = [...list].sort((a, b) => statusMeta(a.status).order - statusMeta(b.status).order).slice(0, 9);
+    document.getElementById("noc-cards-grid").innerHTML = sorted.map(t => {
+      const m = statusMeta(t.status);
+      const cardCls = t.status === "down" ? "down" : (t.status === "warn" ? "warn" : "");
+      const badgeColor = t.status === "down" ? "#FF453A" : (t.status === "warn" ? "#FF9F0A" : (t.status === "suppressed" ? "#BF5AF2" : "#30D158"));
+      return `
+        <div class="noc-node-card ${cardCls}" onclick="exitWall();openDrawerById('${t.id}')">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <strong style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t.name}</strong>
+            <span class="num" style="font-size:12px;color:${badgeColor};font-weight:600;">${t.latency == null ? m.text : t.latency.toFixed(1)+'ms'}</span>
+          </div>
+          <div class="num" style="font-size:11.5px;color:#98989D;margin-top:3px;">${t.addr} · ${t.proto}</div>
+          ${t.cpu != null ? `
+            <div style="margin-top:9px;font-size:11px;color:#98989D;display:grid;grid-template-columns:1fr 1fr;gap:8px;" class="num">
+              <div>CPU ${t.cpu}%<div class="noc-bar"><span style="width:${t.cpu}%;background:${t.cpu>60?'#FF9F0A':'#2997FF'}"></span></div></div>
+              <div>内存 ${t.mem}%<div class="noc-bar"><span style="width:${t.mem}%;background:#30D158"></span></div></div>
+            </div>` : `
+            <div style="margin-top:9px;font-size:11.5px;color:${t.status==='down'?'#FF8A80':'#98989D'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              ${t.summary}
+            </div>`}
+        </div>`;
+    }).join("");
+
+    const incEl = document.getElementById("noc-incidents");
+    if (down.length === 0) {
+      incEl.innerHTML = `<div style="padding:22px;text-align:center;color:#98989D;background:#181C28;border-radius:10px;">全网所有纳管设备运行平稳，无待处理异常。</div>`;
+    } else {
+      incEl.innerHTML = [...down, ...warn].map(t => `
+        <div style="padding:10px 12px;border-radius:9px;background:${t.status==='down'?'rgba(255,69,58,0.12)':'#181C28'};border:1px solid ${t.status==='down'?'rgba(255,69,58,0.4)':'rgba(255,255,255,0.07)'};">
+          <div style="display:flex;justify-content:space-between;">
+            <strong style="color:${t.status==='down'?'#FF6961':'#FFD60A'};">${t.name}</strong>
+            <span class="num" style="font-size:11.5px;color:#98989D;">${t.checkedAt}</span>
+          </div>
+          <div style="font-size:12px;color:#D1D1D6;margin-top:3px;">${t.summary}</div>
+        </div>`).join("");
+    }
+
+    const heatRows = sorted.slice(0, 5);
+    document.getElementById("noc-heatmap").innerHTML = heatRows.map((t, rIdx) => {
+      let cells = "";
+      for (let h = 0; h < 24; h++) {
+        let c = "";
+        if (simMode !== "all_ok" && rIdx === 0 && h >= 22) c = "down";
+        else if (simMode !== "all_ok" && rIdx === 1 && h === 23) c = "down";
+        else if (simMode !== "all_ok" && rIdx === 3 && h >= 20) c = "mix";
+        cells += `<span class="heat-cell ${c}" title="${h}:00 时段"></span>`;
+      }
+      return `<div class="heatmap-row"><span style="color:#D1D1D6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t.name}</span>${cells}</div>`;
+    }).join("");
+  }
+
+  function switchNav(key) {
+    if (key === "wall") {
+      document.getElementById("workbench-root").style.display = "none";
+      document.getElementById("noc-wall").classList.add("active");
+      renderNocWall();
+      syncProtoViewActive("wall");
+      return;
+    }
+    document.getElementById("noc-wall").classList.remove("active");
+    document.getElementById("workbench-root").style.display = "flex";
+
+    document.querySelectorAll("#sidebar-nav .nav-item, .sidebar > .nav-item").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.nav === key);
+    });
+
+    ["targets", "overview", "settings", "placeholder"].forEach(p => {
+      document.getElementById("page-" + p).style.display = "none";
+    });
+
+    if (key === "targets" || key === "overview" || key === "settings") {
+      document.getElementById("page-" + key).style.display = "block";
+      syncProtoViewActive(key);
+    } else {
+      const titles = {
+        topology: ["交互式网络拓扑", "基于上游依赖自动分层，支持拖拽持久化与 SNMP LLDP 物理互联发现。"],
+        tools: ["排障与治理工具箱", "终端 IP/MAC 定位、交换机配置只读备份 Diff、自定义 OID 模板、割接基线对比——点卡片从右侧滑出。"],
+        data: ["数据归档与报表导出", "一键导出历史 CSV、资产台账、可打印 HTML 运维月报及加密/脱敏配置包 ZIP。"]
+      };
+      document.getElementById("ph-title").textContent = titles[key][0];
+      document.getElementById("ph-desc").textContent = titles[key][1];
+      document.getElementById("page-placeholder").style.display = "block";
+    }
+  }
+
+  function exitWall() {
+    switchNav("targets");
+  }
+
+  function syncProtoViewActive(viewKey) {
+    document.querySelectorAll("#proto-view-seg button").forEach(b => {
+      b.classList.toggle("active", b.dataset.goto === viewKey);
+    });
+  }
+
+  function setSimMode(mode) {
+    simMode = mode;
+    document.querySelectorAll("#proto-state-seg button").forEach(b => {
+      b.classList.toggle("active", b.dataset.sim === mode);
+    });
+    if (mode === "empty") closeDrawer();
+    renderTopSentinel();
+    renderTargetsTable();
+    renderNocWall();
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+  }
+
+  // 事件绑定
+  document.querySelectorAll("[data-nav]").forEach(btn => {
+    btn.addEventListener("click", () => switchNav(btn.dataset.nav));
+  });
+
+  document.querySelectorAll("#proto-view-seg button").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const g = btn.dataset.goto;
+      if (g === "drawer") {
+        switchNav("targets");
+        openDrawerById("sw-core-1");
+        syncProtoViewActive("drawer");
+      } else {
+        closeDrawer();
+        switchNav(g);
+      }
+    });
+  });
+
+  document.querySelectorAll("#proto-state-seg button").forEach(btn => {
+    btn.addEventListener("click", () => setSimMode(btn.dataset.sim));
+  });
+
+  document.querySelectorAll("#category-seg .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#category-seg .seg-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentCat = btn.dataset.cat;
+      renderTargetsTable();
+    });
+  });
+
+  document.getElementById("search-input").addEventListener("input", e => {
+    searchQuery = e.target.value.trim();
+    renderTargetsTable();
+  });
+
+  document.getElementById("group-select").addEventListener("change", e => {
+    currentGroup = e.target.value;
+    renderTargetsTable();
+  });
+
+  document.getElementById("density-btn").addEventListener("click", e => {
+    compactMode = !compactMode;
+    e.target.textContent = compactMode ? "标准行高" : "紧凑行高";
+    const tbl = document.getElementById("targets-table");
+    if (tbl) tbl.classList.toggle("compact", compactMode);
+  });
+
+  document.getElementById("sound-btn").addEventListener("click", () => {
+    soundOn = !soundOn;
+    document.getElementById("sound-icon").textContent = soundOn ? "🔊" : "🔇";
+    document.getElementById("sound-label").textContent = soundOn ? "告警音已开" : "已静音";
+    document.getElementById("sound-btn").classList.toggle("active", soundOn);
+  });
+
+  document.getElementById("monitor-switch").addEventListener("click", () => {
+    setSimMode(simMode === "paused" ? "mixed" : "paused");
+  });
+
+  document.getElementById("banner-action").addEventListener("click", () => {
+    setSimMode("mixed");
+    showToast("监控与实时连接已恢复");
+  });
+
+  document.getElementById("sentinel-pill").addEventListener("click", () => {
+    switchNav("targets");
+    document.querySelector('[data-cat="down"]').click();
+  });
+
+  document.getElementById("btn-check-now").addEventListener("click", () => {
+    const now = new Date().toTimeString().slice(0, 8);
+    document.getElementById("sentinel-time").textContent = `更新于 ${now}`;
+    showToast("已下发全网立即检测任务");
+  });
+
+  document.getElementById("drawer-close").addEventListener("click", closeDrawer);
+  document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
+  document.getElementById("btn-live-ping").addEventListener("click", startLivePing);
+
+  document.querySelectorAll("#metric-seg .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#metric-seg .seg-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentMetric = btn.dataset.m;
+      const t = getEffectiveTargets().find(x => x.id === selectedId) || INITIAL_TARGETS[0];
+      renderSvgChart(t);
+    });
+  });
+
+  document.querySelectorAll("#range-seg .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#range-seg .seg-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      const t = getEffectiveTargets().find(x => x.id === selectedId) || INITIAL_TARGETS[0];
+      renderSvgChart(t);
+    });
+  });
+
+  window.addEventListener("keydown", e => {
+    if (e.key === "Escape") {
+      if (document.getElementById("noc-wall").classList.contains("active")) exitWall();
+      else closeDrawer();
+    } else if (e.key === "F11") {
+      e.preventDefault();
+      switchNav("wall");
+    }
+  });
+
+  // 初始化渲染
+  renderTopSentinel();
+  renderTargetsTable();
+</script>
+</body>
+</html>
