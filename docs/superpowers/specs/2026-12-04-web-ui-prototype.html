@@ -46,12 +46,12 @@
   }
   .proto-tag {
     background: rgba(41, 151, 255, 0.2);
-    color: #64B5F6;
+    color: #2997FF;
     border: 1px solid rgba(41, 151, 255, 0.35);
     padding: 1px 8px;
     border-radius: 99px;
     font-weight: 600;
-    font-size: 11px;
+    font-size: 12px;
   }
   .proto-seg {
     display: inline-flex;
@@ -63,8 +63,8 @@
   .proto-seg button {
     border: none;
     background: transparent;
-    color: #AEAEB2;
-    font-size: 11.5px;
+    color: #98989D;
+    font-size: 12px;
     padding: 3px 9px;
     border-radius: 5px;
     cursor: pointer;
@@ -155,14 +155,14 @@
     line-height: 1.2;
   }
   .brand-sub {
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--ink-secondary);
   }
 
   .nav-section-label {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
-    color: var(--ink-tertiary);
+    color: var(--ink-secondary);
     padding: 10px 10px 4px;
   }
   .nav-list {
@@ -216,7 +216,7 @@
     color: #fff;
     padding: 0 6px;
     border-radius: 99px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     line-height: 18px;
   }
@@ -228,8 +228,8 @@
   }
   .local-hint {
     padding: 8px 10px 2px;
-    font-size: 11.5px;
-    color: var(--ink-tertiary);
+    font-size: 12px;
+    color: var(--ink-secondary);
     display: flex;
     align-items: center;
     gap: 6px;
@@ -508,8 +508,8 @@
     box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 0.5px 1px rgba(0,0,0,0.06);
   }
   .seg-count {
-    font-size: 11.5px;
-    color: var(--ink-tertiary);
+    font-size: 12px;
+    color: var(--ink-secondary);
   }
   .seg-btn.active .seg-count { color: var(--ink-secondary); }
 
@@ -569,10 +569,16 @@
     box-shadow: 0 1px 3px rgba(0,0,0,0.03);
     overflow: hidden;
   }
+  .table-card.stale-dim, .noc-stale.stale-dim {
+    filter: grayscale(0.88);
+    opacity: 0.68;
+    transition: filter 0.2s ease, opacity 0.2s ease;
+  }
   table.nm-table {
     width: 100%;
     border-collapse: collapse;
     font-size: 14px;
+    table-layout: fixed;
   }
   .nm-table thead th {
     background: #FAFAFC;
@@ -608,8 +614,16 @@
     background: #FFE6E4;
   }
   .nm-table tbody td {
-    padding: 0 14px;
+    padding: 0 12px;
     vertical-align: middle;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cell-ellipsis {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
   .nm-table tbody tr.row-down td:first-child {
@@ -665,7 +679,7 @@
   .status-sup-text { color: var(--suppressed); font-weight: 600; }
 
   .proto-chip {
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--ink-secondary);
     background: rgba(0,0,0,0.045);
     padding: 1px 7px;
@@ -848,8 +862,8 @@
   /* 实时流式 Ping 终端盒 */
   .live-ping-box {
     display: none;
-    background: #14171F;
-    color: #E5E7EB;
+    background: #131620;
+    color: #F5F5F7;
     border-radius: 10px;
     padding: 11px 13px;
     font-size: 12px;
@@ -873,7 +887,7 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    font-size: 10.5px;
+    font-size: 12px;
     cursor: pointer;
     position: relative;
     transition: transform 0.1s;
@@ -888,14 +902,16 @@
   }
   .port-cell.down-idle {
     background: #F2F2F5;
-    color: #98989D;
+    color: #6E6E73;
   }
-  .port-star {
+  .port-star-dot {
     position: absolute;
-    top: 1px;
-    right: 2px;
-    font-size: 8px;
-    color: #F59E0B;
+    top: 3px;
+    right: 3px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #FF9F0A;
   }
 
   /* ── 概览页与苹果风分组设置页 ── */
@@ -1156,7 +1172,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
           大屏
         </span>
-        <span style="font-size:11px;color:var(--ink-tertiary);">F11</span>
+        <span style="font-size:12px;color:var(--ink-secondary);">F11</span>
       </button>
       <button class="nav-item" data-nav="tools">
         <span class="nav-item-left">
@@ -1179,11 +1195,11 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         设置
       </span>
-      <span style="font-size:11px;color:var(--ink-tertiary);">v4.1</span>
+      <span style="font-size:12px;color:var(--ink-secondary);">v4.1</span>
     </button>
-    <div class="local-hint">
-      <span class="shape-dot" style="width:6px;height:6px;"></span>
-      <span>本机守护运行中 · 纯内网离线</span>
+    <div class="local-hint" id="local-hint">
+      <span class="shape-dot" id="local-hint-icon" style="width:6px;height:6px;"></span>
+      <span id="local-hint-text">本机守护运行中 · 纯内网离线</span>
     </div>
   </aside>
 
@@ -1266,15 +1282,15 @@
         <table class="nm-table" id="targets-table">
           <thead>
             <tr>
-              <th style="width:128px;">状态</th>
-              <th>设备名称</th>
-              <th>地址 / 端点</th>
-              <th>协议</th>
-              <th>分组与位置</th>
-              <th style="text-align:right;">响应延迟</th>
+              <th style="width:108px;">状态</th>
+              <th style="width:152px;">设备名称</th>
+              <th style="width:166px;">地址 / 端点</th>
+              <th style="width:76px;">协议</th>
+              <th style="width:148px;">分组与位置</th>
+              <th style="width:82px;text-align:right;">响应延迟</th>
               <th>关键指标 / 故障原因</th>
-              <th style="width:105px;">最近检测</th>
-              <th style="width:42px;"></th>
+              <th style="width:82px;">最近检测</th>
+              <th style="width:38px;"></th>
             </tr>
           </thead>
           <tbody id="targets-tbody"></tbody>
@@ -1354,6 +1370,33 @@
           </div>
         </div>
       </div>
+
+      <div class="table-card" style="margin-top:16px;">
+        <div style="padding:14px 18px 10px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);">
+          <strong style="font-size:15px;">近 24 小时稳定性排行</strong>
+          <span style="font-size:12px;color:var(--ink-secondary);">基于本地 SQLite 历史聚合，不发起额外网络探测</span>
+        </div>
+        <table class="nm-table">
+          <thead>
+            <tr>
+              <th>设备名称</th>
+              <th>分组</th>
+              <th style="text-align:right;">24h 采样</th>
+              <th style="text-align:right;">成功率</th>
+              <th style="text-align:right;">平均延迟</th>
+              <th style="text-align:right;">峰值延迟</th>
+              <th>最近检测</th>
+            </tr>
+          </thead>
+          <tbody class="num">
+            <tr onclick="switchNav('targets');openDrawerById('sw-agg-3f')"><td style="font-family:inherit;font-weight:600;">汇聚交换机-H3C-3F</td><td style="font-family:inherit;color:var(--ink-secondary);">办公楼汇聚</td><td style="text-align:right;">1440</td><td style="text-align:right;color:var(--danger);font-weight:600;">97.2%</td><td style="text-align:right;">3.6 ms</td><td style="text-align:right;">85.0 ms</td><td style="color:var(--ink-secondary);">18:22:15</td></tr>
+            <tr onclick="switchNav('targets');openDrawerById('web-archive')"><td style="font-family:inherit;font-weight:600;">电子档案系统-Web</td><td style="font-family:inherit;color:var(--ink-secondary);">业务系统</td><td style="text-align:right;">1440</td><td style="text-align:right;color:var(--danger);font-weight:600;">98.8%</td><td style="text-align:right;">64.2 ms</td><td style="text-align:right;">240.0 ms</td><td style="color:var(--ink-secondary);">18:22:14</td></tr>
+            <tr onclick="switchNav('targets');openDrawerById('web-oa')"><td style="font-family:inherit;font-weight:600;">OA办公门户-HTTPS</td><td style="font-family:inherit;color:var(--ink-secondary);">业务系统</td><td style="text-align:right;">1440</td><td style="text-align:right;color:var(--warn);font-weight:600;">99.7%</td><td style="text-align:right;">312.5 ms</td><td style="text-align:right;">665.0 ms</td><td style="color:var(--ink-secondary);">18:22:18</td></tr>
+            <tr onclick="switchNav('targets');openDrawerById('sw-core-1')"><td style="font-family:inherit;font-weight:600;">核心交换机-S12700</td><td style="font-family:inherit;color:var(--ink-secondary);">核心机房</td><td style="text-align:right;">1440</td><td style="text-align:right;">100.0%</td><td style="text-align:right;">1.8 ms</td><td style="text-align:right;">2.4 ms</td><td style="color:var(--ink-secondary);">18:22:18</td></tr>
+            <tr onclick="switchNav('targets');openDrawerById('fw-sangfor')"><td style="font-family:inherit;font-weight:600;">出口防火墙-深信服AF</td><td style="font-family:inherit;color:var(--ink-secondary);">安全边界</td><td style="text-align:right;">1440</td><td style="text-align:right;">100.0%</td><td style="text-align:right;">2.1 ms</td><td style="text-align:right;">2.9 ms</td><td style="color:var(--ink-secondary);">18:22:17</td></tr>
+          </tbody>
+        </table>
+      </div>
     </main>
 
     <!-- ── 页面 3：苹果风分组设置页（7.5 节） ── -->
@@ -1365,58 +1408,98 @@
         </div>
       </div>
       <div class="settings-layout">
-        <div class="nav-list">
-          <button class="nav-item active">通知与机器人</button>
-          <button class="nav-item" onclick="showToast('切换到告警阈值与冷却策略分区')">告警策略</button>
-          <button class="nav-item" onclick="showToast('切换到 Ping/HTTP/SNMP 检测参数分区')">检测参数</button>
-          <button class="nav-item" onclick="showToast('切换到局域网只读大屏与开机自启分区')">局域网大屏与启动</button>
-          <button class="nav-item" onclick="showToast('网哨 v4.1 · Apache-2.0')">关于网哨</button>
+        <div class="nav-list" id="settings-subnav">
+          <button class="nav-item active" data-stab="notify" onclick="switchSettingsTab('notify')">通知与机器人</button>
+          <button class="nav-item" data-stab="policy" onclick="switchSettingsTab('policy')">告警策略</button>
+          <button class="nav-item" data-stab="probe" onclick="switchSettingsTab('probe')">检测参数</button>
+          <button class="nav-item" data-stab="lan" onclick="switchSettingsTab('lan')">局域网大屏与启动</button>
+          <button class="nav-item" data-stab="about" onclick="switchSettingsTab('about')">关于网哨</button>
         </div>
         <div>
-          <div class="ios-group">
-            <div class="ios-row">
-              <div>
-                <div class="ios-row-title">企业微信群机器人推送</div>
-                <div class="ios-row-desc">故障触发、故障恢复与每日 08:30 巡检报告自动推送（Webhook 已脱敏保存）</div>
+          <div id="stab-notify">
+            <div class="ios-group">
+              <div class="ios-row">
+                <div>
+                  <div class="ios-row-title">企业微信群机器人推送</div>
+                  <div class="ios-row-desc">故障触发、故障恢复与每日 08:30 巡检报告自动推送（Webhook 已脱敏保存）</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <button class="btn btn-secondary" style="height:28px;font-size:12px;" onclick="showToast('已发送企业微信测试消息')">测试</button>
+                  <button class="ios-switch on" onclick="this.classList.toggle('on')"></button>
+                </div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;">
-                <button class="btn btn-secondary" style="height:28px;font-size:12px;" onclick="showToast('已发送企业微信测试消息')">测试</button>
-                <button class="ios-switch on" onclick="this.classList.toggle('on')"></button>
+              <div class="ios-row">
+                <div>
+                  <div class="ios-row-title">钉钉 / 飞书机器人（HMAC-SHA256 加签）</div>
+                  <div class="ios-row-desc">支持多渠道独立开关、签名密钥脱敏存储与交互式告警卡片</div>
+                </div>
+                <button class="ios-switch" onclick="this.classList.toggle('on')"></button>
               </div>
-            </div>
-            <div class="ios-row">
-              <div>
-                <div class="ios-row-title">钉钉 / 飞书机器人（HMAC-SHA256 加签）</div>
-                <div class="ios-row-desc">支持多渠道独立开关与交互式告警卡片</div>
+              <div class="ios-row">
+                <div>
+                  <div class="ios-row-title">自定义 JSON Webhook</div>
+                  <div class="ios-row-desc">支持自定义请求头与模板变量对接政企内网自建运维平台</div>
+                </div>
+                <button class="ios-switch" onclick="this.classList.toggle('on')"></button>
               </div>
-              <button class="ios-switch" onclick="this.classList.toggle('on')"></button>
             </div>
           </div>
 
-          <div class="ios-group">
-            <div class="ios-row">
-              <div>
-                <div class="ios-row-title">开机自动静默启动到托盘</div>
-                <div class="ios-row-desc">兼容 Windows 注册表启动项与银河麒麟 V10 UKUI 自启动规范</div>
-              </div>
-              <button class="ios-switch on" onclick="this.classList.toggle('on')"></button>
+          <div id="stab-policy" style="display:none;">
+            <div class="ios-group">
+              <div class="ios-row"><div><div class="ios-row-title">连续失败告警阈值</div><div class="ios-row-desc">连续探测失败达到指定次数后触发首次告警（防抖动误报）</div></div><span class="proto-chip num">连续 3 次</span></div>
+              <div class="ios-row"><div><div class="ios-row-title">重复告警冷却与故障恢复通知</div><div class="ios-row-desc">同一故障冷却期内不重复推送，恢复正常后自动发送恢复通知</div></div><span class="proto-chip num">冷却 5 分钟</span></div>
+              <div class="ios-row"><div><div class="ios-row-title">上游断联根因抑制</div><div class="ios-row-desc">上游核心/汇聚设备离线时自动抑制下游设备连坐告警</div></div><button class="ios-switch on" onclick="this.classList.toggle('on')"></button></div>
             </div>
-            <div class="ios-row">
-              <div>
-                <div class="ios-row-title">局域网只读监控大屏（端口 8765）</div>
-                <div class="ios-row-desc">监听非 127.0.0.1 地址时强制校验访问 PIN 码，物理隔离全部修改类接口</div>
-              </div>
-              <div style="display:flex;align-items:center;gap:8px;">
-                <span class="proto-chip num">0.0.0.0:8765 · 已设密码</span>
+          </div>
+
+          <div id="stab-probe" style="display:none;">
+            <div class="ios-group">
+              <div class="ios-row"><div><div class="ios-row-title">ICMP Ping 发包数与单包超时</div><div class="ios-row-desc">多包模式自动统计丢包率</div></div><span class="proto-chip num">1 包 · 2000 ms</span></div>
+              <div class="ios-row"><div><div class="ios-row-title">SNMP 资源与光功率预警阈值</div><div class="ios-row-desc">CPU / 内存 / 磁盘 ≥ 90% 或收光 ≤ -20 dBm 时触发预警</div></div><span class="proto-chip num">90% / -20 dBm</span></div>
+              <div class="ios-row"><div><div class="ios-row-title">HTTPS 证书与资产维保提前提醒天数</div><div class="ios-row-desc">汇总至运行概览与每日定时巡检报告</div></div><span class="proto-chip num">提前 30 天</span></div>
+            </div>
+          </div>
+
+          <div id="stab-lan" style="display:none;">
+            <div class="ios-group">
+              <div class="ios-row">
+                <div>
+                  <div class="ios-row-title">开机自动静默启动到托盘</div>
+                  <div class="ios-row-desc">兼容 Windows 注册表启动项与银河麒麟 V10 UKUI 自启动规范</div>
+                </div>
                 <button class="ios-switch on" onclick="this.classList.toggle('on')"></button>
               </div>
-            </div>
-            <div class="ios-row">
-              <div>
-                <div class="ios-row-title">桌面快捷方式</div>
-                <div class="ios-row-desc">在当前系统桌面生成“网哨”启动图标</div>
+              <div class="ios-row">
+                <div>
+                  <div class="ios-row-title">启动默认视图</div>
+                  <div class="ios-row-desc">选择打开主窗口时默认展示监控工作台或沉浸式深色大屏</div>
+                </div>
+                <span class="proto-chip">监控工作台</span>
               </div>
-              <button class="btn btn-secondary" style="height:28px;font-size:12px;" onclick="showToast('已在桌面创建快捷方式')">创建快捷方式</button>
+              <div class="ios-row">
+                <div>
+                  <div class="ios-row-title">局域网只读监控大屏（端口 8765）</div>
+                  <div class="ios-row-desc">监听非 127.0.0.1 地址时强制校验访问 PIN 码，物理隔离全部修改类接口</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="proto-chip num">0.0.0.0:8765 · 已设密码</span>
+                  <button class="ios-switch on" onclick="this.classList.toggle('on')"></button>
+                </div>
+              </div>
+              <div class="ios-row">
+                <div>
+                  <div class="ios-row-title">桌面快捷方式</div>
+                  <div class="ios-row-desc">在当前系统桌面生成“网哨”启动图标</div>
+                </div>
+                <button class="btn btn-secondary" style="height:28px;font-size:12px;" onclick="showToast('已在桌面创建快捷方式')">创建快捷方式</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="stab-about" style="display:none;">
+            <div class="ios-group">
+              <div class="ios-row"><div><div class="ios-row-title">网哨 · 桌面网络监控系统</div><div class="ios-row-desc">版本 v4.1 · Apache-2.0 开源许可 · 100% 纯内网离线架构</div></div><span class="proto-chip num">Windows & 银河麒麟 V10</span></div>
             </div>
           </div>
         </div>
@@ -1468,9 +1551,9 @@
       <div class="sheet-scroll">
         <!-- 流式持续 Ping 终端演示 -->
         <div class="live-ping-box num" id="live-ping-box">
-          <div style="display:flex;justify-content:space-between;color:#9CA3AF;margin-bottom:4px;">
+          <div style="display:flex;justify-content:space-between;color:#98989D;margin-bottom:4px;">
             <span id="ping-header">正在持续 Ping 10.10.1.1 (SSE 流式输出)…</span>
-            <span style="color:#F87171;cursor:pointer;" onclick="stopLivePing()">■ 停止</span>
+            <span style="color:#FF453A;cursor:pointer;" onclick="stopLivePing()">■ 停止</span>
           </div>
           <div id="ping-lines"></div>
         </div>
@@ -1479,19 +1562,19 @@
         <div class="sheet-card">
           <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;">
             <div>
-              <div style="font-size:11.5px;color:var(--ink-secondary);">当前延迟</div>
+              <div style="font-size:12px;color:var(--ink-secondary);">当前延迟</div>
               <div class="num" style="font-size:18px;font-weight:700;margin-top:2px;" id="d-latency">2.4 ms</div>
             </div>
             <div>
-              <div style="font-size:11.5px;color:var(--ink-secondary);">CPU / 内存</div>
+              <div style="font-size:12px;color:var(--ink-secondary);">CPU / 内存</div>
               <div class="num" style="font-size:18px;font-weight:700;margin-top:2px;" id="d-cpumem">18% / 42%</div>
             </div>
             <div>
-              <div style="font-size:11.5px;color:var(--ink-secondary);">风扇 / 电源</div>
-              <div style="font-size:14px;font-weight:600;color:var(--ok);margin-top:5px;" id="d-hw">双电源正常</div>
+              <div style="font-size:12px;color:var(--ink-secondary);">风扇 / 电源</div>
+              <div style="font-size:14px;font-weight:600;color:var(--ink);margin-top:5px;" id="d-hw">双电源正常</div>
             </div>
             <div>
-              <div style="font-size:11.5px;color:var(--ink-secondary);">光模块收光</div>
+              <div style="font-size:12px;color:var(--ink-secondary);">光模块收光</div>
               <div class="num" style="font-size:15px;font-weight:600;margin-top:4px;" id="d-ddm">-2.4 dBm</div>
             </div>
           </div>
@@ -1503,14 +1586,14 @@
             <span class="sheet-section-title">历史趋势曲线</span>
             <div style="display:flex;gap:6px;">
               <div class="segmented" style="padding:2px;" id="metric-seg">
-                <button class="seg-btn active" style="padding:2px 8px;font-size:11.5px;" data-m="latency">延迟</button>
-                <button class="seg-btn" style="padding:2px 8px;font-size:11.5px;" data-m="cpu">CPU</button>
-                <button class="seg-btn" style="padding:2px 8px;font-size:11.5px;" data-m="mem">内存</button>
+                <button class="seg-btn active" style="padding:2px 8px;font-size:12px;" data-m="latency">延迟</button>
+                <button class="seg-btn" style="padding:2px 8px;font-size:12px;" data-m="cpu">CPU</button>
+                <button class="seg-btn" style="padding:2px 8px;font-size:12px;" data-m="mem">内存</button>
               </div>
               <div class="segmented" style="padding:2px;" id="range-seg">
-                <button class="seg-btn active" style="padding:2px 7px;font-size:11.5px;" data-r="1h">1h</button>
-                <button class="seg-btn" style="padding:2px 7px;font-size:11.5px;" data-r="6h">6h</button>
-                <button class="seg-btn" style="padding:2px 7px;font-size:11.5px;" data-r="24h">24h</button>
+                <button class="seg-btn active" style="padding:2px 7px;font-size:12px;" data-r="1h">1h</button>
+                <button class="seg-btn" style="padding:2px 7px;font-size:12px;" data-r="6h">6h</button>
+                <button class="seg-btn" style="padding:2px 7px;font-size:12px;" data-r="24h">24h</button>
               </div>
             </div>
           </div>
@@ -1520,14 +1603,14 @@
         <!-- 交换机 24 口物理面板与关键端口一键勾选 -->
         <div class="sheet-card" id="snmp-ports-card">
           <div class="sheet-section-head">
-            <span class="sheet-section-title">接口状态与关键端口（点击端口切换 ★ 关键口告警）</span>
+            <span class="sheet-section-title">接口状态与关键端口（点击端口切换关键口告警）</span>
             <span class="num" style="font-size:12px;color:var(--ink-secondary);">入 418 Mbps · 出 296 Mbps</span>
           </div>
           <div class="port-grid num" id="port-grid"></div>
-          <div style="display:flex;gap:14px;margin-top:9px;font-size:11.5px;color:var(--ink-secondary);">
+          <div style="display:flex;gap:14px;margin-top:9px;font-size:12px;color:var(--ink-secondary);">
             <span><i style="display:inline-block;width:8px;height:3px;background:var(--ok);vertical-align:middle;margin-right:4px;"></i>UP 在线</span>
             <span><i style="display:inline-block;width:8px;height:8px;background:var(--danger-bg);border:1px solid var(--danger);vertical-align:middle;margin-right:4px;border-radius:2px;"></i>关键口 DOWN 告警</span>
-            <span>★ 已纳管关键上联/业务口</span>
+            <span><i style="display:inline-block;width:6px;height:6px;background:#FF9F0A;vertical-align:middle;margin-right:4px;border-radius:50%;"></i>已纳管关键上联/业务口</span>
           </div>
         </div>
 
@@ -1535,7 +1618,7 @@
         <div class="sheet-card">
           <div class="sheet-section-head">
             <span class="sheet-section-title">近期状态跳变 & 运维档案备注</span>
-            <span style="font-size:11.5px;color:var(--ink-tertiary);">自动保存</span>
+            <span style="font-size:12px;color:var(--ink-secondary);">自动保存</span>
           </div>
           <div style="font-size:12.5px;color:var(--ink-secondary);display:flex;flex-direction:column;gap:6px;margin-bottom:10px;" class="num">
             <div>18:16:02 · 连续 3 次周期稳定 · 错包增量 0</div>
@@ -1573,8 +1656,8 @@
     <button class="btn btn-secondary" style="height:26px;font-size:12px;background:#262114;color:#FFD60A;border-color:rgba(255,159,10,0.4);" onclick="setSimMode('mixed')">恢复监控</button>
   </div>
 
-  <!-- 5 张大屏核心态势卡 + 环形可用率 -->
-  <div class="noc-kpi-row">
+  <!-- 5 张大屏核心态势卡 + 环形在线率 -->
+  <div class="noc-kpi-row noc-stale" id="noc-kpi-row">
     <div class="noc-kpi">
       <span class="k">纳管目标总数</span>
       <span class="v num" id="noc-total">12</span>
@@ -1584,7 +1667,7 @@
       <span class="v num" style="color:#30D158;" id="noc-up">8</span>
     </div>
     <div class="noc-kpi fault-active" id="noc-fault-card">
-      <span class="k" style="color:#FF8A80;">■ 当前故障（待处置）</span>
+      <span class="k" style="color:#FF453A;">■ 当前故障（待处置）</span>
       <span class="v num" style="color:#FF453A;" id="noc-down">2</span>
     </div>
     <div class="noc-kpi">
@@ -1593,9 +1676,9 @@
     </div>
     <div class="noc-kpi" style="flex-direction:row;align-items:center;justify-content:space-between;">
       <div>
-        <span class="k">全网实时可用率</span>
-        <div class="v num" style="font-size:34px;color:#F5F5F7;" id="noc-avail-text">83.3%</div>
-        <span style="font-size:11.5px;color:#636366;">今日巡检 4/4 已完成</span>
+        <span class="k">当前设备在线率</span>
+        <div class="v num" style="font-size:34px;color:#F5F5F7;" id="noc-avail-text">66.7%</div>
+        <span style="font-size:12px;color:#98989D;">今日巡检 4/4 已完成</span>
       </div>
       <svg width="68" height="68" viewBox="0 0 68 68">
         <circle cx="34" cy="34" r="27" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="6.5"/>
@@ -1606,7 +1689,7 @@
   </div>
 
   <!-- 大屏主体：左侧 3x3 节点态势卡片 + 右侧根因告警与 24h 热力图 -->
-  <div class="noc-main">
+  <div class="noc-main noc-stale" id="noc-main-grid">
     <div class="noc-panel">
       <div class="noc-panel-head">
         <strong style="font-size:14.5px;">核心节点态势（异常置顶 · 点击卡片直达设备排障）</strong>
@@ -1627,7 +1710,7 @@
       <div class="noc-panel">
         <div class="noc-panel-head">
           <strong style="font-size:14.5px;">近 24 小时稳定性热力图</strong>
-          <span style="font-size:11.5px;color:#98989D;">每格代表 1 小时真实历史统计</span>
+          <span style="font-size:12px;color:#98989D;">每格代表 1 小时真实历史统计</span>
         </div>
         <div id="noc-heatmap"></div>
       </div>
@@ -1788,6 +1871,14 @@
     const bannerMsg = document.getElementById("banner-msg");
     const bannerAction = document.getElementById("banner-action");
     const monSwitch = document.getElementById("monitor-switch");
+    const sentinelTime = document.getElementById("sentinel-time");
+    const hintIcon = document.getElementById("local-hint-icon");
+    const hintText = document.getElementById("local-hint-text");
+    const isStale = simMode === "paused" || simMode === "disconnected";
+
+    document.getElementById("targets-table-wrap").classList.toggle("stale-dim", isStale);
+    document.getElementById("noc-kpi-row").classList.toggle("stale-dim", isStale);
+    document.getElementById("noc-main-grid").classList.toggle("stale-dim", isStale);
 
     totalEl.textContent = String(list.length);
     banner.className = "state-banner";
@@ -1797,19 +1888,28 @@
       pill.className = "sentinel-pill paused";
       icon.className = "shape-triangle";
       text.textContent = "监控已暂停（自 18:15 起）";
+      sentinelTime.textContent = "最后更新于 7 分钟前";
+      hintIcon.className = "shape-triangle";
+      hintText.textContent = "监控已暂停 · 数据未实时刷新";
       banner.classList.add("paused");
-      bannerMsg.textContent = "监控已于 18:15 暂停 — 暂停期间停止主动探测、声光告警与定时 SSH 备份；重启后自动恢复。";
+      bannerMsg.textContent = "监控已于 18:15 暂停 — 表格已降饱和度置灰，暂停期间停止主动探测、声光告警与定时 SSH 备份。";
       bannerAction.textContent = "恢复监控";
     } else if (simMode === "disconnected") {
       monSwitch.classList.add("on");
       pill.className = "sentinel-pill has-fault";
       icon.className = "shape-ring";
       text.textContent = "正在重新连接本机后台…";
+      sentinelTime.textContent = "最后更新于 15 秒前";
+      hintIcon.className = "shape-ring";
+      hintText.textContent = "后台连接中断 · 正在重连…";
       banner.classList.add("disconnected");
-      bannerMsg.textContent = "与本机守护进程的实时推送连接已中断，正在每 5 秒自动重连；当前界面数据可能已过期。";
+      bannerMsg.textContent = "与本机守护进程的实时推送连接已中断，界面已置灰并每 5 秒自动重连，避免旧画面误导值班判断。";
       bannerAction.textContent = "立即重连";
     } else {
       monSwitch.classList.add("on");
+      sentinelTime.textContent = "更新于 18:22:18";
+      hintIcon.className = "shape-dot";
+      hintText.textContent = "本机守护运行中 · 纯内网离线";
       if (downCount > 0) {
         pill.className = "sentinel-pill has-fault";
         icon.className = "shape-square";
@@ -1857,15 +1957,15 @@
         <table class="nm-table ${compactMode ? 'compact' : ''}" id="targets-table">
           <thead>
             <tr>
-              <th style="width:128px;">状态</th>
-              <th>设备名称</th>
-              <th>地址 / 端点</th>
-              <th>协议</th>
-              <th>分组与位置</th>
-              <th style="text-align:right;">响应延迟</th>
+              <th style="width:108px;">状态</th>
+              <th style="width:152px;">设备名称</th>
+              <th style="width:166px;">地址 / 端点</th>
+              <th style="width:76px;">协议</th>
+              <th style="width:148px;">分组与位置</th>
+              <th style="width:82px;text-align:right;">响应延迟</th>
               <th>关键指标 / 故障原因</th>
-              <th style="width:105px;">最近检测</th>
-              <th style="width:42px;"></th>
+              <th style="width:82px;">最近检测</th>
+              <th style="width:38px;"></th>
             </tr>
           </thead>
           <tbody id="targets-tbody"></tbody>
@@ -1894,24 +1994,25 @@
       const latStr = t.latency == null ? "—" : `${t.latency.toFixed(1)} ms`;
       const latStyle = t.status === "warn" ? "color:var(--warn);font-weight:600;" : (isDown ? "color:var(--danger);" : "");
 
+      const escSummary = t.summary.replace(/"/g, "&quot;");
       let detailHtml = "";
       if (t.status === "down") {
-        detailHtml = `<span style="color:var(--danger);font-weight:500;">${t.summary}</span>`;
+        detailHtml = `<span class="cell-ellipsis" title="${escSummary}" style="color:var(--danger);font-weight:500;">${t.summary}</span>`;
       } else if (t.status === "suppressed") {
-        detailHtml = `<span style="color:var(--suppressed);">${t.summary}</span>`;
+        detailHtml = `<span class="cell-ellipsis" title="${escSummary}" style="color:var(--suppressed);">${t.summary}</span>`;
       } else if (t.status === "warn") {
-        detailHtml = `<span style="color:var(--warn);">${t.summary}</span>`;
+        detailHtml = `<span class="cell-ellipsis" title="${escSummary}" style="color:var(--warn);">${t.summary}</span>`;
       } else if (t.cpu != null && t.mem != null) {
         const cpuCls = t.cpu >= 80 ? "crit" : (t.cpu >= 60 ? "high" : "");
         const memCls = t.mem >= 85 ? "crit" : (t.mem >= 70 ? "high" : "");
         detailHtml = `
-          <span class="mini-meters num">
+          <span class="mini-meters num" title="${escSummary}">
             <span>CPU ${t.cpu}%<span class="meter-bar"><i class="${cpuCls}" style="width:${t.cpu}%"></i></span></span>
             <span>内存 ${t.mem}%<span class="meter-bar"><i class="${memCls}" style="width:${t.mem}%"></i></span></span>
             ${t.portsTotal ? `<span>端口 ${t.portsUp}/${t.portsTotal}</span>` : ""}
           </span>`;
       } else {
-        detailHtml = `<span style="color:var(--ink-secondary);font-size:13px;">${t.summary}</span>`;
+        detailHtml = `<span class="cell-ellipsis" title="${escSummary}" style="color:var(--ink-secondary);font-size:13px;">${t.summary}</span>`;
       }
 
       return `
@@ -1922,13 +2023,13 @@
               <span class="${m.cls}">${m.text}</span>
             </span>
           </td>
-          <td style="font-weight:600;">${t.name}</td>
-          <td class="num" style="color:var(--ink-secondary);font-size:13px;">${t.addr}</td>
+          <td style="font-weight:600;" title="${t.name}">${t.name}</td>
+          <td class="num" style="color:var(--ink-secondary);font-size:13px;" title="${t.addr}">${t.addr}</td>
           <td><span class="proto-chip num">${t.proto}</span></td>
-          <td style="color:var(--ink-secondary);font-size:13px;">${t.group} · ${t.location}</td>
+          <td style="color:var(--ink-secondary);font-size:13px;" title="${t.group} · ${t.location}">${t.group} · ${t.location}</td>
           <td class="num" style="text-align:right;${latStyle}">${latStr}</td>
           <td>${detailHtml}</td>
-          <td class="num" style="color:var(--ink-tertiary);font-size:12.5px;">${t.checkedAt}</td>
+          <td class="num" style="color:var(--ink-secondary);font-size:12.5px;">${t.checkedAt}</td>
           <td><button class="row-more-btn" onclick="event.stopPropagation();showToast('展开行快捷菜单：静默 / Ping / SSH / 复制 / 删除')">⋯</button></td>
         </tr>`;
     }).join("");
@@ -1947,9 +2048,9 @@
     document.getElementById("d-location").textContent = target.location;
     document.getElementById("d-latency").textContent = target.latency == null ? "超时" : `${target.latency.toFixed(1)} ms`;
     document.getElementById("d-latency").style.color = target.status === "down" ? "var(--danger)" : "var(--ink)";
-    document.getElementById("d-cpumem").textContent = target.cpu != null ? `${target.cpu}% / ${target.mem}%` : "N/A";
+    document.getElementById("d-cpumem").textContent = (target.status !== "down" && target.cpu != null) ? `${target.cpu}% / ${target.mem}%` : "—";
     document.getElementById("d-hw").textContent = target.hw;
-    document.getElementById("d-hw").style.color = target.status === "down" ? "var(--danger)" : (target.status === "warn" ? "var(--warn)" : "var(--ok)");
+    document.getElementById("d-hw").style.color = target.status === "down" ? "var(--danger)" : (target.status === "warn" ? "var(--warn)" : "var(--ink)");
     document.getElementById("d-ddm").textContent = target.ddm;
 
     document.getElementById("snmp-ports-card").style.display = target.portsTotal ? "block" : "none";
@@ -1981,7 +2082,7 @@
       else if (isDown) cls = "down-idle";
       html += `
         <div class="port-cell ${cls}" onclick="toggleCritPort(${p})" title="GE1/0/${p} · 点击切换关键端口告警监控">
-          ${isCrit ? '<span class="port-star">★</span>' : ''}
+          ${isCrit ? '<span class="port-star-dot"></span>' : ''}
           <span>${String(p).padStart(2, '0')}</span>
         </div>`;
     }
@@ -2028,13 +2129,13 @@
         <line x1="${padL}" y1="${padT}" x2="${w-padR}" y2="${padT}" stroke="rgba(0,0,0,0.06)" stroke-dasharray="3 3"/>
         <line x1="${padL}" y1="${padT+plotH/2}" x2="${w-padR}" y2="${padT+plotH/2}" stroke="rgba(0,0,0,0.06)" stroke-dasharray="3 3"/>
         <line x1="${padL}" y1="${padT+plotH}" x2="${w-padR}" y2="${padT+plotH}" stroke="rgba(0,0,0,0.1)"/>
-        <text x="2" y="${padT+9}" font-size="11" fill="#8E8E93">${Math.round(maxV)}${unit}</text>
-        <text x="2" y="${padT+plotH}" font-size="11" fill="#8E8E93">0${unit}</text>
+        <text x="2" y="${padT+10}" font-size="12" fill="#6E6E73">${Math.round(maxV)}${unit}</text>
+        <text x="2" y="${padT+plotH}" font-size="12" fill="#6E6E73">0${unit}</text>
         <path d="${areaPath}" fill="url(#${fillId})"/>
         <path d="${linePath}" fill="none" stroke="${strokeColor}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
         ${pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="2.6" fill="#FFFFFF" stroke="${strokeColor}" stroke-width="1.8"/>`).join("")}
-        <text x="${padL}" y="${h-4}" font-size="11" fill="#8E8E93">60 分钟前</text>
-        <text x="${w-52}" y="${h-4}" font-size="11" fill="#8E8E93">刚刚</text>
+        <text x="${padL}" y="${h-4}" font-size="12" fill="#6E6E73">60 分钟前</text>
+        <text x="${w-52}" y="${h-4}" font-size="12" fill="#6E6E73">刚刚</text>
       </svg>`;
   }
 
@@ -2051,7 +2152,7 @@
     const pushLine = () => {
       const div = document.createElement("div");
       if (target.status === "down") {
-        div.style.color = "#FCA5A5";
+        div.style.color = "#FF453A";
         div.textContent = `Request timeout for icmp_seq ${seq} (1000 ms)`;
       } else {
         const jitter = ((target.latency || 2.0) + (Math.random() * 0.8 - 0.4)).toFixed(2);
@@ -2115,14 +2216,14 @@
             <strong style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t.name}</strong>
             <span class="num" style="font-size:12px;color:${badgeColor};font-weight:600;">${t.latency == null ? m.text : t.latency.toFixed(1)+'ms'}</span>
           </div>
-          <div class="num" style="font-size:11.5px;color:#98989D;margin-top:3px;">${t.addr} · ${t.proto}</div>
-          ${t.cpu != null ? `
-            <div style="margin-top:9px;font-size:11px;color:#98989D;display:grid;grid-template-columns:1fr 1fr;gap:8px;" class="num">
+          <div class="num" style="font-size:12px;color:#98989D;margin-top:3px;">${t.addr} · ${t.proto}</div>
+          ${(t.status !== "down" && t.status !== "suppressed" && t.cpu != null) ? `
+            <div style="margin-top:9px;font-size:12px;color:#98989D;display:grid;grid-template-columns:1fr 1fr;gap:8px;" class="num">
               <div>CPU ${t.cpu}%<div class="noc-bar"><span style="width:${t.cpu}%;background:${t.cpu>60?'#FF9F0A':'#2997FF'}"></span></div></div>
               <div>内存 ${t.mem}%<div class="noc-bar"><span style="width:${t.mem}%;background:#30D158"></span></div></div>
             </div>` : `
-            <div style="margin-top:9px;font-size:11.5px;color:${t.status==='down'?'#FF8A80':'#98989D'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-              ${t.summary}
+            <div style="margin-top:9px;font-size:12px;color:${t.status==='down'?'#FF453A':'#98989D'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${t.summary.replace(/"/g, '&quot;')}">
+              ${t.status === "down" ? "CPU — · 内存 — · " + t.summary : t.summary}
             </div>`}
         </div>`;
     }).join("");
@@ -2134,10 +2235,10 @@
       incEl.innerHTML = [...down, ...warn].map(t => `
         <div style="padding:10px 12px;border-radius:9px;background:${t.status==='down'?'rgba(255,69,58,0.12)':'#181C28'};border:1px solid ${t.status==='down'?'rgba(255,69,58,0.4)':'rgba(255,255,255,0.07)'};">
           <div style="display:flex;justify-content:space-between;">
-            <strong style="color:${t.status==='down'?'#FF6961':'#FFD60A'};">${t.name}</strong>
-            <span class="num" style="font-size:11.5px;color:#98989D;">${t.checkedAt}</span>
+            <strong style="color:${t.status==='down'?'#FF453A':'#FF9F0A'};">${t.name}</strong>
+            <span class="num" style="font-size:12px;color:#98989D;">${t.checkedAt}</span>
           </div>
-          <div style="font-size:12px;color:#D1D1D6;margin-top:3px;">${t.summary}</div>
+          <div style="font-size:12px;color:#F5F5F7;margin-top:3px;">${t.summary}</div>
         </div>`).join("");
     }
 
@@ -2187,6 +2288,16 @@
       document.getElementById("ph-desc").textContent = titles[key][1];
       document.getElementById("page-placeholder").style.display = "block";
     }
+  }
+
+  function switchSettingsTab(tabKey) {
+    document.querySelectorAll("#settings-subnav .nav-item").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.stab === tabKey);
+    });
+    ["notify", "policy", "probe", "lan", "about"].forEach(k => {
+      const pane = document.getElementById("stab-" + k);
+      if (pane) pane.style.display = k === tabKey ? "block" : "none";
+    });
   }
 
   function exitWall() {
