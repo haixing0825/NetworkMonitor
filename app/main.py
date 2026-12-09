@@ -1,6 +1,20 @@
 """Application entry point for the Windows desktop network monitor."""
 from __future__ import annotations
 
+import sys
+
+# Dispatch the lightweight entry modes before importing Tk and the monitor core:
+# the window subprocess must stay independent of them (spec §5.2).
+if __name__ == "__main__" and "--ui-window" in sys.argv[1:]:
+    from app.desktop_shell import run_ui_window_subprocess
+
+    sys.exit(run_ui_window_subprocess(sys.argv[1:]))
+if __name__ == "__main__" and "--window-gate" in sys.argv[1:]:
+    from app.window_gate import run_window_gate
+
+    sys.exit(run_window_gate(browser_mode="--browser" in sys.argv[1:]))
+
+
 import ctypes
 import queue
 import sys
