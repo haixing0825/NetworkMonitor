@@ -48,6 +48,27 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 # -- runtime discovery ---------------------------------------------------------
+def default_runtime_dir() -> Path:
+    """Per-user private directory for ``runtime.json`` and bootstrap pages (0700).
+
+    Both the daemon and a second launch of the same user resolve the same path:
+    ``$XDG_RUNTIME_DIR/network-monitor`` on Linux desktops, otherwise
+    ``%LOCALAPPDATA%\\NetworkMonitor\\runtime`` on Windows or
+    ``~/.cache/network-monitor/runtime``.
+    """
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
+        path = Path(xdg) / "network-monitor"
+    elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        path = Path(os.environ["LOCALAPPDATA"]) / "NetworkMonitor" / "runtime"
+    else:
+        path = Path.home() / ".cache" / "network-monitor" / "runtime"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(path, 0o700)
+    return path
+
+
 def write_runtime_discovery(runtime_dir: Path, port: int, wakeup_token: str) -> Path:
     payload = {"port": int(port), "wakeup_token": str(wakeup_token), "pid": os.getpid()}
     return write_private_file(Path(runtime_dir) / RUNTIME_FILE, json.dumps(payload))

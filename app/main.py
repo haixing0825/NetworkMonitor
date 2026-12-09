@@ -1,148 +1,64 @@
-"""Application entry point for the Windows desktop network monitor."""
+"""Application entry point for the 网哨 desktop network monitor.
+
+Default: the background daemon with the local web UI in its own window
+(``app.desktop_app``).  ``--browser`` opens the UI in a system browser
+``--app=`` window instead of pywebview; ``--classic`` runs the legacy Tk
+interface (kept for one release); ``--autostart`` starts silently in the tray.
+
+This module stays light on purpose: the window subprocess (``--ui-window``)
+and a second launch that only wakes the running instance must not import Tk,
+FastAPI or the monitor core (spec §5.2).
+"""
 from __future__ import annotations
 
 import sys
-
-# Dispatch the lightweight entry modes before importing Tk and the monitor core:
-# the window subprocess must stay independent of them (spec §5.2).
-if __name__ == "__main__" and "--ui-window" in sys.argv[1:]:
-    from app.desktop_shell import run_ui_window_subprocess
-
-    sys.exit(run_ui_window_subprocess(sys.argv[1:]))
-if __name__ == "__main__" and "--window-gate" in sys.argv[1:]:
-    from app.window_gate import run_window_gate
-
-    sys.exit(run_window_gate(browser_mode="--browser" in sys.argv[1:]))
-
-
-import ctypes
-import queue
-import sys
-import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.core.alert import AlertEngine
-from app.core.config_backup import backup_targets_batch, summarize_backup_results
-from app.core.monitor import MonitorEngine
-from app.core.snmp_profiles import load_custom_profiles, set_custom_profiles
-from app.core.ssh_credentials import load_ssh_credentials
-from app.core.runtime import MonitorRuntime
-from app.core.web_server import ReadOnlyWebDashboardServer
-from app.gui.main_window import MainWindow
-from app.integrations.notifiers import MultiChannelNotifier
+from app.desktop_shell import default_runtime_dir, notify_existing_instance_to_show, run_ui_window_subprocess
 from app.utils.autostart import SingleInstanceGuard, parse_launch_args
-from app.utils.config import ConfigManager
-from app.utils.database import MonitorDatabase
-from app.utils.logger import setup_logging
 
 
-def _enable_high_dpi() -> None:
-    """Declare Windows DPI awareness so Tkinter and Canvas render sharply on 125%/150% displays."""
-    if sys.platform != "win32":
-        return
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
+def _run_web_desktop(launch_flags: dict[str, bool]) -> int:
+    from app.desktop_app import run_web_desktop
+
+    return run_web_desktop(launch_flags, runtime_dir=default_runtime_dir())
 
 
-def run(argv: list[str] | None = None) -> None:
-    """Create runtime data, construct the UI, and enter Tk's main loop."""
-    _enable_high_dpi()
-    launch_flags = parse_launch_args(argv)
+def _run_classic(launch_flags: dict[str, bool]) -> None:
+    from app.classic_app import run_classic
+
+    run_classic(launch_flags)
+
+
+def run(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--ui-window" in args:
+        return run_ui_window_subprocess(args)
+    if "--window-gate" in args:
+        from app.window_gate import run_window_gate
+
+        return run_window_gate(browser_mode="--browser" in args)
+
+    launch_flags = parse_launch_args(args)
     guard = SingleInstanceGuard()
     if not guard.acquire():
-        temp_root = tk.Tk()
-        temp_root.withdraw()
-        messagebox.showinfo("网哨已在运行", "网哨已经在后台运行，请在系统托盘图标中打开窗口。", parent=temp_root)
-        temp_root.destroy()
-        return
-
-    try:
-        config = ConfigManager()
-        config.ensure_files()
-        set_custom_profiles(load_custom_profiles(config.custom_oid_profiles_path))
-        settings = config.load_settings()
-        logger = setup_logging(config.root / "logs", str(settings.get("log_level", "INFO")))
-        database = MonitorDatabase(config.root / "data" / "monitor.db")
-        removed = database.cleanup_history(int(settings.get("history_retention_days", 30)))
-        if removed:
-            logger.info("已清理 %d 条过期检测历史", removed)
-
-        targets = config.load_targets()
-        event_queue: queue.Queue[dict] = queue.Queue()
-        notifier = MultiChannelNotifier(settings, logger)
-        alert_engine = AlertEngine(settings, notifier, logger, state_store=database)
-
-        def run_scheduled_config_backup() -> None:
-            creds = {c["id"]: c for c in load_ssh_credentials(config.ssh_credentials_path)}
-            if not creds:
-                return
-            results = backup_targets_batch(
-                monitor.targets, creds, config.config_dir, config.config_backups_dir,
-            )
-            summary = summarize_backup_results(results)
-            if results:
-                logger.info(
-                    "定时交换机配置备份完成：共 %d 台，成功 %d 台，有变更 %d 台",
-                    summary["total"], summary["ok"], summary["changed"],
-                )
-            for item in summary["new_host_keys"]:
-                logger.warning(
-                    "定时备份首次信任 %s (%s) 的 SSH 主机密钥 %s，请与设备核对",
-                    item.get("name"), item.get("address"), item.get("new_host_key"),
-                )
-            for item in summary["host_key_changed"]:
-                logger.error("定时备份拒绝连接 %s (%s)：SSH 主机密钥已变化", item.get("name"), item.get("address"))
-            if summary["alert_markdown"] and not notifier.send_markdown(summary["alert_markdown"]):
-                logger.error("SSH 主机密钥变化告警发送失败（未配置或渠道不可用）")
-
-        monitor = MonitorEngine(
-            targets, database, alert_engine, event_queue, logger, config_backup_callback=run_scheduled_config_backup,
-        )
-
-        runtime = MonitorRuntime(
-            config=config, database=database, monitor=monitor, alert_engine=alert_engine, notifier=notifier,
-            event_queue=event_queue, logger=logger, targets=targets, settings=settings,
-        )
-        # The stdlib LAN dashboard reads straight from the runtime: it hands out
-        # isolated copies, so HTTP worker threads never touch GUI-owned state.
-        web_server = ReadOnlyWebDashboardServer(get_state=runtime.build_legacy_web_state, logger=logger)
-        runtime.on_settings_saved = web_server.apply_settings
-
-        def save_config(new_targets: list[dict], new_settings: dict) -> None:
-            runtime.save_targets_and_settings(new_targets, new_settings)
-
-        root = tk.Tk()
-        window = MainWindow(
-            root, targets, settings, database, monitor, event_queue, save_config, logger,
-            config_manager=config, web_server=web_server, runtime=runtime,
-        )
-        runtime.start_background()
-        web_ok, web_message = web_server.apply_settings(settings)
-        if not web_ok and not launch_flags["autostart"]:
-            # e.g. an upgraded install exposed on 0.0.0.0 without a password:
-            # explain why the dashboard is off instead of failing silently.
-            root.after(800, lambda: messagebox.showwarning("Web 大屏未启动", web_message, parent=root))
-        monitor.start()
-        window.sync_monitor_state()
         if launch_flags["autostart"]:
-            window.minimize_to_tray()
-            logger.info("开机自启动模式：已静默最小化到系统托盘")
-        try:
-            root.mainloop()
-        finally:
-            runtime.shutdown()
+            return 0  # already running: a login autostart must not pop the window up
+        if notify_existing_instance_to_show(default_runtime_dir()):
+            return 0
+        print("网哨已在运行，但无法唤醒它的窗口；请从系统托盘打开，或结束旧进程后重试。", file=sys.stderr)
+        return 1
+    try:
+        if launch_flags["classic"]:
+            _run_classic(launch_flags)
+            return 0
+        return _run_web_desktop(launch_flags)
     finally:
         guard.release()
 
 
 if __name__ == "__main__":
-    run()
+    sys.exit(run())

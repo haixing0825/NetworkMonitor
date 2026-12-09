@@ -46,6 +46,15 @@ _BROWSER_EVENT_NAMES = {"show_window": "focus_window", "exit": "shutdown"}
 JsonBody = Annotated[dict[str, Any], Body()]
 OptionalJsonBody = Annotated[Optional[dict[str, Any]], Body()]
 
+def inject_startup_view(index_html: str, startup_view: str, nonce: str) -> str:
+    """Tell the SPA where "/" opens: the dark wall or the workbench (``startup_view`` setting)."""
+    route = "noc" if startup_view == "wall" else "targets"
+    script = f'<script nonce="{nonce}">window.__NM_STARTUP__="{route}";</script>'
+    if "</head>" in index_html:
+        return index_html.replace("</head>", script + "</head>", 1)
+    return script + index_html
+
+
 def format_sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -278,6 +287,7 @@ def create_local_app(
             return HTMLResponse("<!DOCTYPE html><p>界面资源缺失，请重新安装 NetworkMonitor。</p>", status_code=503)
         nonce = secrets.token_urlsafe(16)
         page = inject_mode_script(add_nonce_to_scripts(index_path.read_text(encoding="utf-8"), nonce), "local", nonce)
+        page = inject_startup_view(page, str(runtime.get_state_snapshot()["settings"].get("startup_view", "")), nonce)
         return HTMLResponse(page, headers={"Content-Security-Policy": spa_content_security_policy(nonce)})
 
     @app.get("/assets/{relative:path}", dependencies=[Depends(auth.require_loopback)])

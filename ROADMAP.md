@@ -112,6 +112,21 @@
   - 内置主流厂商只读拉取命令模板（华为/华三 `display current-configuration`、思科/锐捷 `show running-config` 等，自动处理分页 `screen-length 0 temporary` / `terminal length 0`）。
   - 支持手动触发与按计划定时自动备份，将配置版本归档至 `data/config_backups/`，仅在配置内容有实质变更时生成新版本快照，并提供可视化前后 Diff 对比视图。
 
+### 阶段 4：`v4.1` — 本机 Web 工作台取代 Tkinter 界面
+
+> 设计依据：`docs/superpowers/specs/2026-12-04-web-ui-design.md`；实施计划：`docs/superpowers/plans/2026-12-05-web-ui-implementation-plan.md`。
+
+#### 2.9 后台守护进程 + 本机 Web 界面（默认入口）
+- 程序启动即为常驻后台守护进程：监控、告警、托盘、本机管理服务（只监听 `127.0.0.1` 随机端口，一次性引导换取会话）与可选的局域网只读服务（FastAPI + uvicorn）。
+- 界面在独立的 `--ui-window` 子进程中打开（Windows 使用系统 WebView2；Linux 及没有 WebView 的电脑自动改用系统浏览器 `--app=` 应用窗口），关闭窗口不影响监控；再次双击程序只会唤醒已有窗口。
+- 启动参数：`--autostart` 开机静默启动到托盘；`--browser` 强制使用浏览器应用窗口；`--classic` 回退旧 Tkinter 界面（**仅保留一个发布周期**，`v4.2` 移除）。
+- 前端为 Vue 3 + Vite 构建的离线单页应用（`frontend/` → `app/web_static/`），构建时校验不引用任何外部资源。
+
+#### 2.10 打包与发布
+- Windows：PyInstaller `onedir` 安装版（`build.spec`）+ 单文件便携版（`build_portable.spec`）；Inno Setup 同一脚本编译默认安装包与内含离线 WebView2 运行时的内网安装包（`/DBundleWebView2`）。
+- 银河麒麟 / Linux：在 `quay.io/pypa/manylinux_2_28_{x86_64,aarch64}` 容器中用其自带 Python 3.13 构建，并以 `scripts/check_glibc_floor.py --max-glibc 2.28` 强制校验产物最高 `GLIBC_` 符号；`.deb` 声明 `Depends: libc6, iputils-ping` 与 `Recommends: pulseaudio-utils | alsa-utils`。glibc 下限 2.28 待麒麟 V10 实机 `ldd --version` 基线确认。
+- `scripts/run_all_checks.py` 新增前端检查（类型检查 + Vitest + 构建）、守护进程冒烟（`--autostart`，本机服务 / 唤醒令牌 / 会话保护 / 自检目标全部正常 / SIGTERM 干净退出），可选 `--with-build`（两种打包）与 `--with-e2e`（真实窗口门禁）。
+
 ---
 
 ## 3. 版本交付检查清单（每版通用）

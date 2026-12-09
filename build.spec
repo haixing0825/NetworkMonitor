@@ -52,6 +52,7 @@ a = Analysis(
     excludes=[],
     noarchive=False,
 )
+# --- outputs --- (build_portable.spec reuses everything above this line)
 pyz = PYZ(a.pure)
 # onedir: the installed edition starts fast (nothing to unpack per launch) and
 # its DLLs/.so files sit in plain sight for antivirus and glibc checks.

@@ -172,3 +172,15 @@ describe("NetworkDiagSheet", () => {
     expect([...form.querySelectorAll("input")].filter((i) => !i.checkValidity()).map((i) => i.value)).toEqual([]);
   });
 });
+
+describe("startup view", () => {
+  it("opens the wall or the workbench at / according to the daemon's startup_view", async () => {
+    for (const [startup, expected] of [["noc", "/noc"], ["targets", "/targets"], [undefined, "/targets"]] as const) {
+      (window as { __NM_STARTUP__?: string }).__NM_STARTUP__ = startup;
+      const router = createRouter({ history: createMemoryHistory(), routes });
+      await router.push("/");
+      expect(router.currentRoute.value.path, String(startup)).toBe(expected);
+    }
+    delete (window as { __NM_STARTUP__?: string }).__NM_STARTUP__;
+  });
+});

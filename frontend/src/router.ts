@@ -12,7 +12,8 @@ import { isReadonlyMode } from "./api/client";
 // must not ask the server for another path.
 export const routes: RouteRecordRaw[] = [
   // The LAN read-only page is a wall display first.
-  { path: "/", redirect: () => (isReadonlyMode() ? "/noc" : "/targets") },
+  // The local daemon injects window.__NM_STARTUP__ from the startup_view setting.
+  { path: "/", redirect: () => (isReadonlyMode() || window.__NM_STARTUP__ === "noc" ? "/noc" : "/targets") },
   { path: "/overview", name: "overview", component: OverviewView, meta: { title: "概览" } },
   { path: "/targets", name: "targets", component: TargetsView, meta: { title: "目标" } },
   { path: "/topology", name: "topology", component: TopologyView, meta: { title: "拓扑" } },
