@@ -21,6 +21,9 @@ def parse_launch_args(argv: Sequence[str] | None = None) -> dict[str, bool]:
     args = list(sys.argv[1:] if argv is None else argv)
     return {
         "autostart": "--autostart" in args,
+        "ui_window": "--ui-window" in args,  # internal: the window subprocess
+        "browser_mode": "--browser" in args,  # system browser --app= instead of pywebview
+        "classic": "--classic" in args,  # legacy Tk interface for one release
     }
 
 

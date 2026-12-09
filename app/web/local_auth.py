@@ -21,9 +21,7 @@ from __future__ import annotations
 
 import hmac
 import html
-import os
 import secrets
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -31,6 +29,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
+from app.utils.private_files import write_private_file  # noqa: F401  (re-exported)
 from app.web.security_shared import read_capped_form
 
 LOCAL_SESSION_COOKIE = "nm_local_session"
@@ -40,29 +39,6 @@ MAX_BOOTSTRAP_BODY_BYTES = 4096
 LOOPBACK_IP = "127.0.0.1"
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 CSRF_HEADER = "X-NM-Requested-With"
-
-
-def write_private_file(path: Path, content: str) -> Path:
-    """Atomically write ``content`` to ``path`` readable by the current user only.
-
-    ``mkstemp`` creates the temp file ``0600`` and never follows a planted
-    symlink; ``os.replace`` then swaps it in.  On Windows the file lands in the
-    per-user profile directory, whose ACL already excludes other users.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    return path
 
 
 class LocalAuthManager:
