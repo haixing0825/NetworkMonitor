@@ -29,7 +29,9 @@ from app.web.security_shared import (
     SESSION_COOKIE,
     PinSessionGuard,
     content_security_policy,
+    read_capped_form,
     sanitize_lan_targets,
+    sanitize_lan_topology,
     spa_content_security_policy,
 )
 
@@ -124,18 +126,14 @@ def create_readonly_app(
 
     @app.post("/login", response_model=None)
     async def login(request: Request) -> Response:
-        try:
-            length = int(request.headers.get("content-length") or 0)
-        except ValueError:
-            length = -1
-        if length < 0 or length > MAX_LOGIN_BODY_BYTES:
+        form = await read_capped_form(request, MAX_LOGIN_BODY_BYTES)
+        if form is None:
             return JSONResponse({"error": "bad_request"}, status_code=400)
         client = client_of(request)
         remaining = guard.reserve_attempt(client)
         if remaining > 0:
             page = _render_login_html(f"尝试次数过多，请 {int(remaining // 60) + 1} 分钟后再试。")
             return HTMLResponse(page, status_code=429, headers={"Retry-After": str(int(remaining) + 1)})
-        form = await request.form()
         if guard.check_password(str(form.get("password") or "")):
             guard.clear_failures(client)
             response = RedirectResponse("/", status_code=303)
@@ -187,12 +185,12 @@ def create_readonly_app(
     def topology() -> dict[str, Any]:
         current = state()
         settings = dict(current.get("settings") or {})
-        return build_topology_graph(
+        return sanitize_lan_topology(build_topology_graph(
             list(current.get("targets") or []),
             current.get("snapshot"),
             saved_positions=current.get("topology_positions") or {},
             slow_threshold_ms=int(settings.get("slow_warning_threshold_ms", 0) or 0),
-        )
+        ))
 
     @app.get("/api/incidents", dependencies=[Depends(require_session)])
     def incidents() -> dict[str, Any]:

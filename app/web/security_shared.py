@@ -12,7 +12,11 @@ import hmac
 import secrets
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs
+
+if TYPE_CHECKING:
+    from starlette.requests import Request
 
 from app.core.web_server import (  # noqa: F401  (re-exported)
     content_security_policy,
@@ -58,6 +62,41 @@ def sanitize_lan_targets(targets: list[dict[str, Any]], snapshot: dict[str, Any]
         {k: v for k, v in row.items() if k not in _LAN_HIDDEN_FIELDS}
         for row in sanitize_target_rows(targets, snapshot)
     ]
+
+
+def sanitize_lan_topology(graph: dict[str, Any]) -> dict[str, Any]:
+    """Topology graph for the LAN view, nodes stripped of contact details."""
+    nodes = [
+        {k: v for k, v in node.items() if k not in _LAN_HIDDEN_FIELDS}
+        for node in graph.get("nodes", [])
+    ]
+    return {**graph, "nodes": nodes}
+
+
+async def read_capped_form(request: "Request", limit: int) -> dict[str, str] | None:
+    """Parse a small ``application/x-www-form-urlencoded`` body.
+
+    Counts the bytes actually received instead of trusting ``Content-Length``
+    (a chunked request has none), and stops reading past ``limit``.  Returns
+    ``None`` when the body is too large or not url-encoded.
+    """
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/x-www-form-urlencoded":
+        return None
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > limit or int(declared) < 0:
+                return None
+        except ValueError:
+            return None
+    received = bytearray()
+    async for chunk in request.stream():
+        received.extend(chunk)
+        if len(received) > limit:
+            return None
+    fields = parse_qs(received.decode("utf-8", errors="replace"), keep_blank_values=True)
+    return {key: values[0] for key, values in fields.items() if values}
 
 
 class PinSessionGuard:

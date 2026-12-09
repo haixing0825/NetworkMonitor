@@ -99,3 +99,16 @@ class ReadonlyAppDetailTests(unittest.TestCase):
     def test_oversized_login_body_is_rejected(self) -> None:
         client = self._client()
         self.assertEqual(client.post("/login", data={"password": "x" * 5000}).status_code, 400)
+
+    def test_topology_nodes_carry_no_contact_details(self) -> None:
+        client = self._client(password="")
+        nodes = client.get("/api/topology").json()["nodes"]
+        self.assertTrue(nodes)
+        for node in nodes:
+            self.assertNotIn("owner", node)
+
+    def test_chunked_login_body_without_content_length_is_still_capped(self) -> None:
+        client = self._client()
+        body = iter([b"password=", b"x" * 5000])
+        res = client.post("/login", content=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(res.status_code, 400)
