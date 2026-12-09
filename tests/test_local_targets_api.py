@@ -273,3 +273,34 @@ class LocalTargetsDetailTests(LocalApiHarness):
         self.assertIn('"reason": "config"', chunks[1])
         self.assertIn("event: heartbeat", chunks[2])
         self.assertEqual(self.rt._subscribers, {})
+
+
+class TargetRowDerivedStateTests(LocalApiHarness):
+    PORT = 19111
+
+    def _save(self, name: str, status: str, latency=None, metrics=None) -> None:
+        from datetime import datetime
+
+        target = self.stored(name)
+        self.db.save_result(target, {"status": status, "latency": latency, "error_msg": "" if status == "up" else "超时",
+                                     "detail": "", "metrics": metrics or {},
+                                     "check_time": datetime.now().isoformat(timespec="seconds")})
+
+    def test_rows_carry_upstream_root_cause_and_performance_warnings(self) -> None:
+        targets = [dict(t) for t in self.rt.get_state_snapshot()["targets"]]
+        targets[1]["parent"] = "核心SW"
+        settings = dict(self.rt.get_state_snapshot()["settings"], slow_warning_threshold_ms=100)
+        self.rt.save_targets_and_settings(targets, settings)
+        self._save("核心SW", "down")
+        self._save("门户", "down")
+        rows = {r["name"]: r for r in self.client.get("/api/local/targets").json()}
+        self.assertEqual(rows["门户"]["down_ancestor"], "核心SW")
+        self.assertIsNone(rows["核心SW"]["down_ancestor"])
+
+        self._save("核心SW", "up", latency=250.0, metrics={"cpu": 97})
+        rows = {r["name"]: r for r in self.client.get("/api/local/targets").json()}
+        self.assertIsNone(rows["门户"]["down_ancestor"])
+        warnings = rows["核心SW"]["warnings"]
+        self.assertTrue(any("响应缓慢" in w for w in warnings), warnings)
+        self.assertTrue(any("CPU" in w for w in warnings), warnings)
+        self.assertEqual(rows["门户"]["warnings"], [])

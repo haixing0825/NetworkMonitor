@@ -8,6 +8,9 @@ const BASE_TITLE = "网哨 NetworkMonitor";
 
 interface MonitorState {
   snapshot: Snapshot | null;
+  /** Rows and pause flag are state (not getters) so views and tests can set them directly. */
+  targets: TargetRow[];
+  paused: boolean;
   loading: boolean;
   loadError: string;
   connectionLost: boolean;
@@ -27,6 +30,8 @@ let clockTimer: ReturnType<typeof setInterval> | null = null;
 export const useMonitorStore = defineStore("monitor", {
   state: (): MonitorState => ({
     snapshot: null,
+    targets: [],
+    paused: false,
     loading: false,
     loadError: "",
     connectionLost: false,
@@ -36,9 +41,7 @@ export const useMonitorStore = defineStore("monitor", {
   }),
 
   getters: {
-    targets: (s): TargetRow[] => s.snapshot?.targets ?? [],
     settings: (s): Record<string, unknown> => s.snapshot?.settings ?? {},
-    paused: (s): boolean => Boolean(s.snapshot?.paused),
     activeAlertCount: (s): number => Object.keys(s.snapshot?.active_alerts ?? {}).length,
     downCount(): number {
       return this.targets.filter((t) => t.status === "down").length;
@@ -80,7 +83,7 @@ export const useMonitorStore = defineStore("monitor", {
         } else {
           snap = await api.get<Snapshot>("/bootstrap-state");
         }
-        this.snapshot = snap;
+        this.applySnapshot(snap);
         this.lastUpdatedAt = Date.now();
         this.loadError = "";
         this.syncTitleFlash();
@@ -89,6 +92,12 @@ export const useMonitorStore = defineStore("monitor", {
       } finally {
         this.loading = false;
       }
+    },
+
+    applySnapshot(snap: Snapshot): void {
+      this.snapshot = snap;
+      this.targets = snap.targets ?? [];
+      this.paused = Boolean(snap.paused);
     },
 
     /** Coalesce bursts of state_changed events into one refetch. */
@@ -136,6 +145,8 @@ export const useMonitorStore = defineStore("monitor", {
         try {
           const data = JSON.parse((event as MessageEvent).data);
           this.snapshot.inspection_state = { ...this.snapshot.inspection_state, ...data };
+          // Finished / error: today's run summary in the overview changed too.
+          if (data.status === "finished" || data.status === "error") this.scheduleRefresh();
         } catch {
           this.scheduleRefresh();
         }

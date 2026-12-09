@@ -13,13 +13,20 @@ export interface TargetRow {
   parent?: string;
   enabled?: boolean;
   muted?: boolean;
-  status: BackendStatus;
-  stale: boolean;
-  latency: number | null;
-  error_msg: string | null;
-  detail: string | null;
-  check_time: string | null;
-  metrics: Record<string, unknown> | null;
+  status: BackendStatus | string;
+  stale?: boolean;
+  latency?: number | null;
+  error_msg?: string | null;
+  detail?: string | null;
+  check_time?: string | null;
+  metrics?: Record<string, unknown> | null;
+  /** Highest down upstream device (root cause) when this target is down. */
+  down_ancestor?: string | null;
+  /** Slow / resource / certificate warnings computed by the backend for "up" rows. */
+  warnings?: string[];
+  muted_until?: string;
+  notes?: string;
+  snmp_critical_ports?: string;
   [field: string]: unknown;
 }
 

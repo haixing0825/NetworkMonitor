@@ -48,9 +48,9 @@ describe("monitor store", () => {
 
   it("dims the view when paused or when data is older than three check cycles", () => {
     const store = useMonitorStore();
-    store.snapshot = snapshot({ paused: true });
+    store.applySnapshot(snapshot({ paused: true }));
     expect(store.isStaleView).toBe(true);
-    store.snapshot = snapshot();
+    store.applySnapshot(snapshot());
     store.lastUpdatedAt = 0;
     store.now = 3 * 60_000;
     expect(store.isStaleView).toBe(false);

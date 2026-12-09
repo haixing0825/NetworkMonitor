@@ -1,6 +1,8 @@
 import { createApp } from "vue";
 import { createPinia } from "pinia";
 import "./styles/tokens.css";
+import "./styles/layout.css";
 import App from "./App.vue";
+import { createAppRouter } from "./router";
 
-createApp(App).use(createPinia()).mount("#app");
+createApp(App).use(createPinia()).use(createAppRouter()).mount("#app");

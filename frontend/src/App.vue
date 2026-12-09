@@ -1,22 +1,50 @@
 <script setup lang="ts">
-// Placeholder shell — the workbench layout and router arrive in Task 12.
-import { onBeforeUnmount, onMounted } from "vue";
-import NmStatusBadge from "./components/ui/NmStatusBadge.vue";
+import { computed, onBeforeUnmount, onMounted } from "vue";
+import { RouterView, useRoute, useRouter } from "vue-router";
+import SidebarNav from "./components/layout/SidebarNav.vue";
+import SentinelTopbar from "./components/layout/SentinelTopbar.vue";
+import StateBanner from "./components/layout/StateBanner.vue";
 import NmToast from "./components/ui/NmToast.vue";
 import { useMonitorStore } from "./stores/monitor";
 
 const store = useMonitorStore();
-onMounted(() => store.start());
-onBeforeUnmount(() => store.stop());
+const route = useRoute();
+const router = useRouter();
+const immersive = computed(() => Boolean(route.meta.immersive));
+
+// F11 enters the NOC wall, Esc leaves it (spec §7.7).
+function onKey(event: KeyboardEvent): void {
+  if (event.key === "F11" && !immersive.value) {
+    event.preventDefault();
+    void router.push("/noc");
+  } else if (event.key === "Escape" && immersive.value) {
+    void router.push("/overview");
+  }
+}
+
+onMounted(() => {
+  store.start();
+  window.addEventListener("keydown", onKey);
+});
+onBeforeUnmount(() => {
+  store.stop();
+  window.removeEventListener("keydown", onKey);
+});
 </script>
 
 <template>
-  <main style="padding: 24px">
-    <h1 style="font-size: 22px">网哨</h1>
-    <p v-if="store.loadError" class="muted-text">{{ store.loadError }}</p>
-    <ul :class="{ 'stale-dim': store.isStaleView }">
-      <li v-for="t in store.targets" :key="t.key"><NmStatusBadge :status="t.status" /> {{ t.name }}</li>
-    </ul>
-    <NmToast />
-  </main>
+  <div v-if="immersive" class="immersive-root"><RouterView /></div>
+  <div v-else class="app-root">
+    <SidebarNav />
+    <div class="main-stage">
+      <SentinelTopbar />
+      <StateBanner />
+      <RouterView />
+    </div>
+  </div>
+  <NmToast />
 </template>
+
+<style scoped>
+.immersive-root { height: 100vh; overflow: hidden; }
+</style>
