@@ -170,3 +170,48 @@ class PinSessionGuard:
     @staticmethod
     def cookie_header(token: str) -> str:
         return f"{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/"
+
+
+# -- local service: secrets never leave the daemon in clear (spec §5.4 item 3) --
+SECRET_MASK = "********"
+
+
+def _mask_fields(data: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    masked = dict(data)
+    for key in fields:
+        if masked.get(key):
+            masked[key] = SECRET_MASK
+    return masked
+
+
+def _restore_fields(draft: dict[str, Any], original: dict[str, Any] | None, fields: tuple[str, ...]) -> dict[str, Any]:
+    restored = dict(draft)
+    for key in fields:
+        if restored.get(key) == SECRET_MASK:
+            restored[key] = (original or {}).get(key, "")
+    return restored
+
+
+def mask_target_secrets(target: dict[str, Any]) -> dict[str, Any]:
+    from app.utils.config import REDACTED_TARGET_KEYS
+
+    return _mask_fields(target, REDACTED_TARGET_KEYS)
+
+
+def restore_target_secrets(draft: dict[str, Any], original: dict[str, Any] | None) -> dict[str, Any]:
+    """Put back saved secrets wherever the browser returned the mask unchanged."""
+    from app.utils.config import REDACTED_TARGET_KEYS
+
+    return _restore_fields(draft, original, REDACTED_TARGET_KEYS)
+
+
+def mask_settings_secrets(settings: dict[str, Any]) -> dict[str, Any]:
+    from app.utils.config import REDACTED_SETTING_KEYS
+
+    return _mask_fields(settings, REDACTED_SETTING_KEYS)
+
+
+def restore_settings_secrets(draft: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
+    from app.utils.config import REDACTED_SETTING_KEYS
+
+    return _restore_fields(draft, original, REDACTED_SETTING_KEYS)

@@ -165,6 +165,10 @@ class LocalAuthManager:
             return response
 
     # -- request guards ----------------------------------------------------
+    def require_loopback(self, request: Request) -> None:
+        """Peer IP and Host checks only (static page, wakeup routes)."""
+        self._require_loopback_peer_and_host(request)
+
     def _require_loopback_peer_and_host(self, request: Request) -> None:
         peer = request.client.host if request.client else ""
         if peer != LOOPBACK_IP:

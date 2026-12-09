@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import logging
-import re
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
-from app.core import http_check, ping_check, snmp_check, tcp_check
 from app.core.assets import validate_warranty_date
 from app.core.desktop_alert import as_bool
 from app.integrations.notifiers import parse_custom_headers, render_custom_payload, test_single_channel
@@ -24,138 +22,12 @@ from app.core.target_schema import (  # noqa: F401  (re-exported for existing ca
     STARTUP_VIEW_LABELS,
     STARTUP_VIEW_VALUES,
     SUPPORTED_CHECK_TYPES,
+    expand_ip_range,
     extract_host,
     normalize_target,
+    parse_batch_targets,
 )
-
-
-def expand_ip_range(address: str) -> list[tuple[str, str]]:
-    """Expand '192.168.1.1-254' into (name, addr) pairs; passthrough otherwise."""
-    if "-" in address:
-        parts = address.rsplit(".", 1)
-        if len(parts) == 2:
-            prefix, last = parts
-            if "-" in last:
-                try:
-                    start_s, end_s = last.split("-", 1)
-                    start, end = int(start_s), int(end_s)
-                    if 0 <= start <= end <= 255:
-                        return [(f"{prefix}.{i}", f"{prefix}.{i}") for i in range(start, end + 1)]
-                except ValueError:
-                    pass
-    return [(address, address)]
-
-
-def parse_batch_targets(
-    raw: str,
-    existing_names: set[str],
-    *,
-    default_group: str = DEFAULT_GROUP,
-    default_check_type: str = "ping",
-    default_role: str = "other",
-    default_snmp_community: str = "public",
-) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """Parse multiline batch target input into (created, skipped_duplicates, errors)."""
-    created: list[dict[str, Any]] = []
-    skipped: list[str] = []
-    errors: list[str] = []
-    seen = set(existing_names)
-    group = default_group.strip() or DEFAULT_GROUP
-    fallback_type = default_check_type.lower() if default_check_type.lower() in SUPPORTED_CHECK_TYPES else "ping"
-    community = default_snmp_community.strip() or "public"
-
-    for line_no, raw_line in enumerate(raw.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 3:
-            name, address, check_type = parts[0], parts[1], parts[2].lower() or fallback_type
-            entries = [(name, address)]
-        elif len(parts) == 2:
-            name, address = parts[0], parts[1]
-            check_type = fallback_type
-            entries = [(name, address)]
-        else:
-            address = parts[0]
-            check_type = fallback_type
-            entries = expand_ip_range(address)
-
-        if check_type not in SUPPORTED_CHECK_TYPES:
-            errors.append(f"第 {line_no} 行：不支持的检测类型 '{check_type}'")
-            continue
-
-        for entry_name, entry_addr in entries:
-            if not entry_name or not entry_addr:
-                errors.append(f"第 {line_no} 行：名称或地址为空")
-                continue
-            if entry_name in seen:
-                skipped.append(entry_name)
-                continue
-            created.append(
-                normalize_target({
-                    "name": entry_name,
-                    "address": entry_addr,
-                    "check_type": check_type,
-                    "device_role": default_role,
-                    "group": group,
-                    "interval": 60,
-                    "alert_enabled": True,
-                    "enabled": True,
-                    "snmp_port": 161,
-                    "snmp_version": "v2c",
-                    "snmp_community": community,
-                    "http_expected_text": "",
-                    "http_timeout_seconds": 5,
-                    "http_verify_tls": True,
-                })
-            )
-            seen.add(entry_name)
-    return created, skipped, errors
-
-
-def probe_target_once(target: dict[str, Any], settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Run one immediate connectivity test for a target definition."""
-    cfg = settings or {}
-    check_type = str(target.get("check_type", "ping")).lower()
-    address = str(target.get("address", "")).strip()
-    if not address:
-        return {"status": "down", "latency": None, "error_msg": "请先填写目标地址", "detail": ""}
-    if check_type == "ping":
-        return ping_check.check(
-            address,
-            count=max(1, min(3, int(cfg.get("ping_count", 1)))),
-            timeout_ms=int(cfg.get("ping_timeout_ms", 2000)),
-        )
-    if check_type == "tcp":
-        return tcp_check.check(address)
-    if check_type == "http":
-        return http_check.check(
-            address,
-            timeout_seconds=float(target.get("http_timeout_seconds", 5)),
-            expected_text=str(target.get("http_expected_text", "")),
-            verify_tls=as_bool(target.get("http_verify_tls", True)),
-        )
-    if check_type == "snmp":
-        return snmp_check.check(
-            address,
-            port=int(target.get("snmp_port", 161)),
-            version=str(target.get("snmp_version", "v2c")),
-            community=str(target.get("snmp_community", "public")),
-            device_role=str(target.get("device_role", "other")),
-            v3_user=str(target.get("snmp_v3_user", "")),
-            v3_auth_proto=str(target.get("snmp_v3_auth_proto", "SHA")),
-            v3_auth_key=str(target.get("snmp_v3_auth_key", "")),
-            v3_priv_proto=str(target.get("snmp_v3_priv_proto", "AES")),
-            v3_priv_key=str(target.get("snmp_v3_priv_key", "")),
-            critical_ports=target.get("snmp_critical_ports", ""),
-        )
-    return {"status": "down", "latency": None, "error_msg": f"不支持的检测类型：{check_type}", "detail": ""}
-
-
-def _extract_snmp_sys_name(detail: str) -> str:
-    match = re.search(r"设备名：([^，,]+)", str(detail or ""))
-    return match.group(1).strip() if match else ""
+from app.core.target_probe import extract_snmp_sys_name as _extract_snmp_sys_name, probe_target_once  # noqa: F401
 
 
 class TargetEditDialog(tk.Toplevel):
