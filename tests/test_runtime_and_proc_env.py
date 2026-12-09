@@ -22,6 +22,21 @@ class ProcEnvAndRuntimeTests(unittest.TestCase):
                 self.assertTrue(kwargs["close_fds"])
                 self.assertEqual(kwargs["env"]["LD_LIBRARY_PATH"], "/usr/lib")
 
+    def test_monitoring_ping_runs_with_the_system_library_path(self) -> None:
+        # Final review: ping is the most frequently run external program; in the frozen
+        # Linux build it must not load the bundle's libcrypto/libidn2/libcap.
+        from app.core import ping_check
+
+        frozen_env = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/tmp/_MEI123", "LD_LIBRARY_PATH_ORIG": "/usr/lib"}
+        done = mock.Mock(returncode=0, stdout="rtt min/avg/max/mdev = 0.1/0.2/0.3/0.0 ms", stderr="")
+        with mock.patch.dict("os.environ", frozen_env, clear=True), mock.patch("sys.platform", "linux"), \
+                mock.patch("app.core.ping_check.platform.system", return_value="Linux"), \
+                mock.patch("app.core.ping_check.subprocess.run", return_value=done) as run_mock:
+            self.assertEqual(ping_check.check("10.0.0.1")["status"], "up")
+        env = run_mock.call_args.kwargs.get("env")
+        self.assertIsNotNone(env, "ping must get an explicit, cleaned environment")
+        self.assertEqual(env["LD_LIBRARY_PATH"], "/usr/lib")
+
     def test_runtime_processes_events_delivers_alert_and_returns_isolated_snapshots(self) -> None:
         from app.core.runtime import MonitorRuntime
         from app.utils.config import ConfigManager, DEFAULT_SETTINGS

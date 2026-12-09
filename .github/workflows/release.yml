@@ -9,6 +9,10 @@ on:
       tag:
         description: "Release tag, must equal app/version.py (e.g. v4.0.0)"
         required: true
+      dry_run:
+        description: "Build and test only; do not publish a GitHub release"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -68,7 +72,8 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        # requirements-dev.txt adds httpx (fastapi.testclient); the app does not import it.
+        run: python -m pip install -r requirements-dev.txt
       - name: Run unit tests
         run: python -B -m unittest discover -s tests -v
       - name: Build installed (onedir) and portable (onefile) editions
@@ -138,7 +143,7 @@ jobs:
         # Window/tray tests need a display; the release binary is built in the container below.
         run: |
           python3 -m venv .venv-test
-          .venv-test/bin/python -m pip install -r requirements.txt
+          .venv-test/bin/python -m pip install -r requirements-dev.txt
           xvfb-run -a .venv-test/bin/python -B -m unittest discover -s tests -v
           rm -rf .venv-test
       - name: Build inside manylinux_2_28 (low glibc) and check the glibc floor
@@ -165,6 +170,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [version, build-windows, build-linux]
+    if: github.event_name == 'push' || inputs.dry_run == false
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

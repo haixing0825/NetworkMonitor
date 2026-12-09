@@ -6,6 +6,8 @@ import re
 import subprocess
 import time
 
+from app.utils.proc_env import clean_subprocess_env
+
 # On Windows, ping.exe is itself a console app; without this flag it flashes
 # a black console window on every single check even though the GUI app has
 # no console (build.spec sets console=False).
@@ -54,6 +56,8 @@ def check(address: str, *, count: int = 1, timeout_ms: int = 2000) -> dict[str, 
         completed = subprocess.run(
             command, capture_output=True, text=True, errors="replace", timeout=process_timeout, check=False,
             creationflags=_CREATE_NO_WINDOW,
+            # Frozen Linux build: system ping must not load the bundle's shared libraries.
+            env=clean_subprocess_env(),
         )
     except FileNotFoundError:
         return {"status": "down", "latency": None, "error_msg": "系统未找到 ping 命令"}

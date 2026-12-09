@@ -7,8 +7,10 @@
 #   scripts/build_kylin.sh package    # 只把已构建的 dist/ 打成 .deb（CI 在 Ubuntu 宿主机执行）
 #
 # 发行版要能在老系统上运行，构建机的 glibc 必须不高于目标机：CI 使用
-# quay.io/pypa/manylinux_2_28_{x86_64,aarch64} 容器及其自带的
-# /opt/python/cp313-cp313/bin/python，并用 check_glibc_floor.py 校验产物。
+# quay.io/pypa/manylinux_2_28_{x86_64,aarch64} 容器，并用 check_glibc_floor.py 校验产物。
+# 容器自带的 /opt/python/cp313-cp313/bin/python 是静态编译（--disable-shared），
+# 没有 PyInstaller 必需的 libpython3.13.so，因此只用它安装 uv，再由
+# uv python install 取得带共享库的 python-build-standalone 3.13（面向 glibc 2.17 构建）。
 # 环境变量：PYTHON（解释器）、SKIP_TESTS=1（跳过单元测试）、VER（版本号）。
 # glibc 下限 2.28 为暂定值，拿到麒麟 V10 实机 ldd --version 基线后再调整。
 set -euo pipefail
@@ -20,15 +22,35 @@ cd "${ROOT_DIR}"
 APP_VERSION="4.0.1"
 APP_VERSION="${VER:-${APP_VERSION}}"   # CI passes the tag version
 
-if [ -z "${PYTHON:-}" ]; then
-    if [ -x /opt/python/cp313-cp313/bin/python ]; then
-        PYTHON=/opt/python/cp313-cp313/bin/python   # manylinux_2_28 container
+select_python() {
+    if [ -n "${PYTHON:-}" ]; then
+        return
+    fi
+    local manylinux_python=/opt/python/cp313-cp313/bin/python
+    if [ -x "${manylinux_python}" ]; then
+        # manylinux_2_28 container: bootstrap uv with the static interpreter,
+        # then build with uv's shared-libpython CPython 3.13.
+        "${manylinux_python}" -m pip install --quiet --user "uv>=0.8"
+        "${manylinux_python}" -m uv python install 3.13
+        PYTHON="$("${manylinux_python}" -m uv python find --managed-python 3.13)"
     else
         PYTHON=python3
     fi
-fi
+}
+
+require_shared_libpython() {
+    local shared
+    shared="$("${PYTHON}" -c 'import sysconfig; print(sysconfig.get_config_var("Py_ENABLE_SHARED") or 0)')"
+    if [ "${shared}" != "1" ]; then
+        echo "错误：${PYTHON} 不带共享库 libpython（未以 --enable-shared 编译），PyInstaller 无法打包。" >&2
+        echo "请改用发行版自带的 python3、uv python install 3.13，或用 PYTHON=... 指定其他解释器。" >&2
+        exit 1
+    fi
+}
 
 build() {
+    select_python
+    require_shared_libpython
     echo "=== 网哨 ${APP_VERSION} 构建（$(uname -m)，${PYTHON}）==="
     if [ ! -f app/web_static/index.html ]; then
         if command -v npm >/dev/null 2>&1; then

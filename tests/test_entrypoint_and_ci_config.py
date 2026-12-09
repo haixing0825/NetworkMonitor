@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -150,6 +151,38 @@ class ReleaseConfigTests(unittest.TestCase):
         self.assertIn("npm ci", self.wf)
         self.assertEqual(self.wf.count("name: web-static"), 3)  # uploaded once, downloaded by both builds
         self.assertIn("needs: [version, build-frontend]", self.wf)
+
+    def test_every_ci_test_step_installs_the_test_dependencies(self) -> None:
+        # fastapi.testclient needs httpx, which only requirements-dev.txt provides.
+        jobs = re.split(r"\n  (?=[a-z-]+:\n)", self.wf)
+        test_jobs = [job for job in jobs if "unittest discover" in job]
+        self.assertEqual(len(test_jobs), 2)  # Windows and Linux
+        for job in test_jobs:
+            self.assertIn("-r requirements-dev.txt", job, job.splitlines()[0])
+
+    def test_manual_runs_are_dry_runs_unless_asked_to_publish(self) -> None:
+        self.assertIn("dry_run:", self.wf)
+        publish = self.wf[self.wf.index("  publish-release:"):]
+        self.assertIn("if: github.event_name == 'push' || inputs.dry_run == false", publish)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "bash build script")
+    def test_kylin_build_refuses_a_static_libpython_before_doing_anything(self) -> None:
+        # manylinux CPython is built --disable-shared; PyInstaller needs libpython3.x.so.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "python-static"
+            fake.write_text("#!/bin/sh\n"
+                            "case \"$*\" in *Py_ENABLE_SHARED*) echo 0 ;; *) echo unexpected >&2; exit 9 ;; esac\n")
+            fake.chmod(0o755)
+            proc = subprocess.run(["bash", str(ROOT / "scripts" / "build_kylin.sh"), "build"],
+                                  env={**os.environ, "PYTHON": str(fake)}, cwd=tmp,
+                                  capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("libpython", proc.stdout + proc.stderr)
+        self.assertNotIn("unexpected", proc.stderr)
+
+    def test_manylinux_build_uses_a_shared_libpython_interpreter(self) -> None:
+        self.assertIn("uv python install", self.kylin)
+        self.assertIn("--managed-python", self.kylin)
 
     def test_linux_builds_run_inside_manylinux_2_28_for_both_architectures(self) -> None:
         self.assertIn("quay.io/pypa/manylinux_2_28_x86_64", self.wf)
