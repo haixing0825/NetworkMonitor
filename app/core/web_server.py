@@ -641,6 +641,11 @@ class ReadOnlyWebDashboardServer:
         addr = self._server.server_address
         return str(addr[0]), int(addr[1])
 
+    @property
+    def port(self) -> int | None:
+        address = self.bound_address
+        return address[1] if address else None
+
     def _issue_session(self) -> str:
         token = secrets.token_urlsafe(32)
         with self._lock:

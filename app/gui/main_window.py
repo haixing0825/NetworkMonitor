@@ -63,6 +63,10 @@ ABOUT_MESSAGE = build_about_message()
 class MainWindow:
     """Presents current monitor state, daily web checks, and saved dashboard data."""
 
+    # Class defaults so partially constructed windows (tests) behave as legacy mode.
+    runtime: Any = None
+    _runtime_sub: tuple[int, queue.Queue[dict[str, Any]]] | None = None
+
     def __init__(
         self,
         root: tk.Tk,
@@ -75,15 +79,23 @@ class MainWindow:
         logger: Any,
         config_manager: ConfigManager | None = None,
         web_server: Any | None = None,
+        runtime: Any | None = None,
     ) -> None:
         self.root, self.targets, self.settings = root, targets, settings
+        # With a MonitorRuntime the window is only a view: the runtime consumes
+        # the monitor queue, runs the local alarm and owns saving.
+        self.runtime = runtime
+        self._runtime_sub: tuple[int, queue.Queue[dict[str, Any]]] | None = (
+            runtime.subscribe_events() if runtime is not None else None
+        )
         self.database, self.monitor, self.event_queue = database, monitor, event_queue
         self.save_config, self.logger = save_config, logger
         self.config_manager = config_manager
         self.web_server = web_server
-        self._topology_positions: dict[str, dict[str, float]] = (
-            config_manager.load_topology_layout() if config_manager is not None else {}
-        )
+        if runtime is not None:
+            self._topology_positions: dict[str, dict[str, float]] = runtime.get_state_snapshot()["topology_positions"]
+        else:
+            self._topology_positions = config_manager.load_topology_layout() if config_manager is not None else {}
         self._closing = False
         self._filter_state: str | None = None
         self._filter_category: str | None = None
@@ -108,11 +120,17 @@ class MainWindow:
         self._build_window()
         # Tray callbacks run on pystray's thread. They only enqueue commands;
         # every Tkinter call remains on the thread that created ``root``.
+        tray_kwargs: dict[str, Any] = {}
+        if runtime is not None:
+            tray_kwargs["toggle_pause"] = lambda: self.event_queue.put({"event": "tray_toggle_pause"})
         self.tray = TrayIcon(
             lambda: self.event_queue.put({"event": "tray_show"}),
             lambda: self.event_queue.put({"event": "tray_exit"}),
             logger,
+            **tray_kwargs,
         )
+        if runtime is not None:
+            runtime.tray = self.tray
         self.tray.start()
         self._refresh_dashboard()
         self._render_targets()
@@ -764,7 +782,12 @@ class MainWindow:
 
     def _save_topology_layout(self, positions: dict[str, dict[str, float]]) -> None:
         self._topology_positions = {k: dict(v) for k, v in positions.items()}
-        if self.config_manager is not None:
+        if self.runtime is not None:
+            try:
+                self.runtime.save_topology_positions(self._topology_positions)
+            except Exception:
+                self.logger.exception("保存拓扑布局坐标失败")
+        elif self.config_manager is not None:
             try:
                 self.config_manager.save_topology_layout(self._topology_positions)
             except Exception:
@@ -859,6 +882,22 @@ class MainWindow:
             self.tree.see(target_id)
         self._show_page("targets", "targets")
 
+    def _next_event(self) -> dict[str, Any]:
+        """Next event for this window; raises ``queue.Empty`` when drained."""
+        if self._runtime_sub is None:
+            return self.event_queue.get_nowait()
+        message = self._runtime_sub[1].get_nowait()
+        kind = message.get("type")
+        if kind == "state_changed" and message.get("reason") == "result":
+            return {"event": "runtime_result", **message}
+        if kind == "inspection_progress":
+            return {**message, "event": message.get("event")}
+        if kind == "show_window":
+            return {"event": "tray_show"}
+        if kind == "exit":
+            return {"event": "tray_exit"}
+        return {"event": "runtime_refresh"}
+
     def _poll_events(self) -> None:
         if self._closing:
             return
@@ -866,10 +905,17 @@ class MainWindow:
         needs_target_render = False
         try:
             while True:
-                event = self.event_queue.get_nowait()
+                event = self._next_event()
                 event_type = event.get("event")
                 if event_type == "result":
                     self._update_result(event["target"], event["result"], str(event.get("storage_error", "")))
+                    needs_refresh = True
+                    needs_target_render = True
+                elif event_type == "runtime_result":
+                    self._apply_runtime_result(event)
+                    needs_refresh = True
+                    needs_target_render = True
+                elif event_type == "runtime_refresh":
                     needs_refresh = True
                     needs_target_render = True
                 elif event_type == "inspection_started":
@@ -950,6 +996,32 @@ class MainWindow:
             self.status_var.set("监控运行中")
         elif not getattr(self, "_active_desktop_alerts", {}) and self.status_var.get() == "正在停止监控":
             self.status_var.set("监控已停止")
+
+    def _apply_runtime_result(self, message: dict[str, Any]) -> None:
+        """Mirror a result the runtime already processed (alarm, sound, tray done there)."""
+        key = str(message.get("target_key") or "")
+        live = self.runtime.get_live_result(key) if key else None
+        if live is not None:
+            self._live_results[key] = live
+            self._live_storage_errors[key] = str(message.get("storage_error") or "")
+        else:
+            self._live_results.pop(key, None)
+            self._live_storage_errors.pop(key, None)
+        previous = self._active_desktop_alerts
+        self._active_desktop_alerts = dict(message.get("active_alerts") or {})
+        transition = message.get("transition")
+        if transition == "alert":
+            self._refresh_desktop_alert_visuals()
+            if as_bool(self.settings.get("desktop_alert_flash_enabled", True)):
+                name = self._active_desktop_alerts.get(key, "未知目标")
+                self._flash_alarm_title(f"⚠ 断网告警 · {name}")
+        elif transition == "recovery":
+            if previous and not self._active_desktop_alerts:
+                self._alarm_flash_generation += 1
+                self.root.title(self._normal_window_title())
+            self._refresh_desktop_alert_visuals()
+        if not self._active_desktop_alerts and self.monitor.is_running:
+            self.status_var.set("监控运行中")
 
     def _deliver_desktop_alert(self, transition: str, target: dict[str, Any], result: dict[str, Any]) -> None:
         """Deliver a policy transition on Tk's main thread only."""
@@ -1434,8 +1506,13 @@ class MainWindow:
     def _save_config(self, targets: list[dict[str, Any]], settings: dict[str, Any], *, notify: bool = True) -> None:
         previous_settings = getattr(self, "settings", {})
         previous_flash_enabled = as_bool(previous_settings.get("desktop_alert_flash_enabled", True))
-        self.targets, self.settings = targets, settings
-        self.save_config(targets, settings)
+        if self.runtime is not None:
+            # Raises on a failed write before the window adopts the new config.
+            self.runtime.save_targets_and_settings(targets, settings)
+            self.targets, self.settings = targets, settings
+        else:
+            self.targets, self.settings = targets, settings
+            self.save_config(targets, settings)
         self.desktop_alert_policy.update_settings(settings)
         self.desktop_alert_policy.sync_targets(targets)
         valid_keys = {self._target_id(target) for target in targets}
@@ -1557,6 +1634,8 @@ class MainWindow:
         if self._closing:
             return
         self._closing = True
+        if self._runtime_sub is not None:
+            self.runtime.unsubscribe_events(self._runtime_sub[0])
         if self.web_server is not None:
             try:
                 self.web_server.stop()

@@ -139,6 +139,18 @@ class MonitorRuntime:
             "storage_errors": dict(errors),
         }
 
+    def build_legacy_web_state(self) -> dict[str, Any]:
+        """State in the shape the stdlib ``ReadOnlyWebDashboardServer`` expects."""
+        snap = self.get_state_snapshot()
+        return {
+            "targets": snap["targets"],
+            "settings": snap["settings"],
+            "snapshot": self.database.get_dashboard_snapshot(snap["targets"]),
+            "database": self.database,
+            "topology_positions": snap["topology_positions"],
+            "monitoring_running": snap["monitoring_running"],
+        }
+
     def get_live_result(self, key: str) -> dict[str, Any] | None:
         """Result held only in memory because the database write failed."""
         with self._lock:
