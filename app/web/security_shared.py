@@ -173,7 +173,7 @@ class PinSessionGuard:
 
 
 # -- local service: secrets never leave the daemon in clear (spec §5.4 item 3) --
-SECRET_MASK = "********"
+SECRET_MASK = "••••••••"
 
 
 def _mask_fields(data: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
@@ -184,12 +184,19 @@ def _mask_fields(data: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any
     return masked
 
 
-def _restore_fields(draft: dict[str, Any], original: dict[str, Any] | None, fields: tuple[str, ...]) -> dict[str, Any]:
-    restored = dict(draft)
-    for key in fields:
+def merge_masked_secrets(
+    existing: dict[str, Any] | None, incoming: dict[str, Any], keys: tuple[str, ...] | list[str],
+) -> dict[str, Any]:
+    """``incoming`` with every secret still equal to the mask put back from ``existing``."""
+    restored = dict(incoming)
+    for key in keys:
         if restored.get(key) == SECRET_MASK:
-            restored[key] = (original or {}).get(key, "")
+            restored[key] = (existing or {}).get(key, "")
     return restored
+
+
+def _restore_fields(draft: dict[str, Any], original: dict[str, Any] | None, fields: tuple[str, ...]) -> dict[str, Any]:
+    return merge_masked_secrets(original, draft, fields)
 
 
 def mask_target_secrets(target: dict[str, Any]) -> dict[str, Any]:

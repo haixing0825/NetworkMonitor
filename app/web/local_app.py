@@ -29,6 +29,7 @@ from app.web.readonly_app import (
     inject_mode_script,
     serve_static_asset,
 )
+from app.web.routers.settings_system import build_settings_system_router
 from app.web.routers.targets import build_targets_router
 from app.web.security_shared import content_security_policy, mask_settings_secrets, spa_content_security_policy
 
@@ -139,6 +140,7 @@ def create_local_app(
     app.state.runtime = runtime
     app.state.auth = auth
     app.state.window_events = hub
+    app.state.lan_status = None  # set by DualWebServerManager
 
     def request_show_window() -> None:
         """Focus the running window, or ask the daemon to open one."""
@@ -242,6 +244,9 @@ def create_local_app(
 
     app.include_router(local)
     app.include_router(targets_router, prefix="/api/local", dependencies=[Depends(auth.verify_request)])
+    app.include_router(
+        build_settings_system_router(runtime), prefix="/api/local", dependencies=[Depends(auth.verify_request)],
+    )
 
     # The page itself needs no session (spec §5.4): a reload must always load
     # it; only /api/local/* data and actions do.  Peer and Host still checked.

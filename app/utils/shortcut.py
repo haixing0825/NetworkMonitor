@@ -6,9 +6,11 @@ import logging
 import stat
 import subprocess
 import sys
-import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # tkinter is only needed by the legacy offer_shortcut dialog
+    import tkinter as tk
 
 
 def _create_lnk(exe_path: Path, name: str) -> bool:
@@ -81,12 +83,14 @@ def create_desktop_shortcut(exe_path: Path, name: str = "网哨") -> bool:
 
 
 def offer_shortcut(
-    root: tk.Tk,
+    root: "tk.Tk",
     settings: dict,
     save_fn: object,
     logger: logging.Logger,
 ) -> None:
     """Show a one-time dialog offering to create a desktop shortcut for the packaged app."""
+    from tkinter import messagebox
+
     if settings.get("shortcut_offered"):
         return
     if not getattr(sys, "frozen", False):
