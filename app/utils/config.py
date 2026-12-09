@@ -330,14 +330,33 @@ def export_config_bundle(
             zf.writestr("topology_layout.json", json.dumps(topology_layout, ensure_ascii=False, indent=2))
 
 
-def import_config_bundle(source: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _read_zip_member(zf: zipfile.ZipFile, name: str, max_bytes: int | None) -> bytes:
+    """Read one member, refusing anything that inflates past ``max_bytes``.
+
+    The declared size is checked first, then the bytes actually inflated,
+    because a crafted archive can lie in its header.
+    """
+    if max_bytes is None:
+        return zf.read(name)
+    if zf.getinfo(name).file_size > max_bytes:
+        raise ValueError(f"配置包中的 {name} 过大。")
+    with zf.open(name) as member:
+        data = member.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"配置包中的 {name} 过大。")
+    return data
+
+
+def import_config_bundle(
+    source: Path, *, max_member_bytes: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load and validate targets.json and settings.json from a backup ZIP archive."""
     with zipfile.ZipFile(source, "r") as zf:
         names = set(zf.namelist())
         if "targets.json" not in names or "settings.json" not in names:
             raise ValueError("压缩包缺少 targets.json 或 settings.json。")
-        raw_targets = json.loads(zf.read("targets.json").decode("utf-8"))
-        raw_settings = json.loads(zf.read("settings.json").decode("utf-8"))
+        raw_targets = json.loads(_read_zip_member(zf, "targets.json", max_member_bytes).decode("utf-8"))
+        raw_settings = json.loads(_read_zip_member(zf, "settings.json", max_member_bytes).decode("utf-8"))
     if not isinstance(raw_targets, list) or not isinstance(raw_settings, dict):
         raise ValueError("配置包内容格式无效。")
     merged_settings, _migrated = migrate_settings_dict(raw_settings)

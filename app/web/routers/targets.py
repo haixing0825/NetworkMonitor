@@ -45,9 +45,10 @@ def _bad_request(error: Exception) -> HTTPException:
     return HTTPException(status_code=400, detail=str(error))
 
 
-def build_targets_router(runtime: Any) -> APIRouter:
+def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) -> APIRouter:
+    """``edit_lock`` is shared with every other router that rewrites the target list."""
     router = APIRouter()
-    edit_lock = threading.Lock()
+    edit_lock = edit_lock or threading.Lock()
 
     def current_targets() -> list[dict[str, Any]]:
         return runtime.get_state_snapshot()["targets"]

@@ -179,5 +179,6 @@ class DualWebServerManager:
         if self._local_server is not None:
             if self.local_app is not None:
                 self.local_app.state.window_events.broadcast("shutdown_window")
+                self.local_app.state.diag.shutdown_all()
             self._local_server.stop()
             self._local_server = None
