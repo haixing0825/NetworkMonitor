@@ -50,6 +50,8 @@ def build_daily_report(
     first_failures: dict[str, str],
     settings: dict[str, Any],
     now: datetime | None = None,
+    *,
+    paused_note: str = "",
 ) -> str:
     """Return a WeCom Markdown string summarising the day's monitoring state.
 
@@ -58,6 +60,8 @@ def build_daily_report(
         first_failures: map of target_key → ISO timestamp of first failure today
         settings: current application settings
         now: report generation time (defaults to datetime.now())
+        paused_note: human-readable pause periods for the day; shown at the top
+            so readers know the numbers do not cover the paused time
     """
     ts = now or datetime.now()
     date_str = ts.strftime("%Y-%m-%d")
@@ -90,6 +94,8 @@ def build_daily_report(
         f"> **日期**：{date_str}｜**统计截至**：{time_str}",
         f"> **监控目标**：{total} 个｜**正常**：{up}｜**异常**：{down}｜**未知/过期**：{unknown}",
     ]
+    if paused_note:
+        lines.insert(1, f'> <font color="warning">**监控暂停**：{paused_note}（暂停期间未检测、未告警）</font>')
 
     # Inspection summary
     if insp_status == "not_started":
