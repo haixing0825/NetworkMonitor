@@ -25,6 +25,7 @@ from app.core.ops_reports import build_ops_report_data
 from app.core.topology import build_topology_graph
 from app.core.web_server import _render_dashboard_html, _render_login_html
 from app.version import APP_AUTHOR, APP_VERSION
+from app.web.derived_state import annotate_rows
 from app.web.security_shared import (
     SESSION_COOKIE,
     PinSessionGuard,
@@ -166,10 +167,14 @@ def create_readonly_app(
             "author": APP_AUTHOR,
             "monitoring_running": bool(current.get("monitoring_running", False)),
             "paused": bool(current.get("paused", False)),
+            "paused_at": current.get("paused_at"),
             "generated_at": snapshot.get("generated_at", ""),
             "status_counts": counts,
             "availability": availability,
             "today_inspection": snapshot.get("today_inspection") or {},
+            # 24h aggregates for the wall's heatmap; names are already public on /api/targets.
+            "trends": snapshot.get("trends") or [],
+            "hourly_history": snapshot.get("hourly_history") or {"hours": [], "buckets": []},
             "warranty_warnings": [
                 {k: v for k, v in item.items() if k != "owner"}
                 for item in collect_warranty_warnings(targets, warn_days=warn_days)
@@ -179,7 +184,9 @@ def create_readonly_app(
     @app.get("/api/targets", dependencies=[Depends(require_session)])
     def targets_view() -> list[dict[str, Any]]:
         current = state()
-        return sanitize_lan_targets(list(current.get("targets") or []), current.get("snapshot"))
+        targets = list(current.get("targets") or [])
+        rows = sanitize_lan_targets(targets, current.get("snapshot"))
+        return annotate_rows(rows, targets, dict(current.get("settings") or {}))
 
     @app.get("/api/topology", dependencies=[Depends(require_session)])
     def topology() -> dict[str, Any]:

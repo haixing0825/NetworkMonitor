@@ -21,6 +21,7 @@ from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 from app.core.assets import collect_warranty_warnings
+from app.core.topology import build_topology_graph
 from app.version import APP_VERSION
 from app.web.local_auth import LocalAuthManager
 from app.web.readonly_app import (
@@ -218,6 +219,17 @@ def create_local_app(
             "overview": overview,
             "warranty_warnings": collect_warranty_warnings(targets, warn_days=warn_days),
         }
+
+    @local.get("/topology")
+    def topology() -> dict[str, Any]:
+        # Same graph as the LAN /api/topology, without stripping contact details.
+        snap = runtime.get_state_snapshot()
+        targets = snap["targets"]
+        return build_topology_graph(
+            targets, runtime.database.get_dashboard_snapshot(targets),
+            saved_positions=snap["topology_positions"],
+            slow_threshold_ms=int(snap["settings"].get("slow_warning_threshold_ms", 0) or 0),
+        )
 
     @local.get("/events")
     async def events(request: Request) -> StreamingResponse:

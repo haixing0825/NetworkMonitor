@@ -112,3 +112,56 @@ class ReadonlyAppDetailTests(unittest.TestCase):
         body = iter([b"password=", b"x" * 5000])
         res = client.post("/login", content=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(res.status_code, 400)
+
+
+class ReadonlyRowsDerivedStateTests(unittest.TestCase):
+    def test_lan_rows_carry_root_cause_and_warnings_like_the_local_rows(self) -> None:
+        from app.web.readonly_app import create_readonly_app
+
+        targets = [
+            {"name": "汇聚", "address": "10.0.3.1", "check_type": "ping", "enabled": True},
+            {"name": "接入", "address": "10.0.3.9", "check_type": "ping", "parent": "汇聚", "enabled": True},
+            {"name": "OA", "address": "https://oa", "check_type": "http", "enabled": True},
+        ]
+        state = {
+            "targets": targets, "settings": {"slow_warning_threshold_ms": 100}, "topology_positions": {},
+            "monitoring_running": True, "database": None,
+            "snapshot": {"targets": [
+                {"key": "汇聚|10.0.3.1|ping", "status": "down", "stale": False},
+                {"key": "接入|10.0.3.9|ping", "status": "down", "stale": False},
+                {"key": "OA|https://oa|http", "status": "up", "latency": 900.0, "stale": False},
+            ]},
+        }
+        client = TestClient(create_readonly_app(lambda: state, password=""), client=("192.168.1.30", 52000))
+        rows = {r["name"]: r for r in client.get("/api/targets").json()}
+        self.assertEqual(rows["接入"]["down_ancestor"], "汇聚")
+        self.assertIsNone(rows["汇聚"]["down_ancestor"])
+        self.assertTrue(any("响应缓慢" in w for w in rows["OA"]["warnings"]))
+        self.assertEqual(rows["汇聚"]["warnings"], [])
+
+    def test_lan_overview_carries_24h_trends_and_pause_time_for_the_wall(self) -> None:
+        from app.web.readonly_app import create_readonly_app
+
+        state = FastApiReadonlyTests._state(None)  # type: ignore[arg-type]
+        state["snapshot"]["trends"] = [{"key": "核心交换机|10.0.0.1|snmp", "name": "核心交换机", "up": 9, "total": 10}]
+        state["paused"], state["paused_at"] = True, "2026-12-09T18:15:00"
+        client = TestClient(create_readonly_app(lambda: state, password=""), client=("192.168.1.30", 52000))
+        body = client.get("/api/overview").json()
+        self.assertEqual(body["trends"][0]["total"], 10)
+        self.assertIn("hours", body["hourly_history"])
+        self.assertEqual(body["paused_at"], "2026-12-09T18:15:00")
+
+    def test_runtime_lan_state_reports_pause_so_the_lan_wall_can_dim(self) -> None:
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+
+        from app.window_gate import _gate_runtime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = _gate_runtime(Path(tmp))
+            rt.monitor.is_paused = True
+            rt.monitor.paused_at = datetime(2026, 12, 9, 18, 15)
+            state = rt.build_legacy_web_state()
+        self.assertTrue(state["paused"])
+        self.assertEqual(state["paused_at"], "2026-12-09T18:15:00")

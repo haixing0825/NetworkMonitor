@@ -75,8 +75,11 @@ export const useMonitorStore = defineStore("monitor", {
             ...(this.snapshot ?? ({} as Snapshot)),
             overview,
             targets,
+            version: String(overview.version ?? ""),
             paused: Boolean(overview.paused),
             paused_at: (overview.paused_at as string | null) ?? null,
+            warranty_warnings: (overview.warranty_warnings as unknown[]) ?? [],
+            inspection_state: {},
             active_alerts: this.snapshot?.active_alerts ?? {},
             settings: this.snapshot?.settings ?? {},
           } as Snapshot;

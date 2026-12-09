@@ -149,6 +149,8 @@ class MonitorRuntime:
             "database": self.database,
             "topology_positions": snap["topology_positions"],
             "monitoring_running": snap["monitoring_running"],
+            "paused": snap["paused"],
+            "paused_at": snap["paused_at"],
         }
 
     def get_live_result(self, key: str) -> dict[str, Any] | None:

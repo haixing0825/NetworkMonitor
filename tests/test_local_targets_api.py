@@ -304,3 +304,25 @@ class TargetRowDerivedStateTests(LocalApiHarness):
         self.assertTrue(any("响应缓慢" in w for w in warnings), warnings)
         self.assertTrue(any("CPU" in w for w in warnings), warnings)
         self.assertEqual(rows["门户"]["warnings"], [])
+
+
+class LocalTopologyTests(LocalApiHarness):
+    PORT = 19112
+
+    def test_local_topology_graph_keeps_contact_details_and_marks_impacted_children(self) -> None:
+        from datetime import datetime
+
+        targets = [dict(t) for t in self.rt.get_state_snapshot()["targets"]]
+        targets[0]["owner"] = "值班 A"
+        targets[1]["parent"] = "核心SW"
+        self.rt.update_targets(targets)
+        for t, status in zip(self.rt.get_state_snapshot()["targets"], ("down", "down"), strict=True):
+            self.db.save_result(t, {"status": status, "latency": None, "error_msg": "超时", "detail": "", "metrics": {},
+                                    "check_time": datetime.now().isoformat(timespec="seconds")})
+        graph = self.client.get("/api/local/topology").json()
+        nodes = {n["name"]: n for n in graph["nodes"]}
+        self.assertEqual(nodes["核心SW"]["owner"], "值班 A")  # local workbench is trusted
+        self.assertEqual(nodes["门户"]["state"], "impacted")
+        self.assertEqual(graph["edges"][0]["source"], "核心SW")
+        anon = TestClient(self.app, base_url=f"http://127.0.0.1:{self.PORT}", client=("127.0.0.1", 50001))
+        self.assertEqual(anon.get("/api/local/topology").status_code, 401)

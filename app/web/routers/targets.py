@@ -15,12 +15,12 @@ from typing import Annotated, Any, Optional
 from fastapi import APIRouter, Body, HTTPException, Query
 
 from app.core import snmp_check
-from app.core.alert import evaluate_performance_warnings, is_target_muted
+from app.core.alert import is_target_muted
 from app.core.assets import validate_warranty_date, warranty_days_left
-from app.core.ops_reports import find_down_ancestor
 from app.core.target_probe import extract_snmp_sys_name, probe_target_once
 from app.core.target_schema import normalize_target, parse_batch_targets, validate_target
 from app.utils.database import MonitorDatabase, downsample_history, extract_status_transitions
+from app.web.derived_state import annotate_rows
 from app.web.security_shared import mask_target_secrets, restore_target_secrets
 
 DETAIL_HOURS = (1, 6, 24)
@@ -60,13 +60,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
                 return index
         raise HTTPException(status_code=404, detail="监控目标不存在或已被删除。")
 
-    def row(
-        target: dict[str, Any],
-        live: dict[str, Any] | None,
-        status_by_name: dict[str, str] | None = None,
-        targets_by_name: dict[str, dict[str, Any]] | None = None,
-        settings: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    def row(target: dict[str, Any], live: dict[str, Any] | None) -> dict[str, Any]:
         enabled = bool(target.get("enabled", True))
         out = mask_target_secrets(target)
         out["key"] = target_key(target)
@@ -76,29 +70,15 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         out["stale"] = bool(live.get("stale", True))
         for field in LIVE_FIELDS[2:]:
             out[field] = live.get(field)
-        # Same root-cause and warning rules the alert engine applies, so every
-        # client shows "受上游影响" / "变慢" identically (spec §7.2).
-        out["down_ancestor"] = (
-            find_down_ancestor(target, status_by_name, targets_by_name or {})
-            if status_by_name is not None and out["status"] == "down" else None
-        )
-        out["warnings"] = (
-            evaluate_performance_warnings(
-                target, live, settings if settings is not None else runtime.get_state_snapshot()["settings"],
-            )
-            if enabled and out["status"] == "up" and not out["stale"] else []
-        )
+        out.setdefault("down_ancestor", None)
+        out.setdefault("warnings", [])
         return out
 
     def rows_with_live(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
         snapshot = runtime.database.get_dashboard_snapshot(targets)
         live = {str(r.get("key")): r for r in snapshot.get("targets", [])}
-        status_by_name = {
-            str(t.get("name", "")): str((live.get(target_key(t)) or {}).get("status") or "unknown") for t in targets
-        }
-        targets_by_name = {str(t.get("name", "")): t for t in targets}
-        settings = runtime.get_state_snapshot()["settings"]
-        return [row(t, live.get(target_key(t)), status_by_name, targets_by_name, settings) for t in targets]
+        rows = [row(t, live.get(target_key(t))) for t in targets]
+        return annotate_rows(rows, targets, runtime.get_state_snapshot()["settings"])
 
     router.rows_with_live = rows_with_live  # type: ignore[attr-defined]  # reused by bootstrap-state
 
