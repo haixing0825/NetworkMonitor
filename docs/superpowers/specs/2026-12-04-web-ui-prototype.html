@@ -626,6 +626,11 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* 窄窗口按优先级隐藏次要列，保证延迟、时间等数字列完整显示，
+     剩余宽度留给“关键指标 / 故障原因”（地址、分组、协议在详情抽屉中可见） */
+  @media (max-width: 1599px) { .nm-table .col-time { display: none; } }
+  @media (max-width: 1439px) { .nm-table .col-group { display: none; } }
+  @media (max-width: 1279px) { .nm-table .col-proto { display: none; } }
   .nm-table tbody tr.row-down td:first-child {
     box-shadow: inset 3px 0 0 var(--danger);
   }
@@ -1009,7 +1014,7 @@
   .noc-main {
     flex: 1;
     display: grid;
-    grid-template-columns: 2.05fr 1fr;
+    grid-template-columns: minmax(0, 2.05fr) minmax(0, 1fr);
     gap: 14px;
     min-height: 0;
   }
@@ -1029,7 +1034,7 @@
   }
   .noc-cards-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 10px;
   }
   .noc-node-card {
@@ -1282,14 +1287,14 @@
         <table class="nm-table" id="targets-table">
           <thead>
             <tr>
-              <th style="width:108px;">状态</th>
-              <th style="width:152px;">设备名称</th>
-              <th style="width:166px;">地址 / 端点</th>
-              <th style="width:76px;">协议</th>
-              <th style="width:148px;">分组与位置</th>
-              <th style="width:82px;text-align:right;">响应延迟</th>
+              <th style="width:120px;">状态</th>
+              <th style="width:168px;">设备名称</th>
+              <th style="width:180px;">地址 / 端点</th>
+              <th class="col-proto" style="width:100px;">协议</th>
+              <th class="col-group" style="width:160px;">分组与位置</th>
+              <th style="width:100px;text-align:right;">响应延迟</th>
               <th>关键指标 / 故障原因</th>
-              <th style="width:82px;">最近检测</th>
+              <th class="col-time" style="width:96px;">最近检测</th>
               <th style="width:38px;"></th>
             </tr>
           </thead>
@@ -1957,14 +1962,14 @@
         <table class="nm-table ${compactMode ? 'compact' : ''}" id="targets-table">
           <thead>
             <tr>
-              <th style="width:108px;">状态</th>
-              <th style="width:152px;">设备名称</th>
-              <th style="width:166px;">地址 / 端点</th>
-              <th style="width:76px;">协议</th>
-              <th style="width:148px;">分组与位置</th>
-              <th style="width:82px;text-align:right;">响应延迟</th>
+              <th style="width:120px;">状态</th>
+              <th style="width:168px;">设备名称</th>
+              <th style="width:180px;">地址 / 端点</th>
+              <th class="col-proto" style="width:100px;">协议</th>
+              <th class="col-group" style="width:160px;">分组与位置</th>
+              <th style="width:100px;text-align:right;">响应延迟</th>
               <th>关键指标 / 故障原因</th>
-              <th style="width:82px;">最近检测</th>
+              <th class="col-time" style="width:96px;">最近检测</th>
               <th style="width:38px;"></th>
             </tr>
           </thead>
@@ -2025,11 +2030,11 @@
           </td>
           <td style="font-weight:600;" title="${t.name}">${t.name}</td>
           <td class="num" style="color:var(--ink-secondary);font-size:13px;" title="${t.addr}">${t.addr}</td>
-          <td><span class="proto-chip num">${t.proto}</span></td>
-          <td style="color:var(--ink-secondary);font-size:13px;" title="${t.group} · ${t.location}">${t.group} · ${t.location}</td>
+          <td class="col-proto"><span class="proto-chip num">${t.proto}</span></td>
+          <td class="col-group" style="color:var(--ink-secondary);font-size:13px;" title="${t.group} · ${t.location}">${t.group} · ${t.location}</td>
           <td class="num" style="text-align:right;${latStyle}">${latStr}</td>
           <td>${detailHtml}</td>
-          <td class="num" style="color:var(--ink-secondary);font-size:12.5px;">${t.checkedAt}</td>
+          <td class="num col-time" style="color:var(--ink-secondary);font-size:12.5px;">${t.checkedAt}</td>
           <td><button class="row-more-btn" onclick="event.stopPropagation();showToast('展开行快捷菜单：静默 / Ping / SSH / 复制 / 删除')">⋯</button></td>
         </tr>`;
     }).join("");
