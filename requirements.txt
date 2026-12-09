@@ -7,3 +7,8 @@ paramiko>=3.4.0
 # Imported directly by app/core/ssh_credentials.py (Fernet); also a paramiko dependency.
 cryptography>=42.0.0
 pyinstaller>=6.0.0,<7.0.0
+# Web UI (FastAPI + desktop window); see docs/superpowers/specs/2026-12-04-web-ui-design.md
+fastapi>=0.115.0,<1.0.0
+uvicorn>=0.30.0,<1.0.0
+python-multipart>=0.0.9,<1.0.0
+pywebview>=5.1,<6.0

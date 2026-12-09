@@ -1,0 +1,4 @@
+# Development and test tools; not bundled into releases.
+-r requirements.txt
+httpx>=0.27.0,<1.0.0
+ruff>=0.6.0
