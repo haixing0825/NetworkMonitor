@@ -2,15 +2,10 @@
 from __future__ import annotations
 
 import base64
-import logging
 import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:  # tkinter is only needed by the legacy offer_shortcut dialog
-    import tkinter as tk
 
 
 def _create_lnk(exe_path: Path, name: str) -> bool:
@@ -81,43 +76,3 @@ def create_desktop_shortcut(exe_path: Path, name: str = "网哨") -> bool:
         return _create_linux_desktop_shortcut(exe_path, name)
     return False
 
-
-def offer_shortcut(
-    root: "tk.Tk",
-    settings: dict,
-    save_fn: object,
-    logger: logging.Logger,
-) -> None:
-    """Show a one-time dialog offering to create a desktop shortcut for the packaged app."""
-    from tkinter import messagebox
-
-    if settings.get("shortcut_offered"):
-        return
-    if not getattr(sys, "frozen", False):
-        settings["shortcut_offered"] = True
-        if callable(save_fn):
-            save_fn(settings)
-        return
-
-    settings["shortcut_offered"] = True
-    if callable(save_fn):
-        save_fn(settings)
-
-    if not messagebox.askyesno(
-        "创建桌面快捷方式",
-        "是否在桌面创建「网哨」快捷方式，方便下次直接打开？",
-        parent=root,
-    ):
-        return
-
-    exe_path = Path(sys.executable)
-    if create_desktop_shortcut(exe_path, "网哨"):
-        messagebox.showinfo("完成", "桌面快捷方式已创建。", parent=root)
-        logger.info("已在桌面创建快捷方式")
-    else:
-        messagebox.showwarning(
-            "提示",
-            "快捷方式创建失败，请手动为程序创建桌面快捷方式。",
-            parent=root,
-        )
-        logger.warning("桌面快捷方式创建失败")

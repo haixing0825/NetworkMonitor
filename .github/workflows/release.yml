@@ -130,12 +130,12 @@ jobs:
         with:
           name: web-static
           path: app/web_static
-      - name: Install system packages for the unit tests (Tkinter & CJK fonts)
+      - name: Install system packages for the unit tests (CJK fonts, ping, xvfb)
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk python3-venv python3-pip fonts-noto-cjk iputils-ping xvfb
+          sudo apt-get install -y python3-venv python3-pip fonts-noto-cjk iputils-ping xvfb
       - name: Run unit tests
-        # Tk-based tests need a display; the release binary is built in the container below.
+        # Window/tray tests need a display; the release binary is built in the container below.
         run: |
           python3 -m venv .venv-test
           .venv-test/bin/python -m pip install -r requirements.txt

@@ -40,19 +40,22 @@ class EntrypointDispatchTests(unittest.TestCase):
         out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60, check=True)
         self.assertEqual(out.stdout.strip(), "[]")
 
-    def test_default_launch_runs_the_web_desktop_and_classic_runs_tk(self) -> None:
+    def test_every_launch_runs_the_web_desktop_and_classic_is_gone(self) -> None:
         import app.main as main_mod
 
         guard = mock.Mock(acquire=mock.Mock(return_value=True))
         with mock.patch("app.main.SingleInstanceGuard", return_value=guard), \
-                mock.patch("app.main._run_web_desktop") as web, mock.patch("app.main._run_classic") as classic:
+                mock.patch("app.main._run_web_desktop") as web:
             main_mod.run([])
             main_mod.run(["--browser", "--autostart"])
-            main_mod.run(["--classic"])
+            main_mod.run(["--classic"])  # old shortcuts keep working: same new UI
         self.assertEqual([c.args[0] for c in web.call_args_list],
-                         [{"autostart": False, "ui_window": False, "browser_mode": False, "classic": False},
-                          {"autostart": True, "ui_window": False, "browser_mode": True, "classic": False}])
-        classic.assert_called_once()
+                         [{"autostart": False, "ui_window": False, "browser_mode": False},
+                          {"autostart": True, "ui_window": False, "browser_mode": True},
+                          {"autostart": False, "ui_window": False, "browser_mode": False}])
+        self.assertFalse(hasattr(main_mod, "_run_classic"))
+        self.assertEqual(list((ROOT / "app" / "gui").glob("*.py")), [])
+        self.assertFalse((ROOT / "app" / "classic_app.py").exists())
         self.assertEqual(guard.release.call_count, 3)
 
     def test_second_launch_wakes_the_running_instance_instead_of_starting(self) -> None:

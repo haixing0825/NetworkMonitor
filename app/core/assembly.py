@@ -1,4 +1,4 @@
-"""Builds the monitoring core shared by every front end (web desktop and classic Tk)."""
+"""Builds the monitoring core shared by every front end (the web desktop daemon and its tests)."""
 from __future__ import annotations
 
 import logging

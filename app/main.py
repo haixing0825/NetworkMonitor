@@ -1,9 +1,10 @@
 """Application entry point for the 网哨 desktop network monitor.
 
-Default: the background daemon with the local web UI in its own window
+Starts the background daemon with the local web UI in its own window
 (``app.desktop_app``).  ``--browser`` opens the UI in a system browser
-``--app=`` window instead of pywebview; ``--classic`` runs the legacy Tk
-interface (kept for one release); ``--autostart`` starts silently in the tray.
+``--app=`` window instead of pywebview; ``--autostart`` starts silently in the
+tray.  ``--classic`` (the removed Tk interface) is accepted and ignored so old
+shortcuts keep working.
 
 This module stays light on purpose: the window subprocess (``--ui-window``)
 and a second launch that only wakes the running instance must not import Tk,
@@ -27,12 +28,6 @@ def _run_web_desktop(launch_flags: dict[str, bool]) -> int:
     return run_web_desktop(launch_flags, runtime_dir=default_runtime_dir())
 
 
-def _run_classic(launch_flags: dict[str, bool]) -> None:
-    from app.classic_app import run_classic
-
-    run_classic(launch_flags)
-
-
 def run(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--ui-window" in args:
@@ -52,9 +47,6 @@ def run(argv: list[str] | None = None) -> int:
         print("网哨已在运行，但无法唤醒它的窗口；请从系统托盘打开，或结束旧进程后重试。", file=sys.stderr)
         return 1
     try:
-        if launch_flags["classic"]:
-            _run_classic(launch_flags)
-            return 0
         return _run_web_desktop(launch_flags)
     finally:
         guard.release()

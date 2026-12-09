@@ -1,14 +1,10 @@
 """The web dashboard refuses to serve the LAN without a password (C1)."""
 from __future__ import annotations
 
-import gc
 import logging
-import tkinter as tk
 import unittest
-from unittest import mock
 
 from app.core.web_server import ReadOnlyWebDashboardServer, is_loopback_host
-from app.utils.config import DEFAULT_SETTINGS
 
 
 def _server() -> ReadOnlyWebDashboardServer:
@@ -42,43 +38,6 @@ class ServerStartTests(unittest.TestCase):
                 self.addCleanup(server.stop)
                 self.assertTrue(ok)
                 self.assertTrue(server.is_running)
-
-
-class SettingsDialogValidationTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.addCleanup(gc.collect)
-        self.root = tk.Tk()
-        self.root.withdraw()
-        self.addCleanup(self.root.destroy)
-
-    def _try_save(self, host: str, password: str) -> tuple[list, mock.Mock]:
-        from app.gui.config_dialog import SettingsDialog
-
-        saved: list = []
-        dialog = SettingsDialog(self.root, dict(DEFAULT_SETTINGS), saved.append)
-        dialog.web_enabled_var.set(True)
-        dialog.web_host_var.set(host)
-        dialog.web_pass_var.set(password)
-        with mock.patch("app.gui.config_dialog.messagebox.showerror") as error, \
-                mock.patch("app.gui.config_dialog.messagebox.showinfo"), \
-                mock.patch("app.gui.config_dialog.messagebox.askyesno", return_value=True):
-            dialog._save()
-        try:
-            dialog.destroy()
-        except tk.TclError:
-            pass
-        return saved, error
-
-    def test_exposed_host_without_password_cannot_be_saved(self) -> None:
-        saved, error = self._try_save("0.0.0.0", "")
-        self.assertEqual(saved, [])
-        self.assertTrue(error.called)
-        self.assertIn("密码", error.call_args.args[1])
-
-    def test_exposed_host_with_password_is_saved(self) -> None:
-        saved, error = self._try_save("0.0.0.0", "8642")
-        self.assertFalse(error.called)
-        self.assertEqual(saved[0]["web_dashboard_host"], "0.0.0.0")
 
 
 if __name__ == "__main__":

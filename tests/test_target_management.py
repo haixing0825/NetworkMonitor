@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-from app.gui.config_dialog import (
+from app.core.target_schema import (
     DEFAULT_GROUP,
     extract_host,
     normalize_target,

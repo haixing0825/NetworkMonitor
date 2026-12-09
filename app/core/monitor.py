@@ -154,7 +154,7 @@ class MonitorEngine:
         return True
 
     def stop(self) -> None:
-        """Request scheduling shutdown without blocking the Tkinter event loop."""
+        """Request scheduling shutdown without blocking the calling (HTTP or tray) thread."""
         with self._lock:
             stop_event = self._stop_event
         if stop_event is None:
@@ -245,7 +245,7 @@ class MonitorEngine:
         self._wake_event.set()
 
     def check_now(self, target_name: str | None = None, check_type: str | None = None) -> int:
-        """Queue matching immediate checks without blocking the Tkinter event loop.
+        """Queue matching immediate checks without blocking the calling (HTTP or tray) thread.
 
         A target already being checked is deliberately skipped. This prevents a
         repeated button click or a scheduled run from piling up duplicate HTTP

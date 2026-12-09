@@ -28,11 +28,11 @@
   - 内置主流/国产厂商只读配置拉取命令模板与写命令安全拦截，支持手动与每日定时备份，仅在配置实质变更时于 `data/config_backups/` 生成新快照，并提供彩色可视化 Diff 对比视图。
 - **IP / MAC 终端定位排障工具**：
   - 输入终端 IP 或 MAC，并发扫描已纳管三层设备 ARP 表（`ipNetToMediaTable`）与二层交换机 MAC 转发表（`dot1qTpFdbTable`/`dot1dTpFdbTable`），自动过滤 Trunk / LLDP 上联口与高 MAC 数聚合口，精准定位终端所在的接入交换机、物理接口、VLAN、速率与机柜位置。
-- **现代深色监控大屏（纯原生 Tkinter Canvas）**：
+- **深色监控大屏（本机窗口与局域网只读大屏同一套界面）**：
   - 圆角 KPI 卡片 + 环形可用率仪表盘（Donut Gauge）+ 24 小时状态热力图。
   - 节点卡片内置 **SNMP CPU/内存水位条**与**交换机端口占比条**，支持分页与自动轮播（`F11` 全屏，`Esc` 返回工作台）。
 - **交互式网络拓扑图 & LLDP 邻居发现**：
-  - 纯原生 Tkinter Canvas 渲染，自动基于「上游设备」关系生成分层拓扑；支持鼠标拖拽保存布局（`config/topology_layout.json`）、画布平移/缩放、一键自动排版与实时状态/受上游影响染色，双击节点直达「设备详情中心」。
+  - ECharts 渲染（离线打包，不依赖 CDN），自动基于「上游设备」关系生成分层拓扑；支持鼠标拖拽保存布局（`config/topology_layout.json`）、画布平移/缩放、一键自动排版与实时状态/受上游影响染色，双击节点直达「设备详情中心」。
   - 内置 **SNMP LLDP 邻居扫描**（`lldpRemTable`），一键发现交换机物理互联并经确认后写入上游依赖与上联口备注。
 - **多渠道 Webhook 告警扩展**：
   - 除 **企业微信机器人** 外，原生支持 **钉钉机器人**（可选 HMAC-SHA256 加签）、**飞书机器人**（可选签名校验与交互卡片）及 **自定义 JSON Webhook**（自定义 Headers 与模板变量 `{{title}}`/`{{content}}`/`{{level}}`/`{{target}}`），各渠道独立开关、独立测试与日志脱敏。
@@ -73,11 +73,12 @@ python -m PyInstaller --clean --noconfirm build.spec
 在麒麟系统终端执行：
 
 ```bash
-# 1. 安装基础依赖（Tkinter 与中文字体）
+# 1. 安装基础依赖（中文字体、ping；源码运行需要 Node.js 构建一次界面）
 sudo apt-get update
-sudo apt-get install -y python3-tk python3-venv fonts-noto-cjk iputils-ping
+sudo apt-get install -y python3-venv fonts-noto-cjk iputils-ping
+(cd frontend && npm ci && npm run build)   # 生成 app/web_static/
 
-# 2. 直接源码运行
+# 2. 直接源码运行（界面在系统浏览器的应用窗口中打开；--autostart 只在托盘后台运行）
 python3 -m pip install -r requirements.txt
 python3 -m app.main
 
@@ -88,7 +89,7 @@ chmod +x scripts/build_kylin.sh
 
 > 麒麟系统特性已原生适配：自动选用系统中文字体（Noto Sans CJK / 文泉驿微米黑）、`flock` 单实例防多开、XDG/UKUI 开机自启动（`~/.config/autostart/`）、桌面 `.desktop` 快捷方式、`mate-terminal`/`ukui-terminal` SSH 直连、Remmina/FreeRDP 远程桌面联动。
 
-生成的 `dist/NetworkMonitor.exe`（Windows）或 `dist/NetworkMonitor`（Linux）为独立单文件，首次运行会自动在程序目录创建：
+打包生成安装版目录 `dist/NetworkMonitor/`（Windows 安装包与麒麟 `.deb` 的内容）以及免安装的单文件便携版 `dist/NetworkMonitor-portable(.exe)`，首次运行会自动创建：
 
 ```text
 config/targets.json   # 监控目标配置（保存前自动保留 .bak 备份）

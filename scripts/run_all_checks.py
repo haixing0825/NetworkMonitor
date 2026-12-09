@@ -8,7 +8,7 @@ Usage (from the project root, with the project's Python environment):
     python scripts/run_all_checks.py --with-e2e     # also open the real window (window gate)
 
 Stages:
-  1. 环境检查   Python >= 3.10, dependencies, tkinter, a display (Linux: xvfb-run)
+  1. 环境检查   Python >= 3.10, dependencies, a display for the window tests (Linux: xvfb-run)
   2. 语法编译   every .py file under app/, tests/, scripts/
   3. 静态检查   ruff (F, B, E9, PLE) — skipped with a hint if ruff is not installed
   4. 前端检查   TypeScript type check + Vitest + Vite build (needs Node.js / npm)
@@ -110,11 +110,6 @@ def stage_environment(runner: Runner) -> tuple[str, str]:
     missing = [module for module in REQUIRED_MODULES if importlib.util.find_spec(module) is None]
     if missing:
         problems.append(f"缺少依赖：{', '.join(missing)}（执行 pip install -r requirements.txt）")
-    try:
-        import tkinter  # noqa: F401
-    except Exception:
-        problems.append("缺少 tkinter（Linux：apt install python3-tk）")
-
     if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         if shutil.which("xvfb-run"):
             runner.gui_prefix = ["xvfb-run", "-a"]

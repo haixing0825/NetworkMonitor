@@ -1,4 +1,4 @@
-"""Target data model shared by the desktop UI and the web API (no tkinter imports)."""
+"""Target data model used by the web API and batch import."""
 from __future__ import annotations
 
 from typing import Any

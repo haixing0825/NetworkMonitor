@@ -10,7 +10,7 @@ class DesktopShellTests(unittest.TestCase):
         from app.utils.autostart import parse_launch_args
 
         flags = parse_launch_args(["--autostart", "--browser", "--classic", "--ui-window"])
-        self.assertTrue(all(flags[k] for k in ("autostart", "browser_mode", "classic", "ui_window")))
+        self.assertEqual(flags, {"autostart": True, "browser_mode": True, "ui_window": True})
 
         with tempfile.TemporaryDirectory() as tmp:
             write_runtime_discovery(Path(tmp), port=19876, wakeup_token="tok-123")
