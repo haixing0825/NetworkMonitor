@@ -281,6 +281,11 @@ def run_ui_window_subprocess(argv: Sequence[str]) -> int:
         return EXIT_WEBVIEW_UNAVAILABLE
     from app.version import APP_EN_NAME, APP_NAME
 
+    # The 数据与报告 page exports CSV / ZIP / HTML through plain download links,
+    # which pywebview refuses unless downloads are switched on.
+    settings = getattr(webview, "settings", None)
+    if isinstance(settings, dict):
+        settings["ALLOW_DOWNLOADS"] = True
     stop = threading.Event()
     try:
         window = webview.create_window(

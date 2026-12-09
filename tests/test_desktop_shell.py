@@ -183,6 +183,21 @@ class DesktopShellDetailTests(unittest.TestCase):
                 self.assertEqual(desktop_shell.run_ui_window_subprocess(argv), desktop_shell.EXIT_WEBVIEW_UNAVAILABLE)
             self.assertEqual(desktop_shell.run_ui_window_subprocess(["--ui-window"]), 2)
 
+    def test_window_allows_downloads_for_csv_zip_and_report_exports(self) -> None:
+        # pywebview refuses <a download> by default; the 数据与报告 page exports via plain links.
+        import sys
+        import types
+
+        from app import desktop_shell
+
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop_shell.write_runtime_discovery(Path(tmp), port=1, wakeup_token="t")
+            (Path(tmp) / "bootstrap.html").write_text("x", encoding="utf-8")
+            fake = types.SimpleNamespace(create_window=mock.Mock(), start=mock.Mock(), settings={"ALLOW_DOWNLOADS": False})
+            with mock.patch.dict(sys.modules, {"webview": fake}):
+                self.assertEqual(desktop_shell.run_ui_window_subprocess(["--ui-window", "--runtime-dir", tmp]), 0)
+            self.assertIs(fake.settings["ALLOW_DOWNLOADS"], True)
+
     def test_window_module_imports_no_monitor_core_web_or_tk(self) -> None:
         import subprocess
         import sys

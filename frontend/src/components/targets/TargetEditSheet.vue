@@ -216,22 +216,9 @@ async function save(): Promise<void> {
 </template>
 
 <style scoped>
-.form { display: flex; flex-direction: column; gap: 16px; }
-fieldset { border: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-legend { font-size: 13.5px; font-weight: 600; margin-bottom: 8px; padding: 0; }
-.field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink-secondary); min-width: 0; }
-.field input, .field textarea, .field select { width: 100%; }
-.field input, .field textarea {
-  height: 32px; padding: 0 10px; border-radius: var(--r-control); border: 1px solid var(--line-strong);
-  background: var(--surface); color: var(--ink); font: 13px var(--font-ui);
-}
-.field input.num { font-family: var(--font-num); }
-.field textarea { height: auto; padding: 6px 10px; resize: vertical; line-height: 1.5; }
-.field input:focus, .field textarea:focus, .field select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: end; }
+/* Field, fieldset and row2 styles live in styles/forms.css. */
 .switches { display: flex; gap: 20px; }
 .sw { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink); }
 .sw-inline { height: 32px; }
 .test-result { display: flex; align-items: center; gap: 12px; font-size: 13px; }
-.form-error { margin: 0; color: var(--danger); font-size: 13px; }
 </style>
