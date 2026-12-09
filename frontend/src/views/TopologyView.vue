@@ -8,8 +8,7 @@ import { api, isReadonlyMode } from "../api/client";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
-import { formatLatency } from "../utils/status";
-import { buildGraphSeries, nodeStateLabel, targetKeyOf, type TopoGraph, type TopoNode } from "../utils/topology";
+import { buildGraphSeries, targetKeyOf, topologyTooltip, type TooltipParams, type TopoGraph, type TopoNode } from "../utils/topology";
 import LldpDiscoverySheet from "../components/topology/LldpDiscoverySheet.vue";
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
 import NmButton from "../components/ui/NmButton.vue";
@@ -47,22 +46,11 @@ async function load(): Promise<void> {
   }
 }
 
-function tooltip(params: { dataType?: string; name?: string; data?: { source?: string; target?: string } }): string {
-  if (params.dataType === "edge") return `${params.data?.source} → ${params.data?.target}`;
-  const node = graph.value?.nodes.find((n) => n.name === params.name);
-  if (!node) return "";
-  const esc = (s: unknown) => String(s ?? "").replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]!);
-  const lines = [`<strong>${esc(node.name)}</strong>`, esc(node.address), `${nodeStateLabel(node.state)} · ${formatLatency(node.latency)}`];
-  if (node.down_ancestor) lines.push(`受上游「${esc(node.down_ancestor)}」影响`);
-  else if (node.error_msg) lines.push(esc(node.error_msg));
-  return lines.join("<br/>");
-}
-
 function render(): void {
   if (!chart || !graph.value) return;
   chart.setOption({
     animation: false,
-    tooltip: { trigger: "item", formatter: tooltip, confine: true },
+    tooltip: { trigger: "item", formatter: (p: unknown) => topologyTooltip(graph.value, p as TooltipParams), confine: true },
     series: [buildGraphSeries(graph.value, { draggable: !readonly })],
   }, { replaceMerge: ["series"] });
 }

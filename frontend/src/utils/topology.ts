@@ -76,3 +76,22 @@ export function buildGraphSeries(graph: TopoGraph, options: { draggable: boolean
     labelLayout: { hideOverlap: true },
   };
 }
+
+const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+export function escapeHtml(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]!);
+}
+
+export interface TooltipParams { dataType?: string; name?: string; data?: { source?: string; target?: string } }
+
+/** ECharts renders tooltip strings as HTML: every user-controlled value is escaped here. */
+export function topologyTooltip(graph: TopoGraph | null, params: TooltipParams): string {
+  if (params.dataType === "edge") return `${escapeHtml(params.data?.source)} → ${escapeHtml(params.data?.target)}`;
+  const node = graph?.nodes.find((n) => n.name === params.name);
+  if (!node) return "";
+  const latency = node.latency == null ? "—" : `${node.latency} ms`;
+  const lines = [`<strong>${escapeHtml(node.name)}</strong>`, escapeHtml(node.address), `${nodeStateLabel(node.state)} · ${escapeHtml(latency)}`];
+  if (node.down_ancestor) lines.push(`受上游「${escapeHtml(node.down_ancestor)}」影响`);
+  else if (node.error_msg) lines.push(escapeHtml(node.error_msg));
+  return lines.join("<br/>");
+}

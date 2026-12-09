@@ -92,3 +92,21 @@ describe("LLDP discovery sheet", () => {
     vi.restoreAllMocks();
   });
 });
+
+describe("topology tooltip", () => {
+  it("escapes user-controlled node and edge names (ECharts renders tooltip HTML)", async () => {
+    const { topologyTooltip } = await import("../utils/topology");
+    const evil = '<img src=x onerror=alert(1)>';
+    const graph = {
+      nodes: [{ name: evil, address: "10.0.0.1", state: "down", latency: null, error_msg: "<b>x</b>", down_ancestor: "" }],
+      edges: [{ source: evil, target: "core", state: "down" }],
+    } as never;
+    const edge = topologyTooltip(graph, { dataType: "edge", data: { source: evil, target: "core" } });
+    const node = topologyTooltip(graph, { dataType: "node", name: evil });
+    for (const html of [edge, node]) {
+      expect(html).not.toContain("<img");
+      expect(html).toContain("&lt;img");
+    }
+    expect(node).not.toContain("<b>x</b>");
+  });
+});
