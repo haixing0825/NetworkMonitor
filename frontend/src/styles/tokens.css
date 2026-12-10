@@ -1,0 +1,102 @@
+/* Design tokens — spec §7.2–7.4. Light = workbench, .theme-dark = NOC wall / LAN dashboard.
+   Weak decoration colour (--ink-tertiary, ~3:1) is for rings and dividers only, never text. */
+:root {
+  --bg: #F5F5F7;
+  --surface: #FFFFFF;
+  --surface-subtle: #FAFAFC;
+  --surface-2: #F8F8FA;
+  --sidebar-bg: #EFEFF4;
+  --topbar-bg: rgba(255, 255, 255, 0.84);
+  --line: rgba(0, 0, 0, 0.08);
+  --line-strong: rgba(0, 0, 0, 0.13);
+  --ink: #1D1D1F;
+  --ink-secondary: #6E6E73;
+  --ink-tertiary: #8E8E93;
+  --accent: #0066CC;
+  --accent-hover: #0055B3;
+  --accent-soft: rgba(0, 102, 204, 0.10);
+  --danger: #D70015;
+  --danger-bg: #FFF1F0;
+  --danger-border: rgba(215, 0, 21, 0.22);
+  --warn: #B25000;
+  --warn-bg: #FFF8EB;
+  --suppressed: #6E56CF;
+  --suppressed-bg: #F5F2FF;
+  --ok: #248A3D;
+  --switch-on: #34C759;
+  --switch-off: #D1D1D6;
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+  --font-num: "SF Mono", "Cascadia Mono", "JetBrains Mono", ui-monospace, Consolas, monospace;
+  --fs-body: 14px;
+  --fs-table-compact: 13px;
+  --fs-small: 12px; /* floor: nothing smaller than 12px */
+  --fs-section: 15px;
+  --fs-page: 22px;
+
+  --r-control: 8px;
+  --r-card: 12px;
+  --r-sheet: 14px;
+  --row-h: 40px;
+  --row-h-compact: 31px;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --dur-sheet: 200ms;
+}
+
+@supports ((backdrop-filter: blur(20px)) or (-webkit-backdrop-filter: blur(20px))) {
+  :root { --sidebar-bg: rgba(242, 242, 247, 0.82); }
+}
+
+.theme-dark {
+  --bg: #090B10;
+  --surface: #131620;
+  --surface-subtle: #181C28;
+  --surface-2: #181C28;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.14);
+  --ink: #F5F5F7;
+  --ink-secondary: #98989D;
+  --ink-tertiary: #636366;
+  --accent: #2997FF;
+  --accent-hover: #4DA9FF;
+  --accent-soft: rgba(41, 151, 255, 0.14);
+  --danger: #FF453A;
+  --danger-bg: rgba(255, 69, 58, 0.11);
+  --danger-border: rgba(255, 69, 58, 0.3);
+  --warn: #FF9F0A;
+  --warn-bg: rgba(255, 159, 10, 0.1);
+  --suppressed: #BF5AF2;
+  --suppressed-bg: rgba(191, 90, 242, 0.1);
+  --ok: #30D158;
+  color: var(--ink);
+  background: var(--bg);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  color: var(--ink);
+  background: var(--bg);
+}
+
+h1, h2, h3 { line-height: 1.25; }
+
+.num { font-family: var(--font-num); font-variant-numeric: tabular-nums; }
+
+/* Paused / disconnected / stale data: never leave bright red/green on screen (spec §7.6). */
+.stale-dim { filter: grayscale(0.88); opacity: 0.68; transition: filter 0.2s ease, opacity 0.2s ease; }
+
+.muted-text { color: var(--ink-secondary); font-size: var(--fs-small); }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; animation-duration: 0s !important; }
+}

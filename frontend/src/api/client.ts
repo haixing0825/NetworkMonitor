@@ -1,0 +1,90 @@
+/** Same-origin JSON client. Every mutating request carries the CSRF guard header
+ *  the local app requires (spec §5.4); GETs stay simple requests. */
+
+export const CSRF_HEADER = "X-NM-Requested-With";
+const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+export function buildRequestHeaders(method: string, hasJsonBody = false): Record<string, string> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (MUTATING.has(method.toUpperCase())) headers[CSRF_HEADER] = "1";
+  if (hasJsonBody) headers["Content-Type"] = "application/json";
+  return headers;
+}
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string, public body?: unknown) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+export function isReadonlyMode(): boolean {
+  return typeof window !== "undefined" && window.__NM_MODE__ === "readonly";
+}
+
+/** Local management API lives under /api/local; the LAN dashboard under /api. */
+export function apiBase(): string {
+  return isReadonlyMode() ? "/api" : "/api/local";
+}
+
+type Query = Record<string, string | number | boolean | undefined | null>;
+
+export function withQuery(path: string, query?: Query): string {
+  if (!query) return path;
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined && value !== null) params.set(key, String(value));
+  }
+  const qs = params.toString();
+  return qs ? `${path}${path.includes("?") ? "&" : "?"}${qs}` : path;
+}
+
+function errorMessage(status: number, body: unknown): string {
+  if (body && typeof body === "object" && "detail" in body) {
+    const detail = (body as { detail: unknown }).detail;
+    if (typeof detail === "string") return detail;
+    if (detail && typeof detail === "object" && "message" in detail) return String((detail as { message: unknown }).message);
+    return JSON.stringify(detail);
+  }
+  if (status === 401) return "会话已过期，请从托盘重新打开窗口";
+  if (status === 403) return "请求被安全策略拒绝";
+  return `请求失败（HTTP ${status}）`;
+}
+
+export interface RequestOptions {
+  query?: Query;
+  body?: unknown;
+  /** Raw body (FormData / Blob) — sent as-is without JSON encoding. */
+  raw?: BodyInit;
+  signal?: AbortSignal;
+}
+
+export async function request<T = unknown>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
+  const hasJson = options.body !== undefined && options.raw === undefined;
+  const response = await fetch(withQuery(apiBase() + path, options.query), {
+    method,
+    credentials: "same-origin",
+    headers: buildRequestHeaders(method, hasJson),
+    body: options.raw ?? (hasJson ? JSON.stringify(options.body) : undefined),
+    signal: options.signal,
+  });
+  const type = response.headers.get("content-type") || "";
+  const payload: unknown = type.includes("application/json") ? await response.json().catch(() => null) : await response.text();
+  if (!response.ok) throw new ApiError(response.status, errorMessage(response.status, payload), payload);
+  return payload as T;
+}
+
+export const api = {
+  get: <T = unknown>(path: string, query?: Query, signal?: AbortSignal) => request<T>("GET", path, { query, signal }),
+  post: <T = unknown>(path: string, body?: unknown, query?: Query) => request<T>("POST", path, { body: body ?? {}, query }),
+  put: <T = unknown>(path: string, body?: unknown) => request<T>("PUT", path, { body: body ?? {} }),
+  patch: <T = unknown>(path: string, body?: unknown) => request<T>("PATCH", path, { body: body ?? {} }),
+  delete: <T = unknown>(path: string) => request<T>("DELETE", path),
+  upload: <T = unknown>(path: string, raw: BodyInit, query?: Query) => request<T>("POST", path, { raw, query }),
+  /** Absolute same-origin URL for downloads (<a href> / window.open). */
+  url: (path: string, query?: Query) => withQuery(apiBase() + path, query),
+};
+
+export function encodeKey(key: string): string {
+  return key.split("/").map(encodeURIComponent).join("/");
+}

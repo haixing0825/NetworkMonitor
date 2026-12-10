@@ -24,7 +24,7 @@ from app.core.assets import (
 from app.core.daily_report import build_daily_report
 from app.core.snmp_check import match_lldp_suggestions, parse_lldp_neighbors
 from app.core.topology import apply_lldp_suggestions, build_topology_graph, compute_auto_layout
-from app.gui.config_dialog import normalize_target
+from app.core.target_schema import normalize_target
 from app.integrations.notifiers import (
     CustomWebhookNotifier,
     DingTalkNotifier,

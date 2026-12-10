@@ -1,0 +1,300 @@
+<script setup lang="ts">
+import { computed, inject, nextTick, ref, watch } from "vue";
+import { routeLocationKey, routerKey } from "vue-router";
+import { Search } from "lucide-vue-next";
+import { api, encodeKey, isReadonlyMode } from "../api/client";
+import { useInspection } from "../composables/inspection";
+import { showToast, toastError } from "../composables/toast";
+import { useMonitorStore } from "../stores/monitor";
+import type { TargetRow } from "../types/monitor";
+import { CHECK_TYPE_LABELS, categoryOf, compareRows, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../utils/status";
+import BatchImportSheet from "../components/targets/BatchImportSheet.vue";
+import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
+import TargetEditSheet from "../components/targets/TargetEditSheet.vue";
+import TargetRowMenu, { type RowAction } from "../components/targets/TargetRowMenu.vue";
+import NmButton from "../components/ui/NmButton.vue";
+import NmDialog from "../components/ui/NmDialog.vue";
+import NmSegmented from "../components/ui/NmSegmented.vue";
+import NmStatusBadge from "../components/ui/NmStatusBadge.vue";
+
+const store = useMonitorStore();
+const readonly = isReadonlyMode();
+// Optional router: the view also renders standalone (unit tests, embedded use).
+const route = inject(routeLocationKey, null);
+const router = inject(routerKey, null);
+const inspection = useInspection();
+
+const COMPACT_KEY = "nm.targets.compact";
+const filter = ref(String(route?.query.filter ?? "all"));
+const search = ref("");
+const group = ref("all");
+const compact = ref(localStorage.getItem(COMPACT_KEY) === "1");
+watch(compact, (v) => localStorage.setItem(COMPACT_KEY, v ? "1" : "0"));
+watch(() => route?.query.filter, (v) => { if (v) filter.value = String(v); });
+
+const isBad = (t: TargetRow) => ["down", "suppressed", "warn"].includes(uiStatus(t));
+const segments = computed(() => {
+  const all = store.targets;
+  return [
+    { value: "all", label: "全部", count: all.length },
+    { value: "bad", label: "仅看异常", count: all.filter(isBad).length },
+    { value: "network", label: "网络与安全", count: all.filter((t) => categoryOf(t) === "network").length },
+    { value: "server", label: "服务器", count: all.filter((t) => categoryOf(t) === "server").length },
+    { value: "web", label: "网页与业务", count: all.filter((t) => categoryOf(t) === "web").length },
+  ];
+});
+const groups = computed(() => [...new Set(store.targets.map((t) => String(t.group || "")).filter(Boolean))].sort());
+
+const rows = computed(() => {
+  const keyword = search.value.trim().toLowerCase();
+  return store.targets
+    .filter((t) => {
+      if (filter.value === "bad" && !isBad(t)) return false;
+      if (["network", "server", "web"].includes(filter.value) && categoryOf(t) !== filter.value) return false;
+      if (group.value !== "all" && t.group !== group.value) return false;
+      if (!keyword) return true;
+      return [t.name, t.address, t.group, t.location, t.asset_tag, t.owner, t.notes, t.error_msg, t.detail]
+        .some((v) => String(v ?? "").toLowerCase().includes(keyword));
+    })
+    .sort(compareRows);
+});
+
+// ---- sheets & menus -------------------------------------------------------
+const detailOpen = ref(false);
+const detailTarget = ref<TargetRow | null>(null);
+const detailSheet = ref<InstanceType<typeof TargetDetailSheet> | null>(null);
+const editOpen = ref(false);
+const editTarget = ref<TargetRow | null>(null);
+const importOpen = ref(false);
+const menuKey = ref<string | null>(null);
+const deleteTarget = ref<TargetRow | null>(null);
+const deleteOpen = ref(false);
+const muteTarget = ref<TargetRow | null>(null);
+const muteOpen = ref(false);
+const muteUntil = ref("");
+const busy = ref(false);
+
+function openDetail(row: TargetRow): void {
+  detailTarget.value = row;
+  detailOpen.value = true;
+}
+function openEdit(row: TargetRow | null): void {
+  editTarget.value = row;
+  detailOpen.value = false;
+  editOpen.value = true;
+}
+watch(() => route?.query.focus, (key) => {
+  const row = key ? store.targets.find((t) => t.key === key) : null;
+  if (row) openDetail(row);
+}, { immediate: true });
+
+function onContextMenu(row: TargetRow, event: MouseEvent): void {
+  if (readonly) return;
+  event.preventDefault();
+  menuKey.value = row.key;
+}
+
+async function mute(row: TargetRow, body: Record<string, unknown>, done: string): Promise<void> {
+  try {
+    await api.post(`/targets/${encodeKey(row.key)}/mute`, body);
+    await store.fetchSnapshotOnce();
+    showToast(done);
+  } catch (error) {
+    toastError(error, "设置静默失败");
+  }
+}
+
+async function launch(row: TargetRow, kind: "ssh" | "rdp" | "browser"): Promise<void> {
+  try {
+    const res = await api.post<{ message?: string }>("/system/launch-client", { kind, target_key: row.key });
+    showToast(res.message || "已在本机打开");
+  } catch (error) {
+    toastError(error, "打开本机客户端失败");
+  }
+}
+
+async function onAction(row: TargetRow, action: RowAction): Promise<void> {
+  menuKey.value = null;
+  switch (action) {
+    case "detail": return openDetail(row);
+    case "edit": return openEdit(row);
+    case "duplicate":
+      try {
+        const res = await api.post<{ target: TargetRow }>(`/targets/${encodeKey(row.key)}/duplicate`);
+        await store.fetchSnapshotOnce();
+        showToast(`已复制为「${res.target.name}」`);
+        openEdit(store.targets.find((t) => t.key === res.target.key) ?? res.target);
+      } catch (error) {
+        toastError(error, "复制目标失败");
+      }
+      return;
+    case "mute30": return mute(row, { minutes: 30 }, "已静默 30 分钟");
+    case "mute120": return mute(row, { minutes: 120 }, "已静默 2 小时");
+    case "unmute": return mute(row, { minutes: 0 }, "已取消静默");
+    case "muteUntil": {
+      const d = new Date(Date.now() + 4 * 3600_000);
+      const pad = (n: number) => String(n).padStart(2, "0");
+      muteUntil.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      muteTarget.value = row;
+      muteOpen.value = true;
+      return;
+    }
+    case "ping":
+    case "traceroute":
+      openDetail(row);
+      await nextTick();
+      await nextTick();
+      void detailSheet.value?.startDiag(action);
+      return;
+    case "ssh":
+    case "rdp":
+    case "browser": return launch(row, action);
+    case "delete":
+      deleteTarget.value = row;
+      deleteOpen.value = true;
+  }
+}
+
+async function confirmMuteUntil(): Promise<void> {
+  if (!muteTarget.value || !muteUntil.value) return;
+  busy.value = true;
+  await mute(muteTarget.value, { until_iso: `${muteUntil.value}:00` }, `已静默至 ${muteUntil.value.replace("T", " ")}`);
+  busy.value = false;
+  muteOpen.value = false;
+}
+
+async function confirmDelete(): Promise<void> {
+  const row = deleteTarget.value;
+  if (!row) return;
+  busy.value = true;
+  try {
+    await api.delete(`/targets/${encodeKey(row.key)}`);
+    await store.fetchSnapshotOnce();
+    if (detailTarget.value?.key === row.key) detailOpen.value = false;
+    showToast(`已删除「${row.name}」`);
+    deleteOpen.value = false;
+  } catch (error) {
+    toastError(error, "删除失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+function goDiscovery(): void {
+  void router?.push({ path: "/tools", query: { tool: "snmp-discovery" } });
+}
+
+function rowClass(row: TargetRow): Record<string, boolean> {
+  const s = uiStatus(row);
+  return { "row-down": s === "down", selected: detailOpen.value && detailTarget.value?.key === row.key, muted: Boolean(row.muted) };
+}
+</script>
+
+<template>
+  <main class="page-body">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">监控目标</h1>
+        <p class="page-subtitle">点击任意行在右侧滑出设备详情、端口面板与快捷排障；异常设备自动置顶。</p>
+      </div>
+      <div v-if="!readonly" class="page-actions">
+        <NmButton :disabled="inspection.running.value" @click="inspection.start(false)">网页巡检</NmButton>
+        <NmButton @click="goDiscovery">SNMP 发现</NmButton>
+        <NmButton @click="importOpen = true">批量导入</NmButton>
+        <NmButton variant="primary" @click="openEdit(null)">+ 添加目标</NmButton>
+      </div>
+    </div>
+
+    <div v-if="store.targets.length" class="filter-bar">
+      <NmSegmented v-model="filter" label="目标分类" :options="segments" />
+      <div class="toolbar-right">
+        <div class="search-box">
+          <Search aria-hidden="true" />
+          <input v-model="search" type="search" class="search-input" placeholder="搜索名称、IP、机柜位置…" aria-label="搜索目标" />
+        </div>
+        <select v-model="group" class="apple-select" aria-label="分组">
+          <option value="all">全部分组</option>
+          <option v-for="g in groups" :key="g" :value="g">{{ g }}</option>
+        </select>
+        <NmButton :aria-pressed="compact" title="切换标准 40px / 紧凑 31px 行高" @click="compact = !compact">{{ compact ? "标准行高" : "紧凑行高" }}</NmButton>
+      </div>
+    </div>
+
+    <div class="table-card" :class="{ 'stale-dim': store.isStaleView }">
+      <div v-if="!store.targets.length" class="empty-box">
+        <h3>还没有监控目标</h3>
+        <p>添加交换机、服务器或业务网页后，网哨会持续检测并在异常时第一时间提醒。</p>
+        <div v-if="!readonly" class="empty-actions">
+          <NmButton variant="primary" @click="openEdit(null)">+ 添加目标</NmButton>
+          <NmButton @click="goDiscovery">网段 SNMP 自动发现</NmButton>
+          <NmButton @click="importOpen = true">批量导入</NmButton>
+        </div>
+        <p v-else class="muted-text">请在本机网哨工作台中添加目标（添加、SNMP 自动发现或批量导入）。</p>
+      </div>
+      <div v-else class="table-scroll">
+        <table class="nm-table" :class="{ compact }">
+          <thead>
+            <tr>
+              <th style="width: 120px">状态</th>
+              <th style="width: 168px">设备名称</th>
+              <th style="width: 180px">地址 / 端点</th>
+              <th class="col-proto" style="width: 90px">协议</th>
+              <th class="col-group" style="width: 160px">分组与位置</th>
+              <th style="width: 100px; text-align: right">响应延迟</th>
+              <th>关键指标 / 故障原因</th>
+              <th class="col-time" style="width: 96px">最近检测</th>
+              <th v-if="!readonly" class="col-actions" style="width: 48px"><span class="sr-only">操作</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in rows" :key="row.key" :class="rowClass(row)" tabindex="0"
+                @click="openDetail(row)" @keydown.enter="openDetail(row)" @contextmenu="onContextMenu(row, $event)">
+              <td><NmStatusBadge :status="uiStatus(row)" /><span v-if="row.muted" class="mute-mark" title="已静默">静默</span></td>
+              <td><span class="cell-ellipsis name" :title="row.name">{{ row.name }}</span></td>
+              <td><span class="cell-ellipsis num" :title="row.address">{{ row.address }}</span></td>
+              <td class="col-proto"><span class="proto-chip">{{ CHECK_TYPE_LABELS[row.check_type] ?? row.check_type }}</span></td>
+              <td class="col-group"><span class="cell-ellipsis secondary" :title="groupLabel(row)">{{ groupLabel(row) || "-" }}</span></td>
+              <td class="num" style="text-align: right">{{ formatLatency(row.latency) }}</td>
+              <td><span class="cell-ellipsis" :class="`reason-${uiStatus(row)}`" :title="faultReason(row)">{{ faultReason(row) || "-" }}</span></td>
+              <td class="col-time num secondary">{{ formatCheckTime(row.check_time) }}</td>
+              <td v-if="!readonly" class="col-actions" @click.stop>
+                <TargetRowMenu :row="row" :open="menuKey === row.key" @update:open="(v) => (menuKey = v ? row.key : null)" @action="(a) => onAction(row, a)" />
+              </td>
+            </tr>
+            <tr v-if="!rows.length" class="no-match"><td :colspan="readonly ? 8 : 9">没有符合条件的目标</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <TargetDetailSheet ref="detailSheet" v-model:open="detailOpen" :target="detailTarget" @edit="openEdit" />
+    <template v-if="!readonly">
+      <TargetEditSheet v-model:open="editOpen" :target="editTarget" />
+      <BatchImportSheet v-model:open="importOpen" />
+      <NmDialog v-model:open="deleteOpen" title="删除监控目标" :description="`确定删除「${deleteTarget?.name}」？其历史记录会保留在数据库中。`"
+                confirm-text="删除" danger :busy="busy" @confirm="confirmDelete" />
+      <NmDialog v-model:open="muteOpen" title="维护时段静默" :description="`在维护结束前不对「${muteTarget?.name}」发送告警。`"
+                confirm-text="开始静默" :busy="busy" :confirm-disabled="!muteUntil" @confirm="confirmMuteUntil">
+        <label class="mute-field">静默至<input v-model="muteUntil" type="datetime-local" class="num" /></label>
+      </NmDialog>
+    </template>
+  </main>
+</template>
+
+<style scoped>
+.name { font-weight: 600; }
+.secondary { color: var(--ink-secondary); font-size: 13px; }
+.reason-down { color: var(--danger); }
+.reason-warn { color: var(--warn); }
+.reason-suppressed { color: var(--suppressed); }
+.reason-up, .reason-unknown, .reason-disabled { color: var(--ink-secondary); }
+.mute-mark { margin-left: 6px; font-size: 12px; color: var(--ink-secondary); border: 1px solid var(--line-strong); border-radius: 4px; padding: 0 4px; }
+tr.muted { opacity: 0.85; }
+.empty-actions { display: flex; justify-content: center; gap: 8px; }
+.no-match td { text-align: center; color: var(--ink-secondary); cursor: default; }
+.mute-field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink-secondary); }
+.mute-field input { height: 32px; padding: 0 10px; border-radius: var(--r-control); border: 1px solid var(--line-strong); }
+.nm-table td.col-actions { padding: 0 8px; overflow: visible; text-overflow: clip; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+</style>

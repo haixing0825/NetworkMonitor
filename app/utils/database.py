@@ -27,8 +27,8 @@ def _decode_metrics(raw: Any) -> dict[str, Any]:
 class MonitorDatabase:
     """Small repository around the application's SQLite history database.
 
-    Each operation owns a short-lived SQLite connection. This keeps Tkinter
-    and worker threads isolated while WAL mode and a busy timeout make brief
+    Each operation owns a short-lived SQLite connection. This keeps the web
+    servers and worker threads isolated while WAL mode and a busy timeout make brief
     concurrent reads/writes much less likely to fail on Windows.
     """
 

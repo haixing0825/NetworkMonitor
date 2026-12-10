@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest import mock
 
 from app.core.ops_reports import render_html_ops_report
-from app.gui.main_window import ABOUT_MESSAGE
 from app.version import (
     APP_AUTHOR,
     APP_COPYRIGHT,
@@ -20,6 +19,8 @@ from app.version import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+# The 关于 text with default contact details.
+ABOUT_MESSAGE = build_about_message()
 
 
 class BrandingAndPrivacyTests(unittest.TestCase):

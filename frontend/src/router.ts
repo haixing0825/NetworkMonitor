@@ -1,0 +1,35 @@
+import { createRouter, createWebHashHistory, type Router, type RouteRecordRaw } from "vue-router";
+import OverviewView from "./views/OverviewView.vue";
+import TargetsView from "./views/TargetsView.vue";
+import DataReportsView from "./views/DataReportsView.vue";
+import SettingsView from "./views/SettingsView.vue";
+import ToolsView from "./views/ToolsView.vue";
+import NocWallView from "./views/NocWallView.vue";
+import TopologyView from "./views/TopologyView.vue";
+import { isReadonlyMode } from "./api/client";
+
+// Hash history: the daemon serves the SPA only at "/", so a reload of any view
+// must not ask the server for another path.
+export const routes: RouteRecordRaw[] = [
+  // The LAN read-only page is a wall display first.
+  // The local daemon injects window.__NM_STARTUP__ from the startup_view setting.
+  { path: "/", redirect: () => (isReadonlyMode() || window.__NM_STARTUP__ === "noc" ? "/noc" : "/targets") },
+  { path: "/overview", name: "overview", component: OverviewView, meta: { title: "概览" } },
+  { path: "/targets", name: "targets", component: TargetsView, meta: { title: "目标" } },
+  { path: "/topology", name: "topology", component: TopologyView, meta: { title: "拓扑" } },
+  { path: "/noc", name: "noc", component: NocWallView, meta: { title: "大屏", immersive: true } },
+  { path: "/tools", name: "tools", component: ToolsView, meta: { title: "工具", localOnly: true } },
+  { path: "/data", name: "data", component: DataReportsView, meta: { title: "数据与报告", localOnly: true } },
+  { path: "/settings", name: "settings", component: SettingsView, meta: { title: "设置", localOnly: true } },
+  { path: "/:pathMatch(.*)*", redirect: "/" },
+];
+
+/** The LAN read-only page has no management API: local-only routes fall back to the wall. */
+export function installGuards(router: Router): Router {
+  router.beforeEach((to) => (to.meta.localOnly && isReadonlyMode() ? "/noc" : true));
+  return router;
+}
+
+export function createAppRouter() {
+  return installGuards(createRouter({ history: createWebHashHistory(), routes }));
+}

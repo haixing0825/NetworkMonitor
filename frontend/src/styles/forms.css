@@ -1,0 +1,35 @@
+/* Shared form styling for sheets and settings (spec §7.5): 32 px controls, 6 px radius. */
+.form { display: flex; flex-direction: column; gap: 16px; }
+.form fieldset { border: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.form legend { font-size: 13.5px; font-weight: 600; margin-bottom: 8px; padding: 0; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink-secondary); min-width: 0; }
+.field input, .field textarea, .field select { width: 100%; }
+.field input, .field textarea, .nm-input {
+  height: 32px; padding: 0 10px; border-radius: var(--r-control); border: 1px solid var(--line-strong);
+  background: var(--surface); color: var(--ink); font: 13px var(--font-ui);
+}
+.field input.num, .nm-input.num { font-family: var(--font-num); }
+.field textarea { height: auto; padding: 6px 10px; resize: vertical; line-height: 1.5; }
+.field input:focus, .field textarea:focus, .field select:focus, .nm-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: end; }
+.row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; align-items: end; }
+.form-error { margin: 0; color: var(--danger); font-size: 13px; }
+.form-hint { margin: 0; color: var(--ink-secondary); font-size: 12.5px; line-height: 1.5; }
+.mono-box { font-family: var(--font-num); font-size: 12.5px; white-space: pre-wrap; background: var(--surface-2, #F5F5F7); border: 1px solid var(--line); border-radius: var(--r-control); padding: 10px 12px; max-height: 360px; overflow: auto; margin: 0; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.data-table th { text-align: left; font-weight: 600; color: var(--ink-secondary); font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.data-table td { padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.data-table tr:last-child td { border-bottom: none; }
+.data-table .num { font-family: var(--font-num); }
+.sheet-section { display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px; }
+.sheet-section > h3 { font-size: 13.5px; font-weight: 600; margin: 0; }
+.inline-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+/* Download links styled as small secondary buttons (an <a download> cannot be an NmButton). */
+.link-btn {
+  display: inline-flex; align-items: center; height: 29px; padding: 0 10px; border-radius: var(--r-control);
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); font: 500 12.5px/1 var(--font-ui);
+  text-decoration: none; white-space: nowrap;
+}
+.link-btn:hover { background: var(--surface-2); }
+.link-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-soft); border-color: var(--accent); }
+.data-table .check-col { width: 32px; }

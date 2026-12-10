@@ -9,6 +9,10 @@ on:
       tag:
         description: "Release tag, must equal app/version.py (e.g. v4.0.0)"
         required: true
+      dry_run:
+        description: "Build and test only; do not publish a GitHub release"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -28,24 +32,68 @@ jobs:
           VERSION="$(python3 scripts/check_release_version.py "$TAG")"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+  build-frontend:
+    name: Build web UI (Vue → app/web_static)
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Type-check, test and build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npx vitest --run
+          npm run build
+      - name: Upload web-static
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-static
+          path: app/web_static/
+          if-no-files-found: error
+
   build-windows:
     name: Build Windows (x64)
-    needs: version
+    needs: [version, build-frontend]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Download web-static
+        uses: actions/download-artifact@v4
+        with:
+          name: web-static
+          path: app/web_static
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        # requirements-dev.txt adds httpx (fastapi.testclient); the app does not import it.
+        run: python -m pip install -r requirements-dev.txt
       - name: Run unit tests
         run: python -B -m unittest discover -s tests -v
-      - name: Build NetworkMonitor.exe
-        run: python -m PyInstaller --clean --noconfirm build.spec
+      - name: Build installed (onedir) and portable (onefile) editions
+        run: |
+          python -m PyInstaller --clean --noconfirm build.spec
+          python -m PyInstaller --noconfirm build_portable.spec
+      - name: Fetch the offline WebView2 runtime for the intranet installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build\webview2 | Out-Null
+          $out = "build\webview2\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+          # Evergreen Standalone Installer (x64), Microsoft's documented permalink.
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2124701" -OutFile $out
+          $sig = Get-AuthenticodeSignature $out
+          if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "O=Microsoft Corporation") {
+            throw "WebView2 installer signature check failed: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          }
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
-      - name: Build installer (Inno Setup)
+      - name: Build installers (Inno Setup)
         shell: pwsh
         run: |
           $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
@@ -53,9 +101,11 @@ jobs:
           if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
           & $iscc installer\NetworkMonitor.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          & $iscc /DBundleWebView2 installer\NetworkMonitor.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC (BundleWebView2) failed with exit code $LASTEXITCODE" }
           # Stage flat: the publish job uploads artifacts/* as release files.
           New-Item -ItemType Directory -Force release-win | Out-Null
-          Copy-Item dist\NetworkMonitor.exe release-win\
+          Copy-Item dist\NetworkMonitor-portable.exe release-win\
           Copy-Item release\NetworkMonitor-Setup-*.exe release-win\
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -66,83 +116,61 @@ jobs:
 
   build-linux:
     name: Build Kylin/Linux (${{ matrix.arch_label }})
-    needs: version
+    needs: [version, build-frontend]
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-22.04
             arch_label: amd64
+            image: quay.io/pypa/manylinux_2_28_x86_64
           - runner: ubuntu-22.04-arm
             arch_label: arm64
+            image: quay.io/pypa/manylinux_2_28_aarch64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install system packages (Tkinter & CJK fonts)
+      - name: Download web-static
+        uses: actions/download-artifact@v4
+        with:
+          name: web-static
+          path: app/web_static
+      - name: Install system packages for the unit tests (CJK fonts, ping, xvfb)
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk python3-venv python3-pip fonts-noto-cjk iputils-ping binutils xvfb
-      - name: Install Python dependencies
-        run: |
-          python3 -m venv .venv-build
-          .venv-build/bin/python -m pip install --upgrade pip
-          .venv-build/bin/python -m pip install -r requirements.txt
+          sudo apt-get install -y python3-venv python3-pip fonts-noto-cjk iputils-ping xvfb
       - name: Run unit tests
-        # Tk-based tests need a display; the system python3 is the one bundled.
-        run: xvfb-run -a .venv-build/bin/python -B -m unittest discover -s tests -v
-      - name: Build single-file binary & .deb package
+        # Window/tray tests need a display; the release binary is built in the container below.
+        run: |
+          python3 -m venv .venv-test
+          .venv-test/bin/python -m pip install -r requirements-dev.txt
+          xvfb-run -a .venv-test/bin/python -B -m unittest discover -s tests -v
+          rm -rf .venv-test
+      - name: Build inside manylinux_2_28 (low glibc) and check the glibc floor
         env:
           VER: ${{ needs.version.outputs.version }}
+        # build_kylin.sh uses the container's /opt/python/cp313-cp313/bin/python and ends with
+        # check_glibc_floor.py --max-glibc 2.28 dist/NetworkMonitor.
         run: |
-          source .venv-build/bin/activate
-          python -m PyInstaller --clean --noconfirm build.spec
-          chmod +x dist/NetworkMonitor
-          ARCH=$(dpkg --print-architecture)
-          PKG_DIR="build/deb/network-monitor_${VER}_${ARCH}"
-          mkdir -p "${PKG_DIR}/DEBIAN" "${PKG_DIR}/opt/network-monitor" "${PKG_DIR}/usr/local/bin" "${PKG_DIR}/usr/share/applications"
-          cp dist/NetworkMonitor "${PKG_DIR}/opt/network-monitor/NetworkMonitor"
-          chmod 755 "${PKG_DIR}/opt/network-monitor/NetworkMonitor"
-          if [ -f "assets/app_icon.png" ]; then
-            cp assets/app_icon.png "${PKG_DIR}/opt/network-monitor/app_icon.png"
-          fi
-          printf '#!/usr/bin/env bash\nexec /opt/network-monitor/NetworkMonitor "$@"\n' > "${PKG_DIR}/usr/local/bin/network-monitor"
-          chmod 755 "${PKG_DIR}/usr/local/bin/network-monitor"
-          cat > "${PKG_DIR}/usr/share/applications/network-monitor.desktop" <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Version=1.0
-          Name=网哨 (NetworkMonitor)
-          Comment=本地网络监控与运维工作台
-          Exec=/opt/network-monitor/NetworkMonitor
-          Icon=/opt/network-monitor/app_icon.png
-          Path=/opt/network-monitor
-          Terminal=false
-          Categories=Network;Monitor;System;
-          EOF
-          cat > "${PKG_DIR}/DEBIAN/control" <<EOF
-          Package: network-monitor
-          Version: ${VER}
-          Section: net
-          Priority: optional
-          Architecture: ${ARCH}
-          Depends: libc6, iputils-ping
-          Maintainer: 海星 (Haixing)
-          Homepage: https://github.com/mhx2604696547/NetworkMonitor
-          Description: 网哨 (NetworkMonitor) - 桌面网络监控与运维工作台
-           支持 Ping/TCP/HTTP(S)/SNMP 实时监测、深色监控大屏、交换机端口带宽与服务器资源采集。
-          EOF
-          mkdir -p release
-          dpkg-deb --build "${PKG_DIR}" "release/network-monitor_${VER}_${ARCH}.deb"
-          cp dist/NetworkMonitor "release/NetworkMonitor-linux-${ARCH}"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e SKIP_TESTS=1 -e VER \
+            -v "$PWD":/src -w /src ${{ matrix.image }} bash scripts/build_kylin.sh build
+          python3 scripts/check_glibc_floor.py --max-glibc 2.28 dist/NetworkMonitor
+      - name: Package .deb (Depends/Recommends) and portable binary
+        # DEBIAN/control: Depends: libc6, iputils-ping / Recommends: pulseaudio-utils | alsa-utils
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        run: bash scripts/build_kylin.sh package
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch_label }}
           path: release/*
+          if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
     needs: [version, build-windows, build-linux]
+    if: github.event_name == 'push' || inputs.dry_run == false
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -162,7 +190,8 @@ jobs:
               --repo "${{ github.repository }}" \
               --title "网哨 ${TAG} (Windows & 银河麒麟/Linux)" \
               --notes "## 跨平台安装包说明
-          - **Windows (64位)**：下载 \`NetworkMonitor-Setup-*.exe\` 安装（无需管理员权限，卸载时保留数据），或下载 \`NetworkMonitor.exe\` 直接双击运行。
-          - **银河麒麟 V10 / Linux (x86_64)**：下载 \`network-monitor_*_amd64.deb\` 执行 \`sudo dpkg -i\` 安装，或直接运行 \`NetworkMonitor-linux-amd64\`。
-          - **银河麒麟 V10 / Linux (ARM64 飞腾/鲲鹏)**：下载 \`network-monitor_*_arm64.deb\` 执行 \`sudo dpkg -i\` 安装，或直接运行 \`NetworkMonitor-linux-arm64\`。"
+          - **Windows (64位)**：下载 \`NetworkMonitor-Setup-*.exe\` 安装（无需管理员权限，卸载时保留数据；使用系统自带的 WebView2）。内网电脑没有 WebView2 时下载 \`NetworkMonitor-Setup-*-offline.exe\`（内含离线 WebView2 运行时）。也可下载 \`NetworkMonitor-portable.exe\` 免安装直接运行。
+          - **银河麒麟 V10 / Linux (x86_64)**：下载 \`network-monitor_*_amd64.deb\` 执行 \`sudo dpkg -i\` 安装，或直接运行便携版 \`NetworkMonitor-linux-amd64\`。
+          - **银河麒麟 V10 / Linux (ARM64 飞腾/鲲鹏)**：下载 \`network-monitor_*_arm64.deb\` 执行 \`sudo dpkg -i\` 安装，或直接运行便携版 \`NetworkMonitor-linux-arm64\`。
+          - Linux 版在 glibc 2.28 容器中构建并校验，界面在系统浏览器的应用窗口中打开。"
           fi

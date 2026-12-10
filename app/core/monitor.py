@@ -105,6 +105,11 @@ class MonitorEngine:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._next_run: dict[str, float] = {}
+        # Pause keeps the scheduler loop alive (cleanup, daily report) but stops
+        # dispatching checks and the scheduled SSH config backup.
+        self._paused = False
+        self._paused_at: datetime | None = None
+        self._pause_periods: list[list[datetime | None]] = []
         self._next_cleanup: float = 0.0
         self._inflight: set[str] = set()
         self._last_inspection_run_id: str | None = None
@@ -149,7 +154,7 @@ class MonitorEngine:
         return True
 
     def stop(self) -> None:
-        """Request scheduling shutdown without blocking the Tkinter event loop."""
+        """Request scheduling shutdown without blocking the calling (HTTP or tray) thread."""
         with self._lock:
             stop_event = self._stop_event
         if stop_event is None:
@@ -162,6 +167,63 @@ class MonitorEngine:
         """Stop scheduling and cancel queued checks during application exit."""
         self.stop()
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def pause(self, now: datetime | None = None) -> None:
+        """Stop dispatching checks and scheduled backups; the scheduler loop keeps running."""
+        stamp = now or datetime.now()
+        with self._lock:
+            if self._paused:
+                return
+            self._paused = True
+            self._paused_at = stamp
+            self._pause_periods.append([stamp, None])
+            # Keep only the recent periods the daily report can still mention.
+            cutoff = stamp - timedelta(days=2)
+            self._pause_periods = [p for p in self._pause_periods if p[1] is None or p[1] >= cutoff]
+        self.logger.info("监控已暂停（%s 起）", stamp.strftime("%Y-%m-%d %H:%M"))
+
+    def resume(self, now: datetime | None = None) -> None:
+        """Resume checks; a backup skipped while paused runs at the next scheduler tick."""
+        stamp = now or datetime.now()
+        with self._lock:
+            if not self._paused:
+                return
+            self._paused = False
+            self._paused_at = None
+            if self._pause_periods and self._pause_periods[-1][1] is None:
+                self._pause_periods[-1][1] = stamp
+            self._next_run.clear()
+        self._wake_event.set()
+        self.logger.info("监控已恢复（%s）", stamp.strftime("%Y-%m-%d %H:%M"))
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    @property
+    def paused_at(self) -> datetime | None:
+        return self._paused_at
+
+    def paused_summary_for_date(self, day: date, now: datetime | None = None) -> str:
+        """Describe the pause periods overlapping ``day``, e.g. "02:00–09:00、13:10 起至今"."""
+        stamp = now or datetime.now()
+        day_start = datetime.combine(day, datetime.min.time())
+        day_end = day_start + timedelta(days=1)
+        with self._lock:
+            periods = [(p[0], p[1]) for p in self._pause_periods]
+        parts: list[str] = []
+        for start, end in periods:
+            if start is None:
+                continue
+            effective_end = end or stamp
+            if effective_end <= day_start or start >= day_end:
+                continue
+            begin = max(start, day_start).strftime("%H:%M")
+            if end is None:
+                parts.append(f"{begin} 起至今")
+            else:
+                parts.append(f"{begin}–{min(end, day_end).strftime('%H:%M')}")
+        return "、".join(parts)
 
     @property
     def is_running(self) -> bool:
@@ -183,7 +245,7 @@ class MonitorEngine:
         self._wake_event.set()
 
     def check_now(self, target_name: str | None = None, check_type: str | None = None) -> int:
-        """Queue matching immediate checks without blocking the Tkinter event loop.
+        """Queue matching immediate checks without blocking the calling (HTTP or tray) thread.
 
         A target already being checked is deliberately skipped. This prevents a
         repeated button click or a scheduled run from piling up duplicate HTTP
@@ -334,7 +396,7 @@ class MonitorEngine:
                 self._next_report_check = now + REPORT_CHECK_INTERVAL_SECONDS
                 self._check_daily_report_due()
                 self._check_config_backup_due()
-            if now >= resume_grace_until:
+            if now >= resume_grace_until and not self._paused:
                 with self._lock:
                     due_targets = []
                     for target in self.targets:
@@ -411,14 +473,16 @@ class MonitorEngine:
             try:
                 today = date.today()
                 latest = self.database.get_latest_inspection_run(on_date=today)
-                if latest is None or latest.get("status") in (None, "not_started"):
+                if not self._paused and (latest is None or latest.get("status") in (None, "not_started")):
                     self.check_websites_now()
             except Exception:
                 self.logger.exception("触发今日网页巡检失败，继续发送报告")
 
             snapshot = self.database.get_dashboard_snapshot(self.targets)
             first_failures = self.database.get_first_failures(date.today())
-            report = build_daily_report(snapshot, first_failures, settings, now=datetime.now())
+            claimed = self._report_claimed_at or datetime.now()
+            paused_note = self.paused_summary_for_date(claimed.date(), now=claimed)
+            report = build_daily_report(snapshot, first_failures, settings, now=datetime.now(), paused_note=paused_note)
             delivered = bool(self.alert_engine.notifier.send_markdown(report))
             if delivered:
                 # Credit the day the send was claimed for, not the day it
@@ -500,6 +564,9 @@ class MonitorEngine:
 
     def _check_config_backup_due(self, now: datetime | None = None) -> None:
         if not callable(self._config_backup_callback):
+            return
+        if self._paused:
+            # Leave the day unclaimed so the backup runs after a same-day resume.
             return
         settings = self.alert_engine.settings
         wall_now = now or datetime.now()
