@@ -26,13 +26,19 @@ select_python() {
     if [ -n "${PYTHON:-}" ]; then
         return
     fi
-    local manylinux_python=/opt/python/cp313-cp313/bin/python
+    local manylinux_python="${MANYLINUX_PYTHON:-/opt/python/cp313-cp313/bin/python}"
     if [ -x "${manylinux_python}" ]; then
         # manylinux_2_28 container: bootstrap uv with the static interpreter,
         # then build with uv's shared-libpython CPython 3.13.
+        # Run uv's own binary, never `python -m uv`: that wrapper exports
+        # UV_INTERNAL__PARENT_INTERPRETER, and `uv python find --managed-python`
+        # then answers with the static parent interpreter (release run 48454554839).
+        # --system: never pick up a virtualenv from the working directory either.
+        local uv
         "${manylinux_python}" -m pip install --quiet --user "uv>=0.8"
-        "${manylinux_python}" -m uv python install 3.13
-        PYTHON="$("${manylinux_python}" -m uv python find --managed-python 3.13)"
+        uv="$("${manylinux_python}" -c 'import os, uv; print(os.fsdecode(uv.find_uv_bin()))')"
+        "${uv}" python install 3.13
+        PYTHON="$("${uv}" python find --system --managed-python 3.13)"
     else
         PYTHON=python3
     fi
