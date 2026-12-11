@@ -60,6 +60,14 @@ def _fmt(version: tuple[int, ...]) -> str:
     return ".".join(str(part) for part in version)
 
 
+def _say(text: str, stream=None) -> None:
+    """print() that cannot fail on a console without CJK support (e.g. Windows cp1252 in CI):
+    characters the stream cannot encode are written as \\uXXXX escapes instead of raising."""
+    stream = stream or sys.stdout
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "backslashreplace").decode(encoding), file=stream)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fail a Linux build that needs a newer glibc than the targets have.")
     parser.add_argument("dist_dir", type=Path, help="PyInstaller onedir output, e.g. dist/NetworkMonitor")
@@ -68,16 +76,16 @@ def main(argv: list[str] | None = None) -> int:
     limit = tuple(int(part) for part in args.max_glibc.split("."))
     report = scan_dir(args.dist_dir)
     if not report:
-        print(f"未在 {args.dist_dir} 中找到引用 glibc 的 ELF 文件（目录错误或 objdump 不可用）。", file=sys.stderr)
+        _say(f"未在 {args.dist_dir} 中找到引用 glibc 的 ELF 文件（目录错误或 objdump 不可用）。", sys.stderr)
         return 2
     offenders = {path: version for path, version in report.items() if version > limit}
     highest = max(report.values())
     if offenders:
-        print(f"glibc 门槛检查失败：要求 <= {_fmt(limit)}，产物最高需要 {_fmt(highest)}。")
+        _say(f"glibc 门槛检查失败：要求 <= {_fmt(limit)}，产物最高需要 {_fmt(highest)}。")
         for path, version in sorted(offenders.items(), key=lambda item: item[1], reverse=True):
-            print(f"  GLIBC_{_fmt(version)}  {path}")
+            _say(f"  GLIBC_{_fmt(version)}  {path}")
         return 1
-    print(f"glibc 门槛检查通过：{len(report)} 个 ELF 文件最高需要 GLIBC_{_fmt(highest)}（门槛 {_fmt(limit)}）。")
+    _say(f"glibc 门槛检查通过：{len(report)} 个 ELF 文件最高需要 GLIBC_{_fmt(highest)}（门槛 {_fmt(limit)}）。")
     return 0
 
 
