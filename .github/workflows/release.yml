@@ -173,9 +173,18 @@ jobs:
     if: github.event_name == 'push' || inputs.dry_run == false
     runs-on: ubuntu-latest
     steps:
-      - name: Download all artifacts
+      # Only the platform packages: web-static (index.html + assets/) is a build input,
+      # and a directory in artifacts/ makes `gh release create artifacts/*` fail.
+      - name: Download Windows packages
         uses: actions/download-artifact@v4
         with:
+          pattern: windows-*
+          path: artifacts
+          merge-multiple: true
+      - name: Download Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
           path: artifacts
           merge-multiple: true
       - name: Create or update Release

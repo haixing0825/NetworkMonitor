@@ -160,6 +160,25 @@ class ReleaseConfigTests(unittest.TestCase):
         for job in test_jobs:
             self.assertIn("-r requirements-dev.txt", job, job.splitlines()[0])
 
+    def test_release_uploads_only_the_platform_packages(self) -> None:
+        # Release run 49193732488: downloading every artifact pulled in web-static
+        # (index.html + assets/), and `gh release create artifacts/*` failed on the directory.
+        import fnmatch
+
+        publish = self.wf[self.wf.index("  publish-release:"):]
+        steps = publish.split("uses: actions/download-artifact")[1:]
+        self.assertTrue(steps)
+        patterns = []
+        for step in steps:
+            block = step.split("\n      - ")[0]
+            match = re.search(r"pattern:\s*['\"]?([^'\"\n]+)", block)
+            self.assertIsNotNone(match, f"download step without a pattern downloads everything:\n{block}")
+            self.assertIn("merge-multiple: true", block)
+            patterns.append(match.group(1).strip())
+        produced = ["web-static", "windows-x64", "linux-amd64", "linux-arm64"]
+        downloaded = {name for name in produced for p in patterns if fnmatch.fnmatchcase(name, p)}
+        self.assertEqual(downloaded, {"windows-x64", "linux-amd64", "linux-arm64"})
+
     def test_manual_runs_are_dry_runs_unless_asked_to_publish(self) -> None:
         self.assertIn("dry_run:", self.wf)
         publish = self.wf[self.wf.index("  publish-release:"):]
