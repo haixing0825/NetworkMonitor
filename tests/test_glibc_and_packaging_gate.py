@@ -47,6 +47,27 @@ class GlibcScanTests(unittest.TestCase):
         with mock.patch.object(cg, "scan_dir", return_value={}):
             self.assertEqual(cg.main(["dist"]), 2)  # nothing scanned is a failure, not a pass
 
+    def test_cli_reports_on_a_console_that_cannot_encode_chinese(self) -> None:
+        # Release run 48454554839: Windows CI stdout is cp1252 and the Chinese report raised
+        # UnicodeEncodeError instead of returning the exit code.
+        import io
+        import sys
+        from unittest import mock
+
+        from scripts import check_glibc_floor as cg
+
+        out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        err = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            with mock.patch.object(cg, "scan_dir", return_value={cg.Path("a.so"): (2, 34)}):
+                self.assertEqual(cg.main(["dist", "--max-glibc", "2.28"]), 1)
+                self.assertEqual(cg.main(["dist", "--max-glibc", "2.34"]), 0)
+            with mock.patch.object(cg, "scan_dir", return_value={}):
+                self.assertEqual(cg.main(["dist"]), 2)
+            out.flush()
+            err.flush()
+            self.assertIn(b"GLIBC_2.34", out.buffer.getvalue())
+
 
 class WindowGateServerTests(unittest.TestCase):
     def test_gate_passes_when_a_client_does_the_full_cookie_flow(self) -> None:

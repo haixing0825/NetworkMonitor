@@ -184,6 +184,54 @@ class ReleaseConfigTests(unittest.TestCase):
         self.assertIn("uv python install", self.kylin)
         self.assertIn("--managed-python", self.kylin)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "bash build script")
+    def test_manylinux_build_picks_uvs_python_not_the_static_bootstrap_interpreter(self) -> None:
+        # Release run 48454554839: `python -m uv` exports UV_INTERNAL__PARENT_INTERPRETER, and
+        # `uv python find --managed-python` then returns that (static) parent interpreter.
+        # The fake uv reproduces that measured behaviour; the build must ask uv's own binary.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            log = t / "uv-args.log"
+            static, uv, managed = t / "python-static", t / "uv", t / "python-managed"
+            static.write_text(
+                "#!/bin/bash\n"
+                'case "$*" in\n'
+                '  "-m pip "*) exit 0 ;;\n'
+                f'  *find_uv_bin*) echo "{uv}" ;;\n'
+                f'  "-m uv "*) shift 2; UV_INTERNAL__PARENT_INTERPRETER="$0" exec "{uv}" "$@" ;;\n'
+                "  *Py_ENABLE_SHARED*) echo 0 ;;\n"
+                "  *) echo unexpected >&2; exit 9 ;;\n"
+                "esac\n")
+            uv.write_text(
+                "#!/bin/bash\n"
+                f'echo "$*" >> "{log}"\n'
+                'case "$*" in\n'
+                '  "python install"*) exit 0 ;;\n'
+                '  "python find"*)\n'
+                '    if [ -n "${UV_INTERNAL__PARENT_INTERPRETER:-}" ]; then echo "$UV_INTERNAL__PARENT_INTERPRETER";\n'
+                f'    else echo "{managed}"; fi ;;\n'
+                "esac\n")
+            # Reports a static libpython too, so the build stops at the libpython gate and names
+            # the interpreter it chose, before touching the frontend or creating a venv.
+            managed.write_text("#!/bin/sh\necho 0\n")
+            # A python3 that also stops at the gate: whatever the script falls back to, no real build runs.
+            (t / "python3").write_text("#!/bin/sh\necho 0\n")
+            for f in (static, uv, managed, t / "python3"):
+                f.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHON", "UV_INTERNAL__PARENT_INTERPRETER")}
+            proc = subprocess.run(["bash", str(ROOT / "scripts" / "build_kylin.sh"), "build"],
+                                  env={**env, "SKIP_TESTS": "1", "MANYLINUX_PYTHON": str(static), "PATH": f"{tmp}{os.pathsep}{env.get('PATH', '')}"},
+                                  cwd=tmp,
+                                  capture_output=True, text=True, timeout=60)
+            uv_calls = log.read_text() if log.exists() else ""
+        self.assertIn(f"错误：{managed} ", proc.stderr)
+        self.assertNotIn(str(static), proc.stderr)
+        self.assertNotIn("unexpected", proc.stderr)
+        find = [line for line in uv_calls.splitlines() if line.startswith("python find")]
+        self.assertEqual(len(find), 1, uv_calls)
+        self.assertIn("--managed-python", find[0])
+        self.assertIn("--system", find[0])  # never a virtualenv found from the working directory
+
     def test_linux_builds_run_inside_manylinux_2_28_for_both_architectures(self) -> None:
         self.assertIn("quay.io/pypa/manylinux_2_28_x86_64", self.wf)
         self.assertIn("quay.io/pypa/manylinux_2_28_aarch64", self.wf)
