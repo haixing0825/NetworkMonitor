@@ -1,12 +1,35 @@
 /** Same-origin JSON client. Every mutating request carries the CSRF guard header
- *  the local app requires (spec §5.4); GETs stay simple requests. */
+ *  the local app requires (spec §5.4); GETs stay simple requests. Every local
+ *  request also carries the session token the bootstrap page stored in
+ *  sessionStorage: unlike the session cookie, it is scoped to this port. */
 
 export const CSRF_HEADER = "X-NM-Requested-With";
+export const SESSION_HEADER = "X-NM-Session";
+const SESSION_QUERY = "nm_session";
+const SESSION_STORAGE_KEY = "nm_session";
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/** The local window's session token; empty on the LAN read-only page. */
+export function sessionToken(): string {
+  if (isReadonlyMode()) return "";
+  try {
+    return sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** For URLs no request header can reach: downloads, new tabs and EventSource. */
+export function withSession(url: string): string {
+  const token = sessionToken();
+  return token ? withQuery(url, { [SESSION_QUERY]: token }) : url;
+}
 
 export function buildRequestHeaders(method: string, hasJsonBody = false): Record<string, string> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (MUTATING.has(method.toUpperCase())) headers[CSRF_HEADER] = "1";
+  const token = sessionToken();
+  if (token) headers[SESSION_HEADER] = token;
   if (hasJsonBody) headers["Content-Type"] = "application/json";
   return headers;
 }
@@ -82,7 +105,7 @@ export const api = {
   delete: <T = unknown>(path: string) => request<T>("DELETE", path),
   upload: <T = unknown>(path: string, raw: BodyInit, query?: Query) => request<T>("POST", path, { raw, query }),
   /** Absolute same-origin URL for downloads (<a href> / window.open). */
-  url: (path: string, query?: Query) => withQuery(apiBase() + path, query),
+  url: (path: string, query?: Query) => withSession(withQuery(apiBase() + path, query)),
 };
 
 /** One path segment for a target/incident key. "/" is encoded too, so "/./" or "/../"

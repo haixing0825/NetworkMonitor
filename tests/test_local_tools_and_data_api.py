@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest import mock
 from fastapi.testclient import TestClient
 
+from tests._local_session import login
+
 
 class LocalToolsAndDataApiTests(unittest.TestCase):
     def test_lldp_apply_incident_review_oid_profiles_and_config_bundle_roundtrip(self) -> None:
@@ -33,7 +35,7 @@ class LocalToolsAndDataApiTests(unittest.TestCase):
             app = create_local_app(rt, auth, on_show_window=lambda: None)
             auth.issue_bootstrap_file(Path(tmp))
             client = TestClient(app, base_url="http://127.0.0.1:19300", client=("127.0.0.1", 50000))
-            client.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+            login(client, auth)
             hdrs = {"X-NM-Requested-With": "1", "Origin": "http://127.0.0.1:19300"}
 
             # LLDP 建议应用写入上游依赖
@@ -104,7 +106,7 @@ class ToolsDataHarness(unittest.TestCase):
         self.app = create_local_app(self.rt, auth, on_show_window=lambda: None, diag=self.diag)
         auth.issue_bootstrap_file(self.tmp)
         self.client = TestClient(self.app, base_url=f"http://127.0.0.1:{self.PORT}", client=("127.0.0.1", 50000))
-        self.client.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+        login(self.client, auth)
         self.hdrs = {"X-NM-Requested-With": "1", "Origin": f"http://127.0.0.1:{self.PORT}"}
 
     def post(self, path: str, body=None):

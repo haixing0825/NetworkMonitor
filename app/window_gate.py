@@ -6,7 +6,8 @@ proves on the target machine that:
 
 1. the window (pywebview, or the ``--app=`` browser fallback) opens
    ``bootstrap.html`` and the 200 same-origin hop lands on ``/`` with the
-   ``SameSite=Strict`` session cookie;
+   ``SameSite=Strict`` session cookie, with the port-scoped session token in
+   ``sessionStorage``;
 2. a write carrying ``X-NM-Requested-With: 1`` succeeds and one without it is
    refused by the CSRF guard;
 3. the session survives ``location.reload()`` (F5);
@@ -38,18 +39,20 @@ GATE_PAGE = """<!DOCTYPE html>
 <script>
 (async () => {
   const log = (m) => { document.getElementById("log").textContent += m + "\\n"; };
+  // The bootstrap page stored the port-scoped session token; it must survive F5 too.
+  const session = {"X-NM-Session": sessionStorage.getItem("nm_session") || ""};
   const write = (path, body, withHeader) => fetch(path, {
     method: "POST", credentials: "same-origin",
-    headers: Object.assign({"Content-Type": "application/json"}, withHeader ? {"X-NM-Requested-With": "1"} : {}),
+    headers: Object.assign({"Content-Type": "application/json"}, session, withHeader ? {"X-NM-Requested-With": "1"} : {}),
     body: JSON.stringify(body),
   });
   const report = (stage, ok, detail) => write("/api/local/gate/result",
     {stage: stage, ok: ok, detail: detail, ua: navigator.userAgent}, true);
   try {
-    const state = await fetch("/api/local/bootstrap-state", {credentials: "same-origin"});
+    const state = await fetch("/api/local/bootstrap-state", {credentials: "same-origin", headers: session});
     if (!state.ok) throw new Error("bootstrap-state HTTP " + state.status);
     if (!(await state.json()).version) throw new Error("bootstrap-state has no version");
-    log("会话 Cookie 有效");
+    log("会话 Cookie 与会话令牌有效");
     const refused = await write("/api/local/gate/probe", {}, false);
     if (refused.status !== 403) throw new Error("write without header got HTTP " + refused.status);
     const allowed = await write("/api/local/gate/probe", {}, true);

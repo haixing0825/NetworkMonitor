@@ -5,6 +5,8 @@ from pathlib import Path
 from unittest import mock
 from fastapi.testclient import TestClient
 
+from tests._local_session import login
+
 
 class LocalSettingsAndServersTests(unittest.TestCase):
     def test_settings_mask_preservation_c1_guard_channel_test_and_topology_save(self) -> None:
@@ -32,7 +34,7 @@ class LocalSettingsAndServersTests(unittest.TestCase):
             app = create_local_app(rt, auth, on_show_window=lambda: None)
             auth.issue_bootstrap_file(Path(tmp))
             client = TestClient(app, base_url="http://127.0.0.1:19200", client=("127.0.0.1", 50000))
-            client.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+            login(client, auth)
             hdrs = {"X-NM-Requested-With": "1", "Origin": "http://127.0.0.1:19200"}
 
             got = client.get("/api/local/settings").json()
@@ -84,7 +86,7 @@ class SettingsSystemRouteTests(unittest.TestCase):
         self.app = create_local_app(self.rt, auth, on_show_window=lambda: None)
         auth.issue_bootstrap_file(self.tmp)
         self.client = TestClient(self.app, base_url=f"http://127.0.0.1:{self.PORT}", client=("127.0.0.1", 50000))
-        self.client.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+        login(self.client, auth)
         self.hdrs = {"X-NM-Requested-With": "1", "Origin": f"http://127.0.0.1:{self.PORT}"}
 
     def put(self, **changes):

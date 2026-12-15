@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { api, isReadonlyMode } from "../api/client";
+import { api, isReadonlyMode, withSession } from "../api/client";
 import type { Snapshot, TargetRow } from "../types/monitor";
 
 export const POLL_INTERVAL_MS = 5000;
@@ -135,7 +135,7 @@ export const useMonitorStore = defineStore("monitor", {
 
     connectSse(): void {
       eventSource?.close();
-      const source = new EventSource("/api/local/events", { withCredentials: true });
+      const source = new EventSource(withSession("/api/local/events"), { withCredentials: true });
       eventSource = source;
       source.onopen = () => this.handleSseConnected();
       source.onerror = () => {

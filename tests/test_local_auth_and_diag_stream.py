@@ -40,6 +40,9 @@ class LocalAuthAndDiagTests(unittest.TestCase):
             self.assertEqual(res.status_code, 200)
             self.assertIn('location.replace("/")', res.text)
             self.assertEqual(local_client.post("/api/auth/bootstrap", data={"code": code}).status_code, 403)
+            from tests._local_session import page_token
+
+            local_client.headers["X-NM-Session"] = page_token(res.text)  # as the SPA does
 
             # 3) F5 连续刷新保持会话有效
             self.assertEqual(local_client.get("/api/local/ping-auth").status_code, 200)
@@ -62,6 +65,39 @@ class LocalAuthAndDiagTests(unittest.TestCase):
                 headers={"X-NM-Requested-With": "1", "Origin": "http://127.0.0.1:18765"},
             )
             self.assertEqual(ok_res.status_code, 200)
+
+    def test_a_leaked_session_cookie_alone_opens_nothing(self) -> None:
+        # Deferred minor #3: cookies are not port-scoped, so in --browser mode any other
+        # server on 127.0.0.1 the user visits receives nm_local_session. Requests must also
+        # carry the page's token, which lives in port-scoped sessionStorage.
+        from tests._local_session import page_token
+
+        from app.web.local_auth import LocalAuthManager
+
+        auth = LocalAuthManager(expected_port=18766)
+        app = FastAPI()
+        auth.mount_bootstrap_routes(app)
+
+        @app.get("/api/local/ping-auth", dependencies=[Depends(auth.verify_request)])
+        def read_ok() -> dict:
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            auth.issue_bootstrap_file(Path(tmp))
+            browser = TestClient(app, base_url="http://127.0.0.1:18766", client=("127.0.0.1", 50000))
+            res = browser.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+        token = page_token(res.text)
+        cookie = browser.cookies.get("nm_local_session")
+        self.assertTrue(cookie)
+        self.assertNotEqual(token, cookie)
+        self.assertIn("Cache-Control", res.headers)
+
+        self.assertEqual(browser.get("/api/local/ping-auth").status_code, 401)  # cookie only
+        self.assertEqual(browser.get("/api/local/ping-auth", headers={"X-NM-Session": "x" + token}).status_code, 401)
+        self.assertEqual(browser.get("/api/local/ping-auth", headers={"X-NM-Session": token}).status_code, 200)
+        self.assertEqual(browser.get(f"/api/local/ping-auth?nm_session={token}").status_code, 200)  # downloads, SSE
+        stranger = TestClient(app, base_url="http://127.0.0.1:18766", client=("127.0.0.1", 50001))
+        self.assertEqual(stranger.get("/api/local/ping-auth", headers={"X-NM-Session": token}).status_code, 401)
 
     def test_diag_manager_rejects_unsafe_host_and_caps_concurrency(self) -> None:
         # Review Focus #4

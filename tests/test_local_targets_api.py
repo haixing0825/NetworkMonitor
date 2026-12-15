@@ -5,6 +5,8 @@ from pathlib import Path
 from unittest import mock
 from fastapi.testclient import TestClient
 
+from tests._local_session import login
+
 
 class LocalTargetsApiTests(unittest.TestCase):
     def test_target_crud_duplicate_maintenance_mute_and_critical_ports(self) -> None:
@@ -27,7 +29,7 @@ class LocalTargetsApiTests(unittest.TestCase):
             app = create_local_app(rt, auth, on_show_window=lambda: None)
             auth.issue_bootstrap_file(Path(tmp))
             client = TestClient(app, base_url="http://127.0.0.1:19100", client=("127.0.0.1", 50000))
-            client.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+            login(client, auth)
             hdrs = {"X-NM-Requested-With": "1", "Origin": "http://127.0.0.1:19100"}
 
             # 新建目标
@@ -86,7 +88,7 @@ class LocalApiHarness(unittest.TestCase):
         self.app = create_local_app(self.rt, self.auth, on_show_window=self.shown)
         self.auth.issue_bootstrap_file(self.tmp)
         self.client = TestClient(self.app, base_url=f"http://127.0.0.1:{self.PORT}", client=("127.0.0.1", 50000))
-        self.client.post("/api/auth/bootstrap", data={"code": self.auth._peek_latest_code_for_test()})
+        login(self.client, self.auth)
         self.hdrs = {"X-NM-Requested-With": "1", "Origin": f"http://127.0.0.1:{self.PORT}"}
 
     def stored(self, name: str) -> dict:

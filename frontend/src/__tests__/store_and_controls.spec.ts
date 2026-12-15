@@ -4,7 +4,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import NmSegmented from "../components/ui/NmSegmented.vue";
 import NmSwitch from "../components/ui/NmSwitch.vue";
-import { ApiError, api, encodeKey, withQuery } from "../api/client";
+import { ApiError, api, buildRequestHeaders, encodeKey, withQuery } from "../api/client";
 import { useMonitorStore } from "../stores/monitor";
 import type { Snapshot } from "../types/monitor";
 
@@ -81,6 +81,29 @@ describe("monitor store", () => {
 });
 
 describe("api client", () => {
+  it("sends the port-scoped session token on requests, downloads and event streams", () => {
+    // Deferred minor #3: the session cookie also reaches other servers on 127.0.0.1, so
+    // every local request carries the token the bootstrap page kept in sessionStorage.
+    setActivePinia(createPinia());
+    const opened: string[] = [];
+    vi.stubGlobal("EventSource", class { constructor(url: string) { opened.push(url); } addEventListener() {} close() {} });
+    sessionStorage.setItem("nm_session", "tok-1");
+    try {
+      expect(buildRequestHeaders("GET")["X-NM-Session"]).toBe("tok-1");
+      expect(buildRequestHeaders("POST")["X-NM-Session"]).toBe("tok-1");
+      expect(api.url("/data/export-history.csv", { days: 7 })).toBe("/api/local/data/export-history.csv?days=7&nm_session=tok-1");
+      useMonitorStore().connectSse();
+      expect(opened).toEqual(["/api/local/events?nm_session=tok-1"]);
+      (window as { __NM_MODE__?: string }).__NM_MODE__ = "readonly";  // the LAN page has no such token
+      expect(buildRequestHeaders("GET")).not.toHaveProperty("X-NM-Session");
+      expect(api.url("/targets")).toBe("/api/targets");
+    } finally {
+      sessionStorage.removeItem("nm_session");
+      delete (window as { __NM_MODE__?: string }).__NM_MODE__;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("encodes a target key so URL normalisation cannot rewrite it", () => {
     // Deferred minor #6: "/./" and "/../" inside an HTTP target's URL were collapsed by fetch.
     for (const key of ["Web|https://intra.test/a/../b|http", "Web|https://intra.test/./x|http", "核心SW|10.0.0.1|snmp"]) {

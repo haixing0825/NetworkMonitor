@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref } from "vue";
-import { api } from "../../api/client";
+import { api, withSession } from "../../api/client";
 import { toastError } from "../../composables/toast";
 import NmButton from "../ui/NmButton.vue";
 
@@ -32,7 +32,7 @@ async function start(kind: "ping" | "traceroute"): Promise<void> {
     const res = await api.post<{ task_id: string }>("/tools/diag/start", { kind, host: props.host });
     taskId = res.task_id;
     running.value = kind;
-    source = new EventSource(`/api/local/tools/diag/${encodeURIComponent(taskId)}/stream`, { withCredentials: true });
+    source = new EventSource(withSession(`/api/local/tools/diag/${encodeURIComponent(taskId)}/stream`), { withCredentials: true });
     source.addEventListener("line", (event) => {
       try { append(String(JSON.parse((event as MessageEvent).data).text)); } catch { /* ignore malformed */ }
     });
