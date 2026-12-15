@@ -4,7 +4,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import NmSegmented from "../components/ui/NmSegmented.vue";
 import NmSwitch from "../components/ui/NmSwitch.vue";
-import { ApiError, api, withQuery } from "../api/client";
+import { ApiError, api, encodeKey, withQuery } from "../api/client";
 import { useMonitorStore } from "../stores/monitor";
 import type { Snapshot } from "../types/monitor";
 
@@ -81,6 +81,15 @@ describe("monitor store", () => {
 });
 
 describe("api client", () => {
+  it("encodes a target key so URL normalisation cannot rewrite it", () => {
+    // Deferred minor #6: "/./" and "/../" inside an HTTP target's URL were collapsed by fetch.
+    for (const key of ["Web|https://intra.test/a/../b|http", "Web|https://intra.test/./x|http", "核心SW|10.0.0.1|snmp"]) {
+      const path = new URL(`/api/local/targets/${encodeKey(key)}/detail`, "http://127.0.0.1:1").pathname;
+      expect(path.startsWith("/api/local/targets/") && path.endsWith("/detail")).toBe(true);
+      expect(decodeURIComponent(path.slice("/api/local/targets/".length, -"/detail".length))).toBe(key);
+    }
+  });
+
   afterEach(() => vi.restoreAllMocks());
 
   it("sends the CSRF header and JSON body on writes and surfaces FastAPI detail", async () => {

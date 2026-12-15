@@ -94,6 +94,15 @@ class LocalApiHarness(unittest.TestCase):
 
 
 class LocalTargetsDetailTests(LocalApiHarness):
+    def test_keys_with_fully_encoded_slashes_reach_their_target(self) -> None:
+        # Deferred minor #6: the UI now sends "/" in a target key as %2F (so "/../" in an
+        # HTTP URL cannot be normalised away); the {key:path} routes must still match it.
+        from urllib.parse import quote
+
+        key = quote("门户|https://portal.example.test/login|http", safe="")
+        self.assertNotIn("/", key)
+        self.assertEqual(self.client.get(f"/api/local/targets/{key}/detail?hours=6").status_code, 200)
+
     def test_routes_need_the_local_session(self) -> None:
         anon = TestClient(self.app, base_url=f"http://127.0.0.1:{self.PORT}", client=("127.0.0.1", 50001))
         self.assertEqual(anon.get("/api/local/targets").status_code, 401)

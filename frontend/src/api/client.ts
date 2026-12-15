@@ -85,6 +85,8 @@ export const api = {
   url: (path: string, query?: Query) => withQuery(apiBase() + path, query),
 };
 
+/** One path segment for a target/incident key. "/" is encoded too, so "/./" or "/../"
+ * inside an HTTP target's URL cannot be normalised away; {key:path} routes decode it. */
 export function encodeKey(key: string): string {
-  return key.split("/").map(encodeURIComponent).join("/");
+  return encodeURIComponent(key);
 }
