@@ -223,6 +223,19 @@ class DualWebServerManagerTests(unittest.TestCase):
         except httpx.HTTPError:
             return -1
 
+    def test_loopback_lan_dashboard_refuses_a_rebound_host_name(self) -> None:
+        # Deferred minor #4: bound to 127.0.0.1 without a password, a page on evil.example
+        # re-resolved to 127.0.0.1 (DNS rebinding) could read the whole inventory.
+        import httpx
+
+        port = self.free_port()
+        self.assertTrue(self.mgr.apply_lan_settings({"web_dashboard_enabled": True, "web_dashboard_host": "127.0.0.1",
+                                                     "web_dashboard_port": port, "web_dashboard_password": ""})[0])
+        url = f"http://127.0.0.1:{port}/api/targets"
+        self.assertEqual(httpx.get(url, headers={"Host": f"evil.example:{port}"}, timeout=3).status_code, 403)
+        for host in (f"127.0.0.1:{port}", f"localhost:{port}", "localhost"):
+            self.assertEqual(httpx.get(url, headers={"Host": host}, timeout=3).status_code, 200, host)
+
     def test_local_server_binds_an_ephemeral_loopback_port_with_matching_auth(self) -> None:
         port = self.mgr.start_local()
         self.assertGreater(port, 0)

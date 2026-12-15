@@ -18,12 +18,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from app.core.assets import collect_warranty_warnings
 from app.core.ops_reports import build_ops_report_data
 from app.core.topology import build_topology_graph
-from app.core.web_server import _render_dashboard_html, _render_login_html
+from app.core.web_server import _render_dashboard_html, _render_login_html, is_loopback_host
 from app.version import APP_AUTHOR, APP_VERSION
 from app.web.derived_state import annotate_rows
 from app.web.security_shared import (
@@ -86,10 +86,23 @@ def serve_static_asset(static_dir: Path, relative: str) -> FileResponse:
     return FileResponse(candidate)
 
 
+_LOOPBACK_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _host_name(host_header: str) -> str:
+    """``127.0.0.1:8765`` → ``127.0.0.1``; ``[::1]:8765`` → ``::1``."""
+    value = host_header.strip().lower()
+    if value.startswith("["):
+        return value[1:value.find("]")] if "]" in value else value
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
 def create_readonly_app(
     get_state: Callable[[], dict[str, Any]],
     password: str,
     static_dir: Path | None = None,
+    *,
+    bind_host: str | None = None,
 ) -> FastAPI:
     guard = PinSessionGuard(password)
     state_cache = _TimedCache(STATE_CACHE_SECONDS)
@@ -97,9 +110,16 @@ def create_readonly_app(
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.guard = guard
 
+    # Bound to loopback (where no password is required), only loopback names may be
+    # used: a rebound name (DNS rebinding) must not reach the inventory.
+    loopback_only = bind_host is not None and is_loopback_host(bind_host)
+
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Callable[[Request], Any]) -> Response:
-        response = await call_next(request)
+        if loopback_only and _host_name(request.headers.get("host", "")) not in _LOOPBACK_HOST_NAMES:
+            response: Response = PlainTextResponse("Host not allowed", status_code=403)
+        else:
+            response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
         response.headers.setdefault("Content-Security-Policy", content_security_policy())
