@@ -77,7 +77,7 @@ def run_web_desktop(launch_flags: dict[str, bool], *, runtime_dir: Path) -> int:
         return 0
     finally:
         runtime.broadcast({"type": "exit"})  # open windows switch to "后台已退出"
-        monitor.stop()
+        monitor.shutdown()  # also cancels queued checks, so the process exits promptly
         manager.stop_all()  # also tells the window process to close
         for supervisor in supervisor_box:
             supervisor.shutdown()

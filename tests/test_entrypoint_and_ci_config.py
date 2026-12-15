@@ -131,6 +131,24 @@ class WebDesktopDaemonTests(unittest.TestCase):
             shutil.rmtree(work, ignore_errors=True)
 
 
+class DaemonExitTests(unittest.TestCase):
+    def test_exit_cancels_queued_checks_not_just_scheduling(self) -> None:
+        # Deferred minor #1: monitor.stop() leaves queued checks running, so the process
+        # lingers after the single-instance lock is released; shutdown() cancels them.
+        from app import desktop_app
+
+        core = mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(desktop_app, "build_monitor_core", return_value=core), \
+                mock.patch.object(desktop_app, "DualWebServerManager") as manager_cls, \
+                mock.patch.object(desktop_app, "TrayIcon"), \
+                mock.patch.object(desktop_app, "remove_runtime_discovery"):
+            manager_cls.return_value.start_local.side_effect = RuntimeError("port in use")
+            with self.assertRaises(RuntimeError):
+                desktop_app.run_web_desktop({}, runtime_dir=Path(tmp))
+        core.monitor.shutdown.assert_called_once_with()
+
+
 class StartupViewTests(unittest.TestCase):
     def test_local_index_tells_the_spa_which_view_to_open(self) -> None:
         from app.web.local_app import inject_startup_view
