@@ -152,17 +152,26 @@ class LiveDiagManager:
                     return
                 yield item
         finally:
-            self.stop_task(task_id)
+            # Runs on the event loop: terminating can wait up to 4 s for a child that
+            # ignores SIGTERM, so free the slot now and kill the child off-loop.
+            task = self._detach(task_id)
+            if task is not None:
+                threading.Thread(target=self._terminate, args=(task.proc,),
+                                 name=f"diag-stop-{task_id}", daemon=True).start()
 
     def stop_task(self, task_id: str) -> bool:
-        with self._lock:
-            task = self._tasks.pop(task_id, None)
+        task = self._detach(task_id)
         if task is None:
             return False
-        if task.watchdog is not None:
-            task.watchdog.cancel()
         self._terminate(task.proc)
         return True
+
+    def _detach(self, task_id: str) -> _DiagTask | None:
+        with self._lock:
+            task = self._tasks.pop(task_id, None)
+        if task is not None and task.watchdog is not None:
+            task.watchdog.cancel()
+        return task
 
     @staticmethod
     def _terminate(proc: subprocess.Popen) -> None:

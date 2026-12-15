@@ -188,6 +188,53 @@ class LiveDiagManagerBehaviourTests(unittest.TestCase):
         self.assertIsNotNone(proc.wait(timeout=5))
         self.assertNotIn(task_id, mgr._tasks)
 
+    @unittest.skipIf(sys.platform == "win32", "terminate() is TerminateProcess on Windows: never slow")
+    def test_closing_a_stream_never_blocks_the_event_loop(self) -> None:
+        # Deferred minor #8: a child that ignores SIGTERM made stream_lines' cleanup wait
+        # terminate→2 s→kill on the event loop, freezing every other request meanwhile.
+        import asyncio
+
+        from app.web.diag_stream import LiveDiagManager
+
+        def stubborn(kind: str, host: str) -> list[str]:
+            code = ("import signal,sys,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "while True:\n print('reply from', sys.argv[1], flush=True); time.sleep(0.05)")
+            return [sys.executable, "-c", code, host]
+
+        mgr = LiveDiagManager(max_concurrent=2, command_builder=stubborn)
+        self.addCleanup(mgr.shutdown_all)
+        task_id = mgr.start_task("ping", "10.0.0.7")
+        proc = mgr._tasks[task_id].proc
+
+        async def run() -> float:
+            stream = mgr.stream_lines(task_id)
+            await stream.__anext__()
+            await stream.__anext__()  # SIGTERM is ignored from here on
+            gaps: list[float] = []
+            stop = asyncio.Event()
+
+            async def heartbeat() -> None:
+                loop = asyncio.get_running_loop()
+                last = loop.time()
+                while not stop.is_set():
+                    await asyncio.sleep(0.05)
+                    now = loop.time()
+                    gaps.append(now - last)
+                    last = now
+
+            beat = asyncio.create_task(heartbeat())
+            await asyncio.sleep(0.1)
+            await stream.aclose()
+            await asyncio.sleep(0.3)
+            stop.set()
+            await beat
+            return max(gaps)
+
+        worst_gap = asyncio.run(asyncio.wait_for(run(), timeout=15))
+        self.assertLess(worst_gap, 0.5)
+        self.assertNotIn(task_id, mgr._tasks)  # capacity is freed at once
+        self.assertIsNotNone(proc.wait(timeout=10))  # and the child is still killed
+
     def test_task_that_outlives_the_max_runtime_is_stopped(self) -> None:
         mgr = self._mgr(max_runtime_seconds=0.3)
         task_id = mgr.start_task("ping", "10.0.0.5")
