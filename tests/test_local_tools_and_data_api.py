@@ -287,6 +287,22 @@ class DataRouteTests(ToolsDataHarness):
         r = self.client.post("/api/local/data/config-bundle/import", files={"file": ("b.zip", huge, "application/zip")}, headers=self.hdrs)
         self.assertEqual(r.status_code, 413)
 
+    def test_preview_warns_before_a_redacted_bundle_clears_saved_secrets(self) -> None:
+        # Deferred minor #5: restoring a 脱敏导出 bundle silently wiped webhook/SNMP secrets.
+        settings = dict(self.rt.get_state_snapshot()["settings"])
+        settings["wechat_webhook"] = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=real"
+        self.rt.update_settings(settings)
+
+        redacted = self.client.get("/api/local/data/config-bundle.zip?redacted=true").content
+        warnings = " ".join(self._import(redacted, "?dry_run=true").json()["warnings"])
+        self.assertIn("企业微信", warnings)
+        self.assertIn("核心SW", warnings)  # its SNMP community would be cleared
+        self.assertNotIn("接入SW", warnings)  # had no secret to lose
+        self.assertEqual(self.rt.get_state_snapshot()["settings"]["wechat_webhook"], settings["wechat_webhook"])
+
+        full = self.client.get("/api/local/data/config-bundle.zip?redacted=false").content
+        self.assertEqual(self._import(full, "?dry_run=true").json()["warnings"], [])
+
     def test_imported_exposed_dashboard_without_password_is_switched_off(self) -> None:
         bundle = self._zip({
             "targets.json": "[]",
