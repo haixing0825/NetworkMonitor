@@ -11,7 +11,7 @@ class ProcEnvAndRuntimeTests(unittest.TestCase):
         from app.utils.proc_env import clean_subprocess_env, spawn_clean
 
         dirty = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/tmp/_MEI123", "LD_LIBRARY_PATH_ORIG": "/usr/lib"}
-        with mock.patch("sys.platform", "linux"):
+        with mock.patch("sys.platform", "linux"), mock.patch("sys.frozen", True, create=True):
             cleaned = clean_subprocess_env(dirty)
             self.assertEqual(cleaned["LD_LIBRARY_PATH"], "/usr/lib")
             cleaned_empty = clean_subprocess_env({"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/tmp/_MEI123"})
@@ -22,6 +22,19 @@ class ProcEnvAndRuntimeTests(unittest.TestCase):
                 self.assertTrue(kwargs["close_fds"])
                 self.assertEqual(kwargs["env"]["LD_LIBRARY_PATH"], "/usr/lib")
 
+    def test_running_from_source_keeps_the_developers_library_path(self) -> None:
+        # Deferred minor #7: only a PyInstaller build injects its own LD_LIBRARY_PATH;
+        # from source it is the developer's own setting and must reach child programs.
+        import sys
+
+        from app.utils.proc_env import clean_subprocess_env
+
+        env = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/opt/custom/lib"}
+        with mock.patch("sys.platform", "linux"):
+            if hasattr(sys, "frozen"):
+                self.skipTest("running inside a frozen build")
+            self.assertEqual(clean_subprocess_env(env)["LD_LIBRARY_PATH"], "/opt/custom/lib")
+
     def test_monitoring_ping_runs_with_the_system_library_path(self) -> None:
         # Final review: ping is the most frequently run external program; in the frozen
         # Linux build it must not load the bundle's libcrypto/libidn2/libcap.
@@ -30,6 +43,7 @@ class ProcEnvAndRuntimeTests(unittest.TestCase):
         frozen_env = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/tmp/_MEI123", "LD_LIBRARY_PATH_ORIG": "/usr/lib"}
         done = mock.Mock(returncode=0, stdout="rtt min/avg/max/mdev = 0.1/0.2/0.3/0.0 ms", stderr="")
         with mock.patch.dict("os.environ", frozen_env, clear=True), mock.patch("sys.platform", "linux"), \
+                mock.patch("sys.frozen", True, create=True), \
                 mock.patch("app.core.ping_check.platform.system", return_value="Linux"), \
                 mock.patch("app.core.ping_check.subprocess.run", return_value=done) as run_mock:
             self.assertEqual(ping_check.check("10.0.0.1")["status"], "up")

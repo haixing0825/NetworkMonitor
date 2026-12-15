@@ -5,7 +5,8 @@ libraries. A browser, SSH terminal, ``paplay`` or WebKit helper started with
 that environment can load the bundled ``libstdc++``/``libgio``/``libz`` instead
 of the system ones and crash. PyInstaller keeps the original value in
 ``LD_LIBRARY_PATH_ORIG``; every external program is started through
-:func:`spawn_clean`, which restores it.
+:func:`spawn_clean`, which restores it. Only a frozen build does this: from
+source, ``LD_LIBRARY_PATH`` is the developer's own setting and is passed on.
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ from typing import Any
 def clean_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return a copy of ``base_env`` (default ``os.environ``) safe for system programs."""
     env = dict(os.environ if base_env is None else base_env)
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") and getattr(sys, "frozen", False):
         original = env.pop("LD_LIBRARY_PATH_ORIG", None)
         if original:
             env["LD_LIBRARY_PATH"] = original
