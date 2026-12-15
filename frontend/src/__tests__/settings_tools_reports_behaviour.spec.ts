@@ -71,6 +71,21 @@ describe("SettingsView", () => {
     }
   });
 
+  it("quits the background program only after confirmation (works without a tray)", async () => {
+    mockApi(() => ({ ok: true, message: "网哨正在退出" }));
+    const wrapper = mount(SettingsView, { props: { initialSettings: {} }, attachTo: document.body });
+    await wrapper.find('[data-stab="about"]').trigger("click");
+    const posts = () => calls.filter((c) => c.method === "POST");
+    byText("退出网哨").click();
+    await flushPromises();
+    expect(posts()).toHaveLength(0);
+    expect(document.body.textContent).toContain("后台监控");
+    byText("确认退出").click();
+    await flushPromises();
+    expect(posts()).toMatchObject([{ method: "POST", url: "/api/local/system/quit" }]);
+    wrapper.unmount();
+  });
+
   it("sends the unsaved draft with a channel test", async () => {
     mockApi(() => ({ ok: true, message: "测试消息已发送" }));
     const wrapper = mount(SettingsView, { props: { initialSettings: { wechat_enabled: true, wechat_webhook: "" } } });

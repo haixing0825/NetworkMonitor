@@ -5,6 +5,8 @@ from pathlib import Path
 from unittest import mock
 from fastapi.testclient import TestClient
 
+from tests._local_session import login
+
 
 class LocalSettingsAndServersTests(unittest.TestCase):
     def test_settings_mask_preservation_c1_guard_channel_test_and_topology_save(self) -> None:
@@ -32,7 +34,7 @@ class LocalSettingsAndServersTests(unittest.TestCase):
             app = create_local_app(rt, auth, on_show_window=lambda: None)
             auth.issue_bootstrap_file(Path(tmp))
             client = TestClient(app, base_url="http://127.0.0.1:19200", client=("127.0.0.1", 50000))
-            client.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+            login(client, auth)
             hdrs = {"X-NM-Requested-With": "1", "Origin": "http://127.0.0.1:19200"}
 
             got = client.get("/api/local/settings").json()
@@ -84,7 +86,7 @@ class SettingsSystemRouteTests(unittest.TestCase):
         self.app = create_local_app(self.rt, auth, on_show_window=lambda: None)
         auth.issue_bootstrap_file(self.tmp)
         self.client = TestClient(self.app, base_url=f"http://127.0.0.1:{self.PORT}", client=("127.0.0.1", 50000))
-        self.client.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+        login(self.client, auth)
         self.hdrs = {"X-NM-Requested-With": "1", "Origin": f"http://127.0.0.1:{self.PORT}"}
 
     def put(self, **changes):
@@ -169,6 +171,14 @@ class SettingsSystemRouteTests(unittest.TestCase):
             self.assertEqual(self.client.post("/api/local/system/open-lan-dashboard", headers=self.hdrs).status_code, 200)
         launcher.open_url.assert_called_once_with("http://127.0.0.1:8800/")
 
+    def test_quit_from_the_ui_takes_the_tray_exit_path(self) -> None:
+        # Deferred minor #9: without a working tray the daemon had no way to be quit from the UI.
+        self.assertEqual(self.client.post("/api/local/system/quit").status_code, 403)  # CSRF guard
+        self.assertTrue(self.rt.event_queue.empty())
+        response = self.client.post("/api/local/system/quit", headers=self.hdrs)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.rt.event_queue.get_nowait(), {"event": "tray_exit"})
+
     def test_create_shortcut_only_for_the_packaged_program(self) -> None:
         self.assertEqual(self.client.post("/api/local/system/create-shortcut", headers=self.hdrs).status_code, 409)
         with mock.patch("app.web.routers.settings_system.sys") as fake_sys, \
@@ -214,6 +224,19 @@ class DualWebServerManagerTests(unittest.TestCase):
             return httpx.get(url, timeout=3).status_code
         except httpx.HTTPError:
             return -1
+
+    def test_loopback_lan_dashboard_refuses_a_rebound_host_name(self) -> None:
+        # Deferred minor #4: bound to 127.0.0.1 without a password, a page on evil.example
+        # re-resolved to 127.0.0.1 (DNS rebinding) could read the whole inventory.
+        import httpx
+
+        port = self.free_port()
+        self.assertTrue(self.mgr.apply_lan_settings({"web_dashboard_enabled": True, "web_dashboard_host": "127.0.0.1",
+                                                     "web_dashboard_port": port, "web_dashboard_password": ""})[0])
+        url = f"http://127.0.0.1:{port}/api/targets"
+        self.assertEqual(httpx.get(url, headers={"Host": f"evil.example:{port}"}, timeout=3).status_code, 403)
+        for host in (f"127.0.0.1:{port}", f"localhost:{port}", "localhost"):
+            self.assertEqual(httpx.get(url, headers={"Host": host}, timeout=3).status_code, 200, host)
 
     def test_local_server_binds_an_ephemeral_loopback_port_with_matching_auth(self) -> None:
         port = self.mgr.start_local()

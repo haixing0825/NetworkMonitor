@@ -89,6 +89,19 @@ class ReadonlyAppDetailTests(unittest.TestCase):
         self.assertEqual(client.get("/assets/..%2F..%2Fsecret.txt").status_code, 404)
         self.assertEqual(client.get("/assets/../../secret.txt").status_code, 404)
 
+    def test_loopback_binding_only_answers_loopback_host_names(self) -> None:
+        from app.web.readonly_app import create_readonly_app
+
+        state = FastApiReadonlyTests._state(None)  # type: ignore[arg-type]
+        app = create_readonly_app(lambda: state, password="", static_dir=self.static, bind_host="127.0.0.1")
+        for base, expected in (("http://evil.example:8765", 403), ("http://127.0.0.1:8765", 200),
+                               ("http://localhost:8765", 200), ("http://[::1]:8765", 200)):
+            client = TestClient(app, base_url=base, client=("127.0.0.1", 52001))
+            self.assertEqual(client.get("/api/health").status_code, expected, base)
+        # Bound to a LAN address the Host is whatever name the LAN uses; the password guards it.
+        lan = create_readonly_app(lambda: state, password="2468", static_dir=self.static, bind_host="0.0.0.0")
+        self.assertEqual(TestClient(lan, base_url="http://monitor.corp:8765").get("/api/health").status_code, 200)
+
     def test_logout_revokes_the_session(self) -> None:
         client = self._client()
         client.post("/login", data={"password": "2468"})

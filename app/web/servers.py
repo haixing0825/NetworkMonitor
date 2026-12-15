@@ -156,7 +156,8 @@ class DualWebServerManager:
                 self._lan_error = f"局域网只读大屏无法监听 {host}:{port}：{error}"
                 self._logger.error(self._lan_error)
                 return False, self._lan_error
-            app = create_readonly_app(self.runtime.build_legacy_web_state, password=password, static_dir=self._static_dir)
+            app = create_readonly_app(self.runtime.build_legacy_web_state, password=password,
+                                      static_dir=self._static_dir, bind_host=host)
             server = _ThreadedServer(app, sock, "nm-lan-http")
             if not server.start():
                 server.stop()

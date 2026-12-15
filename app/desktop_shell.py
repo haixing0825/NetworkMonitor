@@ -177,8 +177,12 @@ class WindowSupervisor:
         logger: logging.Logger,
         *,
         browser_mode: bool = False,
+        supersede_browser_windows: Callable[[], None] | None = None,
     ) -> None:
         self.runtime_dir = Path(runtime_dir)
+        # A page cannot raise its own window, so each 显示窗口 in browser mode opens a
+        # new --app= window; the open ones are told to close (or go inert) first.
+        self._supersede_browser_windows = supersede_browser_windows
         self._issue_bootstrap = issue_bootstrap
         self._focus_window = focus_window
         self._logger = logger
@@ -193,6 +197,8 @@ class WindowSupervisor:
     def open_or_focus(self) -> None:
         with self._lock:
             if self.browser_mode:
+                if self._supersede_browser_windows is not None:
+                    self._supersede_browser_windows()
                 open_in_system_browser_app(self._issue_bootstrap())
                 return
             if self._proc is not None and self._proc.poll() is None:
@@ -203,6 +209,7 @@ class WindowSupervisor:
                 proc = spawn_clean(build_ui_window_command(self.runtime_dir), cwd=str(Path(__file__).resolve().parents[1]))
             except OSError as error:
                 self._logger.warning("无法启动桌面窗口进程（%s），改用系统浏览器打开。", error)
+                self.browser_mode = True  # do not try the window process again
                 open_in_system_browser_app(bootstrap)
                 return
             self._proc = proc
@@ -228,6 +235,7 @@ class WindowSupervisor:
             # Still under the lock: a concurrent caller sees _proc None and stops.
             if code == EXIT_WEBVIEW_UNAVAILABLE:
                 self._logger.warning("当前系统没有可用的 WebView 组件，改用系统浏览器应用窗口打开界面。")
+                self.browser_mode = True  # later opens go straight to the browser window
                 open_in_system_browser_app(self._issue_bootstrap())
             elif code != 0:
                 self._logger.warning("桌面窗口进程异常退出（退出码 %s）。", code)

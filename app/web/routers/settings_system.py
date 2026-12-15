@@ -166,6 +166,12 @@ def build_settings_system_router(runtime: Any) -> APIRouter:
         runtime.save_topology_positions(positions)
         return {"saved": len(positions)}
 
+    @router.post("/system/quit")
+    def quit_daemon() -> dict[str, Any]:
+        # Same path as the tray's 退出, so the UI can still quit when no tray is available.
+        runtime.event_queue.put({"event": "tray_exit"})
+        return {"ok": True, "message": "网哨正在退出，后台监控将停止。"}
+
     @router.post("/system/create-shortcut")
     def create_shortcut() -> dict[str, Any]:
         if not getattr(sys, "frozen", False):

@@ -61,6 +61,7 @@ def run_web_desktop(launch_flags: dict[str, bool], *, runtime_dir: Path) -> int:
             lambda: local_app.state.window_events.broadcast("focus_window"),
             logger,
             browser_mode=launch_flags.get("browser_mode", False),
+            supersede_browser_windows=lambda: runtime.broadcast({"type": "window_superseded"}),
         ))
         write_runtime_discovery(runtime_dir, port, auth.wakeup_token)
         apply_lan(runtime.get_state_snapshot()["settings"])
@@ -77,7 +78,7 @@ def run_web_desktop(launch_flags: dict[str, bool], *, runtime_dir: Path) -> int:
         return 0
     finally:
         runtime.broadcast({"type": "exit"})  # open windows switch to "后台已退出"
-        monitor.stop()
+        monitor.shutdown()  # also cancels queued checks, so the process exits promptly
         manager.stop_all()  # also tells the window process to close
         for supervisor in supervisor_box:
             supervisor.shutdown()

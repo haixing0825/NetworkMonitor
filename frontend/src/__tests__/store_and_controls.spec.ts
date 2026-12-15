@@ -4,7 +4,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import NmSegmented from "../components/ui/NmSegmented.vue";
 import NmSwitch from "../components/ui/NmSwitch.vue";
-import { ApiError, api, withQuery } from "../api/client";
+import { ApiError, api, buildRequestHeaders, encodeKey, withQuery } from "../api/client";
 import { useMonitorStore } from "../stores/monitor";
 import type { Snapshot } from "../types/monitor";
 
@@ -25,6 +25,28 @@ describe("monitor store", () => {
     useMonitorStore().stop();
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it("goes inert and tries to close when a newer browser window supersedes it", () => {
+    // Deferred minor #2: each 显示窗口 in browser mode opens a new --app= window.
+    const listeners: Record<string, () => void> = {};
+    const closed = vi.fn();
+    vi.stubGlobal("EventSource", class {
+      addEventListener(name: string, fn: () => void) { listeners[name] = fn; }
+      close() { closed(); }
+    });
+    const closeWindow = vi.spyOn(window, "close").mockImplementation(() => undefined);
+    try {
+      const store = useMonitorStore();
+      store.connectSse();
+      listeners.window_superseded();
+      expect(store.superseded).toBe(true);
+      expect(store.isStaleView).toBe(true);
+      expect(closed).toHaveBeenCalled();
+      expect(closeWindow).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("stops polling and refetches once SSE reconnects", async () => {
@@ -81,6 +103,38 @@ describe("monitor store", () => {
 });
 
 describe("api client", () => {
+  it("sends the port-scoped session token on requests, downloads and event streams", () => {
+    // Deferred minor #3: the session cookie also reaches other servers on 127.0.0.1, so
+    // every local request carries the token the bootstrap page kept in sessionStorage.
+    setActivePinia(createPinia());
+    const opened: string[] = [];
+    vi.stubGlobal("EventSource", class { constructor(url: string) { opened.push(url); } addEventListener() {} close() {} });
+    sessionStorage.setItem("nm_session", "tok-1");
+    try {
+      expect(buildRequestHeaders("GET")["X-NM-Session"]).toBe("tok-1");
+      expect(buildRequestHeaders("POST")["X-NM-Session"]).toBe("tok-1");
+      expect(api.url("/data/export-history.csv", { days: 7 })).toBe("/api/local/data/export-history.csv?days=7&nm_session=tok-1");
+      useMonitorStore().connectSse();
+      expect(opened).toEqual(["/api/local/events?nm_session=tok-1"]);
+      (window as { __NM_MODE__?: string }).__NM_MODE__ = "readonly";  // the LAN page has no such token
+      expect(buildRequestHeaders("GET")).not.toHaveProperty("X-NM-Session");
+      expect(api.url("/targets")).toBe("/api/targets");
+    } finally {
+      sessionStorage.removeItem("nm_session");
+      delete (window as { __NM_MODE__?: string }).__NM_MODE__;
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("encodes a target key so URL normalisation cannot rewrite it", () => {
+    // Deferred minor #6: "/./" and "/../" inside an HTTP target's URL were collapsed by fetch.
+    for (const key of ["Web|https://intra.test/a/../b|http", "Web|https://intra.test/./x|http", "核心SW|10.0.0.1|snmp"]) {
+      const path = new URL(`/api/local/targets/${encodeKey(key)}/detail`, "http://127.0.0.1:1").pathname;
+      expect(path.startsWith("/api/local/targets/") && path.endsWith("/detail")).toBe(true);
+      expect(decodeURIComponent(path.slice("/api/local/targets/".length, -"/detail".length))).toBe(key);
+    }
+  });
+
   afterEach(() => vi.restoreAllMocks());
 
   it("sends the CSRF header and JSON body on writes and surfaces FastAPI detail", async () => {

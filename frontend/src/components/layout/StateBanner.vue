@@ -12,6 +12,7 @@ const readonly = isReadonlyMode();
 // One banner at a time, most severe first (spec §7.6).
 const banner = computed(() => {
   if (store.daemonExited) return { cls: "disconnected", text: "网哨后台已退出，此窗口不再更新。请从开始菜单或桌面快捷方式重新启动。", resume: false };
+  if (store.superseded) return { cls: "disconnected", text: "网哨已在新窗口中打开，此窗口不再更新，可以关闭。", resume: false };
   if (store.connectionLost) return { cls: "disconnected", text: "与本机后台的连接已中断，正在自动重连（期间每 5 秒刷新一次）。画面已置灰，请勿以此判断设备状态。", resume: false };
   if (store.paused) {
     const at = store.snapshot?.paused_at ? `已于 ${formatCheckTime(store.snapshot.paused_at)} ` : "";

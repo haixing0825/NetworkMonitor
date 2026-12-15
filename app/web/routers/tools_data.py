@@ -56,7 +56,13 @@ from app.core.ssh_credentials import load_ssh_credentials, save_ssh_credentials
 from app.core.target_schema import DEFAULT_GROUP, expand_ip_range, normalize_target
 from app.core.topology import apply_lldp_suggestions
 from app.core.web_server import is_loopback_host
-from app.utils.config import export_config_bundle, import_config_bundle, migrate_targets_list
+from app.utils.config import (
+    REDACTED_SETTING_KEYS,
+    REDACTED_TARGET_KEYS,
+    export_config_bundle,
+    import_config_bundle,
+    migrate_targets_list,
+)
 from app.utils.database import MonitorDatabase
 from app.utils.netutil import is_safe_host_argument
 from app.web.diag_stream import DiagCapacityError, LiveDiagManager
@@ -112,6 +118,45 @@ def _drain(results: "queue.Queue[dict[str, Any]]") -> list[dict[str, Any]]:
             return items
         if not item.get("done"):
             items.append(item)
+
+
+_SECRET_SETTING_LABELS = {
+    "wechat_webhook": "企业微信 Webhook",
+    "dingtalk_webhook": "钉钉 Webhook",
+    "dingtalk_secret": "钉钉加签密钥",
+    "feishu_webhook": "飞书 Webhook",
+    "feishu_secret": "飞书签名密钥",
+    "custom_webhook_url": "自定义 Webhook 地址",
+    "custom_webhook_headers": "自定义 Webhook Headers",
+    "web_dashboard_password": "局域网大屏访问密码",
+}
+
+
+def _secrets_cleared_by(
+    current_settings: dict[str, Any], current_targets: list[dict[str, Any]],
+    new_settings: dict[str, Any], new_targets: list[dict[str, Any]],
+) -> list[str]:
+    """Warnings for secrets set now that the bundle would blank (a 脱敏导出 bundle)."""
+    def filled(value: Any) -> bool:
+        return bool(str(value or "").strip())
+
+    settings_lost = [
+        _SECRET_SETTING_LABELS.get(key, key) for key in REDACTED_SETTING_KEYS
+        if filled(current_settings.get(key)) and not filled(new_settings.get(key))
+    ]
+    current_by_key = {MonitorDatabase.target_key(t): t for t in current_targets}
+    targets_lost = []
+    for target in new_targets:
+        old = current_by_key.get(MonitorDatabase.target_key(target))
+        if old is not None and any(filled(old.get(k)) and not filled(target.get(k)) for k in REDACTED_TARGET_KEYS):
+            targets_lost.append(str(target.get("name") or target.get("address") or ""))
+    warnings = []
+    if settings_lost:
+        warnings.append(f"配置包中没有{'、'.join(settings_lost)}（可能是脱敏导出），恢复后当前填写的这些密钥会被清空。")
+    if targets_lost:
+        shown = "、".join(targets_lost[:5]) + (f" 等 {len(targets_lost)} 个" if len(targets_lost) > 5 else "")
+        warnings.append(f"配置包中 {shown} 监控目标的 SNMP 团体名或 v3 密钥为空（可能是脱敏导出），恢复后会被清空。")
+    return warnings
 
 
 def _bad(message: str) -> HTTPException:
@@ -623,6 +668,8 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         except ValueError as error:
             raise _bad(f"配置包中的系统设置无效：{error}") from None
         normalized = [normalize_target(t) for t in migrate_targets_list(new_targets)]
+        snapshot = runtime.get_state_snapshot()
+        warnings += _secrets_cleared_by(snapshot["settings"], snapshot["targets"], new_settings, normalized)
         if not dry_run:
             with edit_lock:
                 runtime.save_targets_and_settings(normalized, new_settings)

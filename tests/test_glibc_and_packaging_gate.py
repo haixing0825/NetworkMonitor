@@ -90,10 +90,13 @@ class WindowGateServerTests(unittest.TestCase):
 
             def client_flow() -> None:
                 with httpx.Client(base_url=base, timeout=5) as c:
-                    c.post("/api/auth/bootstrap", data={"code": code})
+                    from tests._local_session import page_token
+
+                    token = page_token(c.post("/api/auth/bootstrap", data={"code": code}).text)
                     page = c.get("/").text
                     result["page_has_gate_script"] = "nm_gate_reloaded" in page
-                    hdrs = {"X-NM-Requested-With": "1", "Origin": base}
+                    result["page_sends_token"] = 'sessionStorage.getItem("nm_session")' in page
+                    hdrs = {"X-NM-Requested-With": "1", "Origin": base, "X-NM-Session": token}
                     for stage in ("first_load", "after_reload"):
                         c.post("/api/local/gate/result", json={"stage": stage, "ok": True, "detail": ""}, headers=hdrs)
 
@@ -103,6 +106,7 @@ class WindowGateServerTests(unittest.TestCase):
             code = window_gate.run_window_gate(timeout=20)
         self.assertEqual(code, 0)
         self.assertTrue(result["page_has_gate_script"])
+        self.assertTrue(result["page_sends_token"])
 
     def test_gate_fails_on_timeout_or_reported_error(self) -> None:
         from unittest import mock

@@ -12,7 +12,11 @@ Every ``/api/local/*`` request then passes :meth:`LocalAuthManager.verify_reques
 
 * socket peer must be ``127.0.0.1`` (no LAN or other-interface access);
 * ``Host`` must equal ``127.0.0.1:<port>`` (blocks DNS rebinding);
-* the session cookie must be valid;
+* the session cookie must be valid, and the request must also carry that
+  session's page token (``X-NM-Session`` header, or ``nm_session`` query for
+  downloads and event streams).  Cookies are not port-scoped, so in browser
+  mode another server on 127.0.0.1 could receive the cookie; the page token
+  lives in ``sessionStorage``, which is scoped to this origin's port;
 * writes (``POST/PUT/PATCH/DELETE``) also need ``X-NM-Requested-With: 1`` and
   ``Origin: http://127.0.0.1:<port>`` -- a foreign page cannot add a custom
   header to a cross-origin request without a CORS preflight we never grant.
@@ -39,6 +43,9 @@ MAX_BOOTSTRAP_BODY_BYTES = 4096
 LOOPBACK_IP = "127.0.0.1"
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 CSRF_HEADER = "X-NM-Requested-With"
+PAGE_TOKEN_HEADER = "X-NM-Session"
+PAGE_TOKEN_QUERY = "nm_session"
+PAGE_TOKEN_STORAGE_KEY = "nm_session"  # sessionStorage key used by the SPA
 
 
 class LocalAuthManager:
@@ -53,7 +60,7 @@ class LocalAuthManager:
         self._codes: dict[str, float] = {}  # code -> monotonic expiry
         self._latest_code = ""
         self._bootstrap_path: Path | None = None
-        self._sessions: set[str] = set()  # live for the daemon's lifetime
+        self._sessions: dict[str, str] = {}  # cookie -> page token, live for the daemon's lifetime
 
     # -- bootstrap ---------------------------------------------------------
     def issue_bootstrap_file(self, runtime_dir: Path) -> Path:
@@ -101,17 +108,19 @@ class LocalAuthManager:
                 pass
         return True
 
-    def _issue_session(self) -> str:
-        token = secrets.token_urlsafe(32)
+    def _issue_session(self) -> tuple[str, str]:
+        """A new (cookie, page token) pair."""
+        cookie, page_token = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with self._lock:
-            self._sessions.add(token)
-        return token
+            self._sessions[cookie] = page_token
+        return cookie, page_token
 
-    def has_session(self, token: str | None) -> bool:
-        if not token:
+    def has_session(self, token: str | None, page_token: str | None) -> bool:
+        if not token or not page_token:
             return False
         with self._lock:
-            return token in self._sessions
+            expected = self._sessions.get(token)
+        return expected is not None and hmac.compare_digest(expected.encode(), page_token.encode())
 
     def mount_bootstrap_routes(self, app: FastAPI) -> None:
         @app.post("/api/auth/bootstrap", response_model=None)
@@ -125,9 +134,11 @@ class LocalAuthManager:
             if not self._consume_code(str(form.get("code") or "")):
                 raise HTTPException(status_code=403, detail="forbidden")
             nonce = secrets.token_urlsafe(16)
+            cookie, page_token = self._issue_session()
             page = (
                 "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-                f"<script nonce=\"{nonce}\">window.location.replace(\"/\");</script>"
+                f"<script nonce=\"{nonce}\">sessionStorage.setItem(\"{PAGE_TOKEN_STORAGE_KEY}\", \"{page_token}\");"
+                "window.location.replace(\"/\");</script>"
                 "</head><body></body></html>"
             )
             response = HTMLResponse(page)
@@ -136,7 +147,7 @@ class LocalAuthManager:
             )
             response.headers["Cache-Control"] = "no-store"
             response.headers["Set-Cookie"] = (
-                f"{LOCAL_SESSION_COOKIE}={self._issue_session()}; HttpOnly; SameSite=Strict; Path=/"
+                f"{LOCAL_SESSION_COOKIE}={cookie}; HttpOnly; SameSite=Strict; Path=/"
             )
             return response
 
@@ -155,7 +166,8 @@ class LocalAuthManager:
     def verify_request(self, request: Request) -> None:
         """FastAPI dependency guarding every ``/api/local/*`` route."""
         self._require_loopback_peer_and_host(request)
-        if not self.has_session(request.cookies.get(LOCAL_SESSION_COOKIE)):
+        page_token = request.headers.get(PAGE_TOKEN_HEADER) or request.query_params.get(PAGE_TOKEN_QUERY)
+        if not self.has_session(request.cookies.get(LOCAL_SESSION_COOKIE), page_token):
             raise HTTPException(status_code=401, detail="unauthorized")
         if request.method.upper() in WRITE_METHODS:
             if request.headers.get(CSRF_HEADER) != "1":

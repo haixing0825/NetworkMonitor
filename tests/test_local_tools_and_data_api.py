@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest import mock
 from fastapi.testclient import TestClient
 
+from tests._local_session import login
+
 
 class LocalToolsAndDataApiTests(unittest.TestCase):
     def test_lldp_apply_incident_review_oid_profiles_and_config_bundle_roundtrip(self) -> None:
@@ -33,7 +35,7 @@ class LocalToolsAndDataApiTests(unittest.TestCase):
             app = create_local_app(rt, auth, on_show_window=lambda: None)
             auth.issue_bootstrap_file(Path(tmp))
             client = TestClient(app, base_url="http://127.0.0.1:19300", client=("127.0.0.1", 50000))
-            client.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+            login(client, auth)
             hdrs = {"X-NM-Requested-With": "1", "Origin": "http://127.0.0.1:19300"}
 
             # LLDP 建议应用写入上游依赖
@@ -104,7 +106,7 @@ class ToolsDataHarness(unittest.TestCase):
         self.app = create_local_app(self.rt, auth, on_show_window=lambda: None, diag=self.diag)
         auth.issue_bootstrap_file(self.tmp)
         self.client = TestClient(self.app, base_url=f"http://127.0.0.1:{self.PORT}", client=("127.0.0.1", 50000))
-        self.client.post("/api/auth/bootstrap", data={"code": auth._peek_latest_code_for_test()})
+        login(self.client, auth)
         self.hdrs = {"X-NM-Requested-With": "1", "Origin": f"http://127.0.0.1:{self.PORT}"}
 
     def post(self, path: str, body=None):
@@ -286,6 +288,22 @@ class DataRouteTests(ToolsDataHarness):
         huge = io.BytesIO(b"\0" * (21 * 1024 * 1024))
         r = self.client.post("/api/local/data/config-bundle/import", files={"file": ("b.zip", huge, "application/zip")}, headers=self.hdrs)
         self.assertEqual(r.status_code, 413)
+
+    def test_preview_warns_before_a_redacted_bundle_clears_saved_secrets(self) -> None:
+        # Deferred minor #5: restoring a 脱敏导出 bundle silently wiped webhook/SNMP secrets.
+        settings = dict(self.rt.get_state_snapshot()["settings"])
+        settings["wechat_webhook"] = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=real"
+        self.rt.update_settings(settings)
+
+        redacted = self.client.get("/api/local/data/config-bundle.zip?redacted=true").content
+        warnings = " ".join(self._import(redacted, "?dry_run=true").json()["warnings"])
+        self.assertIn("企业微信", warnings)
+        self.assertIn("核心SW", warnings)  # its SNMP community would be cleared
+        self.assertNotIn("接入SW", warnings)  # had no secret to lose
+        self.assertEqual(self.rt.get_state_snapshot()["settings"]["wechat_webhook"], settings["wechat_webhook"])
+
+        full = self.client.get("/api/local/data/config-bundle.zip?redacted=false").content
+        self.assertEqual(self._import(full, "?dry_run=true").json()["warnings"], [])
 
     def test_imported_exposed_dashboard_without_password_is_switched_off(self) -> None:
         bundle = self._zip({
