@@ -128,6 +128,33 @@ class DesktopShellDetailTests(unittest.TestCase):
                 browser.assert_called_once()
                 self.assertFalse(sup.is_window_alive())
 
+    def test_browser_windows_are_superseded_and_the_ui_process_is_not_respawned(self) -> None:
+        # Deferred minor #2: on Linux / --browser every 显示窗口 or second launch opened yet
+        # another --app= window, and each first spawned the exe again only to get exit 42.
+        from app.desktop_shell import EXIT_WEBVIEW_UNAVAILABLE, WindowSupervisor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            boot = Path(tmp) / "bootstrap.html"
+            boot.write_text("x", encoding="utf-8")
+            order: list[str] = []
+            supersede = mock.Mock(side_effect=lambda: order.append("supersede"))
+            no_webview = mock.Mock()
+            no_webview.poll.return_value = EXIT_WEBVIEW_UNAVAILABLE
+            with mock.patch("app.desktop_shell.open_in_system_browser_app",
+                            side_effect=lambda _boot: order.append("open")) as browser, \
+                    mock.patch("app.desktop_shell.spawn_clean", return_value=no_webview) as spawn, \
+                    mock.patch("threading.Thread"):
+                sup = WindowSupervisor(Path(tmp), lambda: boot, mock.Mock(), mock.Mock(),
+                                       supersede_browser_windows=supersede)
+                sup.open_or_focus()  # tries the WebView window first...
+                sup.handle_child_exit_if_needed()  # ...which reports exit 42 → first browser window
+                sup.open_or_focus()
+                sup.open_or_focus()
+            spawn.assert_called_once()  # the window process is not started again
+            self.assertEqual(browser.call_count, 3)
+            # Every later open first tells the open browser window(s) to step aside.
+            self.assertEqual(order, ["open", "supersede", "open", "supersede", "open"])
+
     def test_browser_app_prefers_a_chromium_app_window_then_the_default_opener(self) -> None:
         from app import desktop_shell
 

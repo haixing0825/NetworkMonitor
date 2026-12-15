@@ -149,6 +149,26 @@ class DaemonExitTests(unittest.TestCase):
         core.monitor.shutdown.assert_called_once_with()
 
 
+class DaemonBrowserWindowTests(unittest.TestCase):
+    def test_superseding_browser_windows_broadcasts_to_them(self) -> None:
+        from app import desktop_app
+
+        core = mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(desktop_app, "build_monitor_core", return_value=core), \
+                mock.patch.object(desktop_app, "DualWebServerManager"), \
+                mock.patch.object(desktop_app, "TrayIcon"), \
+                mock.patch.object(desktop_app, "WindowSupervisor") as supervisor_cls, \
+                mock.patch.object(desktop_app, "write_runtime_discovery", side_effect=RuntimeError("stop here")), \
+                mock.patch.object(desktop_app, "remove_runtime_discovery"):
+            with self.assertRaises(RuntimeError):
+                desktop_app.run_web_desktop({"browser_mode": True}, runtime_dir=Path(tmp))
+        supersede = supervisor_cls.call_args.kwargs["supersede_browser_windows"]
+        core.runtime.broadcast.reset_mock()
+        supersede()
+        core.runtime.broadcast.assert_called_once_with({"type": "window_superseded"})
+
+
 class StartupViewTests(unittest.TestCase):
     def test_local_index_tells_the_spa_which_view_to_open(self) -> None:
         from app.web.local_app import inject_startup_view

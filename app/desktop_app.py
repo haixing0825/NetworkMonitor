@@ -61,6 +61,7 @@ def run_web_desktop(launch_flags: dict[str, bool], *, runtime_dir: Path) -> int:
             lambda: local_app.state.window_events.broadcast("focus_window"),
             logger,
             browser_mode=launch_flags.get("browser_mode", False),
+            supersede_browser_windows=lambda: runtime.broadcast({"type": "window_superseded"}),
         ))
         write_runtime_discovery(runtime_dir, port, auth.wakeup_token)
         apply_lan(runtime.get_state_snapshot()["settings"])

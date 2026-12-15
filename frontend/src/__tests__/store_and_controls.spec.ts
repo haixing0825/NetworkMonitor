@@ -27,6 +27,28 @@ describe("monitor store", () => {
     vi.restoreAllMocks();
   });
 
+  it("goes inert and tries to close when a newer browser window supersedes it", () => {
+    // Deferred minor #2: each 显示窗口 in browser mode opens a new --app= window.
+    const listeners: Record<string, () => void> = {};
+    const closed = vi.fn();
+    vi.stubGlobal("EventSource", class {
+      addEventListener(name: string, fn: () => void) { listeners[name] = fn; }
+      close() { closed(); }
+    });
+    const closeWindow = vi.spyOn(window, "close").mockImplementation(() => undefined);
+    try {
+      const store = useMonitorStore();
+      store.connectSse();
+      listeners.window_superseded();
+      expect(store.superseded).toBe(true);
+      expect(store.isStaleView).toBe(true);
+      expect(closed).toHaveBeenCalled();
+      expect(closeWindow).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("stops polling and refetches once SSE reconnects", async () => {
     const store = useMonitorStore();
     const spy = vi.spyOn(store, "fetchSnapshotOnce").mockResolvedValue();

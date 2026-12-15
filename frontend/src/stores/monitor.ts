@@ -16,6 +16,8 @@ interface MonitorState {
   connectionLost: boolean;
   /** The daemon announced it is exiting; stop reconnecting. */
   daemonExited: boolean;
+  /** A newer browser window took over (browser mode); this one no longer updates. */
+  superseded: boolean;
   lastUpdatedAt: number | null;
   now: number;
 }
@@ -36,6 +38,7 @@ export const useMonitorStore = defineStore("monitor", {
     loadError: "",
     connectionLost: false,
     daemonExited: false,
+    superseded: false,
     lastUpdatedAt: null,
     now: Date.now(),
   }),
@@ -57,7 +60,7 @@ export const useMonitorStore = defineStore("monitor", {
     },
     /** Desaturate lists and NOC cards: paused, disconnected or stale. */
     isStaleView(): boolean {
-      return this.connectionLost || this.paused || this.dataExpired || this.daemonExited;
+      return this.connectionLost || this.paused || this.dataExpired || this.daemonExited || this.superseded;
     },
   },
 
@@ -161,6 +164,15 @@ export const useMonitorStore = defineStore("monitor", {
         this.daemonExited = true;
         source.close();
         this.stopPolling();
+      });
+      // Browser mode: a page cannot raise its own window, so 显示窗口 opens a new one
+      // and the older windows step aside. A browser may refuse window.close(); the
+      // window then stays, inert, with a banner saying it can be closed.
+      source.addEventListener("window_superseded", () => {
+        this.superseded = true;
+        source.close();
+        this.stopPolling();
+        window.close();
       });
     },
 
