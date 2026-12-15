@@ -4,6 +4,7 @@ import { api, ApiError } from "../api/client";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import NmButton from "../components/ui/NmButton.vue";
+import NmDialog from "../components/ui/NmDialog.vue";
 import NmSettingsGroup from "../components/ui/NmSettingsGroup.vue";
 import NmSettingsRow from "../components/ui/NmSettingsRow.vue";
 import NmSwitch from "../components/ui/NmSwitch.vue";
@@ -109,6 +110,13 @@ async function testChannel(channel: Channel): Promise<void> {
   } finally {
     testing.value = null;
   }
+}
+
+// Same as the tray's 退出; the only way out when the desktop has no system tray.
+const quitOpen = ref(false);
+async function quitDaemon(): Promise<void> {
+  quitOpen.value = false;
+  await systemAction("/system/quit", "网哨正在退出");
 }
 
 async function systemAction(path: string, fallback: string): Promise<void> {
@@ -274,6 +282,12 @@ const numberRows: Record<"policy" | "probe", { key: string; title: string; desc:
             <NmSettingsRow title="界面" description="本机 Web 工作台：后台进程负责检测与告警，关闭窗口不影响监控。" />
             <NmSettingsRow title="数据位置" description="配置、历史数据库与配置备份均保存在程序目录下的 config / data 文件夹，可在“数据与报告”页导出配置包。" />
           </NmSettingsGroup>
+          <NmSettingsGroup>
+            <NmSettingsRow title="退出网哨" description="停止后台监控与告警并关闭窗口，与托盘菜单的“退出”相同；系统没有托盘时可在这里退出。">
+              <NmButton size="sm" variant="danger" @click="quitOpen = true">退出网哨</NmButton>
+            </NmSettingsRow>
+          </NmSettingsGroup>
+          <NmDialog v-model:open="quitOpen" title="退出网哨？" description="退出后后台监控和告警都会停止，直到再次启动网哨。" confirm-text="确认退出" danger @confirm="quitDaemon" />
         </template>
       </div>
     </div>

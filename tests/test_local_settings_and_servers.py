@@ -169,6 +169,14 @@ class SettingsSystemRouteTests(unittest.TestCase):
             self.assertEqual(self.client.post("/api/local/system/open-lan-dashboard", headers=self.hdrs).status_code, 200)
         launcher.open_url.assert_called_once_with("http://127.0.0.1:8800/")
 
+    def test_quit_from_the_ui_takes_the_tray_exit_path(self) -> None:
+        # Deferred minor #9: without a working tray the daemon had no way to be quit from the UI.
+        self.assertEqual(self.client.post("/api/local/system/quit").status_code, 403)  # CSRF guard
+        self.assertTrue(self.rt.event_queue.empty())
+        response = self.client.post("/api/local/system/quit", headers=self.hdrs)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.rt.event_queue.get_nowait(), {"event": "tray_exit"})
+
     def test_create_shortcut_only_for_the_packaged_program(self) -> None:
         self.assertEqual(self.client.post("/api/local/system/create-shortcut", headers=self.hdrs).status_code, 409)
         with mock.patch("app.web.routers.settings_system.sys") as fake_sys, \
