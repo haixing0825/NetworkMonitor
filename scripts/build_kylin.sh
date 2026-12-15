@@ -19,7 +19,7 @@ STAGE="${1:-all}"
 APP_NAME="network-monitor"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
-APP_VERSION="4.1.0"
+APP_VERSION="4.1.1"
 APP_VERSION="${VER:-${APP_VERSION}}"   # CI passes the tag version
 
 select_python() {
