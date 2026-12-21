@@ -45,6 +45,7 @@ def normalize_target(raw: dict[str, Any]) -> dict[str, Any]:
     target.setdefault("interval", 60)
     target["alert_enabled"] = as_bool(target.get("alert_enabled", True))
     target["enabled"] = as_bool(target.get("enabled", True))
+    target["baseline"] = as_bool(target.get("baseline", False))
     target.setdefault("snmp_port", 161)
     target.setdefault("snmp_version", "v2c")
     target.setdefault("snmp_community", "public")

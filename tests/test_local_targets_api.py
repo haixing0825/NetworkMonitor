@@ -125,6 +125,25 @@ class LocalTargetsDetailTests(LocalApiHarness):
         self.assertEqual(saved["location"], "A01")
         self.assertEqual(self.cfg.load_targets()[0]["location"], "A01")
 
+    def test_baseline_flag_round_trips_through_create_update_duplicate_and_rows(self) -> None:
+        body = {"name": "网关", "address": "192.168.1.1", "check_type": "ping", "baseline": True}
+        res = self.client.post("/api/local/targets", json=body, headers=self.hdrs)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertIs(self.stored("网关")["baseline"], True)
+        rows = {r["name"]: r for r in self.client.get("/api/local/targets").json()}
+        self.assertIs(rows["网关"]["baseline"], True)
+        self.assertIs(rows["门户"]["baseline"], False)
+        key = rows["网关"]["key"]
+        res = self.client.post(f"/api/local/targets/{key}/duplicate", headers=self.hdrs)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertIs(res.json()["target"]["baseline"], True)
+        self.assertIs(self.stored("网关 - 副本")["baseline"], True)
+        rows["网关"]["baseline"] = False
+        res = self.client.put(f"/api/local/targets/{key}", json=rows["网关"], headers=self.hdrs)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertIs(self.stored("网关")["baseline"], False)
+        self.assertIs(next(t for t in self.cfg.load_targets() if t["name"] == "网关")["baseline"], False)
+
     def test_invalid_targets_are_refused_with_a_message(self) -> None:
         cases = [
             {"name": "", "address": "10.0.0.9", "check_type": "ping"},

@@ -28,6 +28,7 @@ WINDOW_SECONDS = 120
 # A check counts towards the global ratio only after this many unknowns in a row.
 GLOBAL_MIN_STREAK = 2
 GLOBAL_RULE = "unknown:global"
+BASELINE_RULE = "baseline:all"
 # An undelivered open notification is retried at most this often per event.
 NOTIFY_RETRY_SECONDS = 60
 # setting -> (default, minimum, maximum); the range matches the settings validator.
@@ -91,6 +92,10 @@ class PlatformEventEngine:
         self._names: dict[str, str] = {}
         self._enabled: frozenset[str] | None = None
         self._open: dict[str, _OpenEvent] = {}
+        # Latest status per check, and the enabled LAN baseline points (key -> name).
+        self._status: dict[str, str] = {}
+        self._baselines: dict[str, str] = {}
+        self._baselines_known = False
 
     def _setting(self, name: str) -> int:
         default, low, high = _SETTING_LIMITS[name]
@@ -104,9 +109,15 @@ class PlatformEventEngine:
         enabled = frozenset(keys)
         with self._lock:
             self._enabled = enabled
-            for state in (self._latest, self._streaks, self._names):
+            for state in (self._latest, self._streaks, self._names, self._status):
                 for key in [key for key in state if key not in enabled]:
                     del state[key]
+
+    def set_baselines(self, baselines: dict[str, str]) -> None:
+        """Declare the enabled LAN baseline points (check key -> name)."""
+        with self._lock:
+            self._baselines = dict(baselines)
+            self._baselines_known = True
 
     def restore(self, events: Iterable[PlatformEvent]) -> None:
         """Adopt events still open in the database so the same rule is not reopened."""
@@ -142,8 +153,16 @@ class PlatformEventEngine:
             return [event.snapshot() for event in self._open.values()]
 
     def holds_device_alert(self, target: dict[str, Any]) -> bool:
-        """Baseline rule (Task 10); no platform event holds device alerts yet."""
-        return False
+        """True while all baseline points are down and this non-baseline check is down."""
+        key = MonitorDatabase.target_key(target)
+        with self._lock:
+            if BASELINE_RULE not in self._open or target.get("baseline") or key in self._baselines:
+                return False
+            return self._status.get(key) == "down"
+
+    def _baselines_all_down(self) -> bool:
+        # An unknown or not-yet-seen baseline counts as neither up nor down: the rule stays off.
+        return len(self._baselines) >= 2 and all(self._status.get(key) == "down" for key in self._baselines)
 
     def observe(
         self, target: dict[str, Any], result: dict[str, Any],
@@ -156,6 +175,7 @@ class PlatformEventEngine:
         with self._lock:
             now = self._clock()
             self._names[key] = name
+            self._status[key] = str(result.get("status", ""))
             self._latest[key] = kind
             streak = self._streaks.get(key, 0) + 1 if kind else 0
             self._streaks[key] = streak
@@ -184,6 +204,13 @@ class PlatformEventEngine:
                         event.last_attempt = now
                         self._open[event.rule_key] = event
                         opened.append(event.snapshot())
+            if BASELINE_RULE not in self._open and self._baselines_all_down():
+                event = _OpenEvent(
+                    BASELINE_RULE, f"全部内网基准点异常：{len(self._baselines)} 个基准点无响应", dict(self._baselines),
+                )
+                event.last_attempt = now
+                self._open[BASELINE_RULE] = event
+                opened.append(event.snapshot())
             return opened, closed
 
     # ------------------------------------------------------------------ rules (called with the lock held)
@@ -221,6 +248,10 @@ class PlatformEventEngine:
         return _OpenEvent(GLOBAL_RULE, f"{percent}% 的检查项无法采集", {key: self._names[key] for key in counted})
 
     def _is_over(self, event: _OpenEvent) -> bool:
+        if event.rule_key == BASELINE_RULE:
+            if not self._baselines_known:
+                return False  # restored before the target list was loaded
+            return not self._baselines_all_down()
         if event.rule_key == GLOBAL_RULE:
             enabled = self._enabled or frozenset()
             if event.restored and any(key not in self._latest for key in enabled):

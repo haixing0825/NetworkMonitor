@@ -197,10 +197,14 @@ class AlertEngine:
         """Sync target definitions so parent-dependency suppression stays current."""
         with self._lock:
             self._targets_by_name = {str(t.get("name", "")): t.copy() for t in targets if t.get("name")}
-        self.platform_events.set_enabled_checks(
-            MonitorDatabase.target_key(t) for t in targets
+        enabled = [
+            t for t in targets
             if t.get("enabled", True) and all(field in t for field in ("name", "address", "check_type"))
-        )
+        ]
+        self.platform_events.set_enabled_checks(MonitorDatabase.target_key(t) for t in enabled)
+        self.platform_events.set_baselines({
+            MonitorDatabase.target_key(t): str(t["name"]) for t in enabled if t.get("baseline")
+        })
 
     def _restore_platform_events(self) -> None:
         if self._state_store is None:
@@ -335,6 +339,10 @@ class AlertEngine:
             if down_ancestor:
                 self.logger.info("目标 %s 因上游 %s 故障，已抑制重复告警", t_name, down_ancestor)
                 return None
+
+        if self.platform_events.holds_device_alert(target):
+            self.logger.info("目标 %s 因全部内网基准点异常，已暂缓告警", t_name)
+            return None
 
         if is_target_muted(target):
             return None

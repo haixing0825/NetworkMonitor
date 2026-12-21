@@ -188,6 +188,74 @@ class AlertEnginePlatformEventTests(unittest.TestCase):
             items.append(events.get_nowait())
         return items
 
+    def _baseline_setup(self) -> tuple[AlertEngine, _Recorder, FakeClock, dict, dict, dict]:
+        b1 = {**_target("B1", "ping", "192.168.1.1"), "baseline": True}
+        b2 = {**_target("B2", "ping", "192.168.1.2"), "baseline": True}
+        dev = _target("D", "ping", "10.0.0.50")
+        engine, notifier, _, clock = self._engine([b1, b2, dev])
+        return engine, notifier, clock, b1, b2, dev
+
+    def test_all_baselines_down_holds_device_alerts_and_opens_one_event(self) -> None:
+        engine, notifier, clock, b1, b2, dev = self._baseline_setup()
+        with self.assertLogs(_LOG, "INFO") as logs:
+            _LOG.setLevel(logging.INFO)
+            for _ in range(3):
+                engine.process(b1, _res("timeout"))
+                engine.process(b2, _res("timeout"))
+                self.assertIsNone(engine.process(dev, _res("timeout")))
+        self.assertTrue(any("目标 D 因全部内网基准点异常，已暂缓告警" in line for line in logs.output))
+        events = engine.platform_events.open_events()
+        self.assertEqual([e.rule_key for e in events], ["baseline:all"])
+        self.assertEqual(events[0].title, "全部内网基准点异常：2 个基准点无响应")
+        self.assertEqual(events[0].affected, ("B1", "B2"))
+        self.assertTrue(all("10.0.0.50" not in m for m in notifier.messages))
+        self.assertTrue(notifier.messages[0].startswith("【平台事件】"))
+        # B1 recovers: the event closes and D alerts again after 3 timeouts.
+        engine.process(b1, _res("ok"))
+        self.assertEqual(engine.platform_events.open_events(), [])
+        actions = [engine.process(dev, _res("timeout")) for _ in range(3)]
+        self.assertEqual(actions, [None, None, "alert"])
+
+    def test_single_baseline_down_suppresses_nothing(self) -> None:
+        engine, notifier, clock, b1, b2, dev = self._baseline_setup()
+        engine.process(b2, _res("ok"))
+        engine.process(b1, _res("timeout"))
+        actions = [engine.process(dev, _res("timeout")) for _ in range(3)]
+        self.assertEqual(actions, [None, None, "alert"])
+        self.assertEqual(engine.platform_events.open_events(), [])
+
+    def test_one_configured_baseline_never_activates_rule(self) -> None:
+        b1 = {**_target("B1", "ping", "192.168.1.1"), "baseline": True}
+        dev = _target("D", "ping", "10.0.0.50")
+        engine, _, _, _ = self._engine([b1, dev])
+        engine.process(b1, _res("timeout"))
+        actions = [engine.process(dev, _res("timeout")) for _ in range(3)]
+        self.assertEqual(actions, [None, None, "alert"])
+        self.assertEqual(engine.platform_events.open_events(), [])
+
+    def test_baseline_unknown_does_not_count_as_down(self) -> None:
+        engine, _, _, b1, b2, dev = self._baseline_setup()
+        engine.process(b1, _res("dns_fail"))
+        engine.process(b2, _res("dns_fail"))
+        actions = [engine.process(dev, _res("timeout")) for _ in range(3)]
+        self.assertEqual(actions, [None, None, "alert"])
+        self.assertEqual(engine.platform_events.open_events(), [])
+
+    def test_disabled_baseline_is_ignored(self) -> None:
+        engine, _, _, b1, b2, dev = self._baseline_setup()
+        engine.update_targets_topology([b1, {**b2, "enabled": False}, dev])
+        engine.process(b1, _res("timeout"))
+        engine.process(b2, _res("timeout"))
+        self.assertEqual(engine.platform_events.open_events(), [])
+
+    def test_baseline_targets_themselves_are_never_held(self) -> None:
+        engine, _, _, b1, b2, dev = self._baseline_setup()
+        actions = []
+        for _ in range(3):
+            actions.append(engine.process(b1, _res("timeout")))
+            engine.process(b2, _res("timeout"))
+        self.assertEqual(actions, [None, None, "alert"])
+
     def test_dns_outage_two_minutes_yields_one_event_and_ip_still_alerts(self) -> None:
         domains = [_target(name) for name in ("Web1", "Web2", "Web3")]
         ip_target = _target("Core", "ping", "10.0.0.1")

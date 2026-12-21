@@ -67,6 +67,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         enabled = bool(target.get("enabled", True))
         out = mask_target_secrets(target)
         out["key"] = target_key(target)
+        out["baseline"] = bool(target.get("baseline", False))
         out["muted"] = is_target_muted(target)
         live = live or {}
         out["status"] = str(live.get("status") or ("unknown" if enabled else "disabled"))
