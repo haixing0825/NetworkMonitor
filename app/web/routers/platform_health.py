@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter
 
 from app.core.result_kinds import KIND_LABELS
-from app.utils.upgrade_guard import list_verified_backups
+from app.utils.upgrade_guard import pick_restore_backup
 
 RECENT_EVENT_LIMIT = 20
 UNKNOWN_CHECK_LIMIT = 100
@@ -27,10 +27,9 @@ def _disk(runtime: Any) -> dict[str, Any]:
 
 
 def _latest_backup(runtime: Any) -> dict[str, Any] | None:
-    backups = list_verified_backups(runtime.config.root)
-    if not backups:
+    latest = pick_restore_backup(runtime.config.root)  # the same backup a restore would use
+    if latest is None:
         return None
-    latest = backups[0]
     return {
         "path": str(latest["path"]), "created_at": latest.get("created_at"), "app_version": latest.get("app_version"),
     }

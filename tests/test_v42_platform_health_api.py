@@ -128,6 +128,28 @@ class PlatformHealthApiTests(unittest.TestCase):
         self.assertEqual(body["latest_backup"]["app_version"], "4.1.1")
         self.assertEqual([e["title"] for e in body["platform_events"]["recent"]], ["旧事件"])
 
+    def test_latest_backup_is_the_one_restore_would_use(self) -> None:
+        from app.utils import upgrade_guard
+        from app.utils.database import SCHEMA_VERSION
+        self._login()
+        backups = self.root / "data" / "backups"
+        for stamp, schema in (("20260101-000000", SCHEMA_VERSION - 1), ("20260201-000000", SCHEMA_VERSION)):
+            directory = backups / f"{upgrade_guard._BACKUP_PREFIX}{stamp}"
+            directory.mkdir(parents=True)
+            (directory / "manifest.json").write_text(json.dumps(
+                {"app_version": stamp, "created_at": stamp, "schema_version": schema, "files": {}}), encoding="utf-8")
+        body = self.client.get("/api/local/platform-health").json()
+        self.assertEqual(body["latest_backup"]["app_version"], "20260101-000000")
+        self.assertEqual(Path(body["latest_backup"]["path"]), upgrade_guard._pick_backup(self.root, None))
+
+    def test_unreadable_backups_directory_does_not_break_the_page(self) -> None:
+        self._login()
+        (self.root / "data" / "backups").mkdir(parents=True, exist_ok=True)
+        with mock.patch("pathlib.Path.iterdir", side_effect=PermissionError("denied")):
+            response = self.client.get("/api/local/platform-health")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["latest_backup"])
+
     def test_last_success_ignores_dns_failures_and_old_rows(self) -> None:
         self._login()
         self._save(0, "up", "ok", datetime.now() - timedelta(minutes=10))

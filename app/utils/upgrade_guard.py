@@ -543,7 +543,12 @@ def list_verified_backups(root: Path) -> list[dict]:
     found: list[dict] = []
     if not backups.is_dir():
         return found
-    for directory in backups.iterdir():
+    try:
+        directories = list(backups.iterdir())
+    except OSError as exc:
+        _logger.warning("无法读取备份目录 %s：%s", backups, exc)
+        return found
+    for directory in directories:
         if not directory.is_dir() or not directory.name.startswith(_BACKUP_PREFIX) \
                 or directory.name.endswith(".partial"):
             continue
@@ -623,15 +628,25 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
             temp.unlink(missing_ok=True)
 
 
-def _pick_backup(root: Path, directory: str | None) -> Path | None:
-    if directory:
-        return Path(directory).resolve()
+def pick_restore_backup(root: Path) -> dict | None:
+    """The backup ``--restore-pre-upgrade`` uses by default (Ruling R11), as a manifest item.
+
+    The newest backup whose database predates SCHEMA_VERSION; failing that, the newest one.
+    The health page names the same backup as 最近可用备份.
+    """
     backups = list_verified_backups(root)
     for item in backups:
         schema = item.get("schema_version")
-        if isinstance(schema, int) and schema < SCHEMA_VERSION:
-            return item["path"]
-    return backups[0]["path"] if backups else None
+        if isinstance(schema, int) and not isinstance(schema, bool) and schema < SCHEMA_VERSION:
+            return item
+    return backups[0] if backups else None
+
+
+def _pick_backup(root: Path, directory: str | None) -> Path | None:
+    if directory:
+        return Path(directory).resolve()
+    item = pick_restore_backup(root)
+    return item["path"] if item else None
 
 
 RESTORE_TITLE = "网哨数据恢复"

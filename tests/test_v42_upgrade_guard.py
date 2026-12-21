@@ -367,6 +367,13 @@ class VerifiedBackupTests(unittest.TestCase):
         self.assertTrue(other.exists())
         self.assertTrue((d / "manifest.json").is_file())
 
+    def test_list_verified_backups_unreadable_directory_is_empty_and_logged(self):
+        (self.root / "data" / "backups").mkdir(parents=True)
+        with mock.patch("pathlib.Path.iterdir", side_effect=PermissionError("denied")), \
+                self.assertLogs("network_monitor.upgrade", "WARNING") as logs:
+            self.assertEqual(list_verified_backups(self.root), [])
+        self.assertIn("denied", logs.output[0])
+
     def test_list_verified_backups_orders_same_second_by_name(self):
         backups = self.root / "data" / "backups"
         for name in ("pre-upgrade-4.2.0-a", "pre-upgrade-4.2.0-c", "pre-upgrade-4.2.0-b"):
