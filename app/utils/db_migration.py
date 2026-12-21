@@ -18,6 +18,7 @@ from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked, replace_wi
 # Tests only: called with "backed_up" (by upgrade_guard), "copied", "migrated", "verified" and "swapped".
 FAULT_HOOK: Callable[[str], None] | None = None
 
+MMAP_BYTES = 256 * 1024 * 1024
 _FAILURE_HINT = "已保留升级前的数据库，程序未做修改。可重新启动重试，或按回退指南恢复。"
 _logger = logging.getLogger("network_monitor.upgrade")
 
@@ -53,8 +54,9 @@ def _remove_copy(copy_path: Path) -> None:
         copy_path.with_name(copy_path.name + suffix).unlink(missing_ok=True)
 
 
-def _verify(source: sqlite3.Connection, copy: sqlite3.Connection) -> None:
-    expected = table_counts(source)
+def _verify(before: dict[str, int], source: sqlite3.Connection, copy: sqlite3.Connection) -> None:
+    """Row counts against the source's (counted once, before the copy), then the one full integrity pass."""
+    expected = dict(before)
     if "app_state" in expected:
         keys = {str(row[0]) for row in source.execute("SELECT key FROM app_state")}
         expected["app_state"] = len(keys | schema_state().keys())
@@ -90,6 +92,7 @@ def migrate_database_via_copy(db_path: Path) -> None:
         # mode=rw: never create an empty database where the old one is expected.
         source = sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=5.0)
         source.execute("PRAGMA busy_timeout = 5000")
+        source.execute(f"PRAGMA mmap_size = {MMAP_BYTES}")
         busy = source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
         if busy:
             raise sqlite3.OperationalError("数据库正被其他程序占用，无法完成检查点")
@@ -101,6 +104,8 @@ def migrate_database_via_copy(db_path: Path) -> None:
         _logger.info("开始迁移数据库：v%d → v%d，%d 张表共 %d 行", from_version, SCHEMA_VERSION, len(before), total)
 
         copy = sqlite3.connect(copy_path)
+        # quick_check walks b-trees in key order (random I/O); mmap makes it far cheaper.
+        copy.execute(f"PRAGMA mmap_size = {MMAP_BYTES}")
         source.backup(copy)
         # Rollback journal on the copy keeps all of its content inside the one file
         # that gets renamed; MonitorDatabase switches it back to WAL on open.
@@ -110,7 +115,7 @@ def migrate_database_via_copy(db_path: Path) -> None:
         apply_schema(copy)
         _fault("migrated")
 
-        _verify(source, copy)
+        _verify(before, source, copy)
         _fault("verified")
 
         # Windows cannot replace a file that still has an open handle.

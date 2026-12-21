@@ -225,6 +225,40 @@ class MigrateViaCopyTests(unittest.TestCase):
         self.assertEqual(len(MonitorDatabase(self.db).export_rows()), 1000)
         self.assertIsNone(ensure_upgrade_safe(self.root))
 
+    def test_one_integrity_pass_and_one_source_count_per_upgrade(self):
+        connections: list[str] = []
+        statements: list[tuple[int, str]] = []
+        real_connect = sqlite3.connect
+
+        def tracing_connect(*args, **kwargs):
+            con = real_connect(*args, **kwargs)
+            index = len(connections)
+            connections.append(str(args[0]))
+            con.set_trace_callback(lambda sql, i=index: statements.append((i, sql.lower())))
+            return con
+
+        source_counts: list[str] = []
+        real_counts = db_migration.table_counts
+
+        def counting(con):
+            path = con.execute("PRAGMA database_list").fetchone()[2]
+            if not path.endswith(MIGRATING_SUFFIX):
+                source_counts.append(path)
+            return real_counts(con)
+
+        with mock.patch("app.utils.db_migration.sqlite3.connect", side_effect=tracing_connect), \
+                mock.patch.object(db_migration, "table_counts", side_effect=counting):
+            ensure_upgrade_safe(self.root)
+
+        quick = [i for i, sql in statements if "quick_check" in sql]
+        self.assertEqual(len(quick), 1, statements)
+        self.assertTrue(connections[quick[0]].endswith(MIGRATING_SUFFIX))
+        self.assertFalse([sql for _, sql in statements if "integrity_check" in sql])
+        self.assertEqual(len(source_counts), 1)
+        self.assertTrue([sql for i, sql in statements if i == quick[0] and "mmap_size" in sql])
+        self.assertEqual(_user_version(self.db), 4)
+        self._assert_original_counts()
+
     def test_fault_hook_defaults_to_none(self):
         self.assertIsNone(db_migration.FAULT_HOOK)
 
