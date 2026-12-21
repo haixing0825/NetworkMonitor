@@ -61,7 +61,11 @@ def _read_config_version(settings: Path) -> int | None:
 def _read_db_version(db: Path) -> int | None:
     if not db.is_file():
         return None
-    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    # Without a WAL file there is no WAL content to read; immutable=1 keeps sqlite from
+    # creating -wal/-shm side files. With a WAL present, mode=ro is needed to see its content.
+    wal = db.with_name(db.name + "-wal")
+    mode = "mode=ro" if wal.exists() else "immutable=1"
+    con = sqlite3.connect(db.resolve().as_uri() + "?" + mode, uri=True)
     try:
         has_tables = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
         if not has_tables:

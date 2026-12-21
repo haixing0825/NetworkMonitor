@@ -164,6 +164,44 @@ class InspectUpgradeTests(unittest.TestCase):
                 inspect_upgrade(self.root)
         self.assertIn("目录不可写", cm.exception.reason)
 
+    def _snap_names(self):
+        out = {}
+        for f in sorted((self.root / "data").rglob("*")):
+            st = os.stat(f)
+            out[f.name] = (st.st_mtime_ns, st.st_size)
+        return out
+
+    def test_wal_mode_db_closed_creates_no_side_files(self):
+        self._config(CONFIG_VERSION - 1)
+        con = sqlite3.connect(self.root / "data" / "monitor.db")
+        try:
+            con.execute("PRAGMA journal_mode=wal")
+            con.execute("CREATE TABLE check_history (id INTEGER PRIMARY KEY)")
+            con.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+            con.commit()
+        finally:
+            con.close()
+        before = self._snap_names()
+        p = inspect_upgrade(self.root)
+        self.assertEqual(p.db_from, SCHEMA_VERSION - 1)
+        self.assertEqual(before, self._snap_names())
+
+    def test_live_wal_db_read_correctly_without_new_files(self):
+        self._config(CONFIG_VERSION - 1)
+        con = sqlite3.connect(self.root / "data" / "monitor.db")
+        try:
+            con.execute("PRAGMA journal_mode=wal")
+            con.execute("CREATE TABLE check_history (id INTEGER PRIMARY KEY)")
+            con.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+            con.commit()
+            names = {f.name for f in (self.root / "data").iterdir()}
+            self.assertIn("monitor.db-wal", names)
+            p = inspect_upgrade(self.root)
+            self.assertEqual(p.db_from, SCHEMA_VERSION - 1)
+            self.assertEqual(names, {f.name for f in (self.root / "data").iterdir()})
+        finally:
+            con.close()
+
     def test_inspect_does_not_modify_files(self):
         self._config(CONFIG_VERSION - 1)
         self._db(SCHEMA_VERSION - 1, pad=5000)
