@@ -159,6 +159,24 @@ class MigrateViaCopyTests(unittest.TestCase):
         self.assertEqual(_sha256(self.db), sha)
         self.assertEqual(self._migrating_files(), [])
 
+    def test_count_mismatch_blocks_and_keeps_old_db(self):
+        sha = _sha256(self.db)
+        real_apply = db_migration.apply_schema
+
+        def apply_and_lose_a_row(con):
+            real_apply(con)
+            con.execute("DELETE FROM check_history WHERE id = (SELECT MAX(id) FROM check_history)")
+            con.commit()
+
+        with mock.patch.object(db_migration, "apply_schema", side_effect=apply_and_lose_a_row):
+            with self.assertRaises(UpgradeBlocked) as cm:
+                migrate_database_via_copy(self.db)
+        self.assertEqual(cm.exception.reason, "数据库升级失败：表 check_history 行数不一致：原库 1000 行，副本 999 行")
+        self.assertEqual(cm.exception.hint, FAILURE_HINT)
+        self.assertEqual(_sha256(self.db), sha)
+        self.assertEqual(_user_version(self.db), 3)
+        self.assertEqual(self._migrating_files(), [])
+
     def test_uncheckpointed_wal_rows_are_migrated(self):
         # v4.1.1 killed mid-run leaves committed rows only in monitor.db-wal.
         code = (
