@@ -14,7 +14,13 @@ import sqlite3
 
 from app.utils.config import CONFIG_VERSION
 from app.utils.database import SCHEMA_VERSION
-from app.utils.upgrade_guard import UpgradeBlocked, inspect_upgrade
+from app.utils.upgrade_guard import (
+    UpgradeBlocked,
+    create_verified_backup,
+    ensure_upgrade_safe,
+    inspect_upgrade,
+    list_verified_backups,
+)
 
 
 class FatalNoticeTests(unittest.TestCase):
@@ -221,3 +227,126 @@ class InspectUpgradeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VerifiedBackupTests(unittest.TestCase):
+    def setUp(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, base, True)
+        self.root = Path(base) / "数据 目录"
+        (self.root / "config").mkdir(parents=True)
+        (self.root / "data").mkdir()
+        (self.root / "config" / "settings.json").write_text(
+            json.dumps({"config_version": CONFIG_VERSION - 1}), encoding="utf-8")
+        (self.root / "config" / "targets.json").write_text("[]", encoding="utf-8")
+        self.db = self.root / "data" / "monitor.db"
+
+    def _db(self, version, wal=False):
+        con = sqlite3.connect(self.db)
+        if wal:
+            con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE check_history (id INTEGER PRIMARY KEY, blob TEXT)")
+        con.execute("INSERT INTO check_history (blob) VALUES ('row1')")
+        con.execute(f"PRAGMA user_version = {int(version)}")
+        con.commit()
+        return con
+
+    def _backups(self):
+        return list((self.root / "data" / "backups").glob("pre-upgrade-*")) \
+            if (self.root / "data" / "backups").exists() else []
+
+    def test_backup_is_verified_and_manifested(self):
+        self._db(SCHEMA_VERSION - 1).close()
+        d = create_verified_backup(self.root, inspect_upgrade(self.root), app_version="4.2.0-dev")
+        self.assertTrue(d.name.startswith("pre-upgrade-4.2.0-dev-"))
+        m = json.loads((d / "manifest.json").read_text("utf-8"))
+        self.assertEqual(m["schema_version"], SCHEMA_VERSION - 1)
+        self.assertEqual(m["config_version"], CONFIG_VERSION - 1)
+        self.assertEqual(m["app_version"], "4.2.0-dev")
+        self.assertEqual(m["previous_app_version"], "4.1.1")
+        self.assertIn("monitor.db", m["files"])
+        self.assertIn("config/settings.json", m["files"])
+        self.assertEqual(len(m["files"]["monitor.db"]["sha256"]), 64)
+        con = sqlite3.connect(d / "monitor.db")
+        try:
+            self.assertEqual(con.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION - 1)
+        finally:
+            con.close()
+        self.assertEqual([p.name for p in d.parent.glob("*.partial")], [])
+
+    def test_backup_captures_wal_content_and_previous_version(self):
+        con = self._db(SCHEMA_VERSION - 1, wal=True)
+        con.execute("CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
+        con.execute("INSERT INTO app_state VALUES ('last_app_version', '4.0.9', 'x')")
+        con.commit()
+        try:
+            self.assertTrue((self.root / "data" / "monitor.db-wal").exists())
+            d = create_verified_backup(self.root, inspect_upgrade(self.root), app_version="4.2.0-dev")
+        finally:
+            con.close()
+        self.assertEqual(json.loads((d / "manifest.json").read_text("utf-8"))["previous_app_version"], "4.0.9")
+        bak = sqlite3.connect(d / "monitor.db")
+        try:
+            self.assertEqual(bak.execute("SELECT blob FROM check_history").fetchone()[0], "row1")
+        finally:
+            bak.close()
+
+    def test_backup_failure_leaves_no_partial_directory(self):
+        self._db(SCHEMA_VERSION - 1).close()
+        plan = inspect_upgrade(self.root)
+        real_connect = sqlite3.connect
+
+        class FailingBackup(sqlite3.Connection):
+            def backup(self, *args, **kwargs):
+                raise sqlite3.OperationalError("boom")
+
+        def fake_connect(*args, **kwargs):
+            return real_connect(*args, factory=FailingBackup, **kwargs)
+
+        with mock.patch("app.utils.upgrade_guard.sqlite3.connect", side_effect=fake_connect):
+            with self.assertRaises(UpgradeBlocked) as cm:
+                create_verified_backup(self.root, plan, app_version="4.2.0-dev")
+        self.assertTrue(cm.exception.reason.startswith("升级前备份失败"))
+        self.assertEqual(list((self.root / "data" / "backups").glob("pre-upgrade-*")), [])
+
+    def test_json_copy_failure_leaves_no_partial_directory(self):
+        self._db(SCHEMA_VERSION - 1).close()
+        plan = inspect_upgrade(self.root)
+        with mock.patch("app.utils.upgrade_guard.shutil.copy2", side_effect=OSError("disk full")):
+            with self.assertRaises(UpgradeBlocked) as cm:
+                create_verified_backup(self.root, plan, app_version="4.2.0-dev")
+        self.assertTrue(cm.exception.reason.startswith("升级前备份失败"))
+        self.assertEqual(self._backups(), [])
+
+    def test_corrupt_json_fails_verification(self):
+        self._db(SCHEMA_VERSION - 1).close()
+        (self.root / "config" / "targets.json").write_text("{not json", encoding="utf-8")
+        with self.assertRaises(UpgradeBlocked) as cm:
+            create_verified_backup(self.root, inspect_upgrade(self.root), app_version="4.2.0-dev")
+        self.assertTrue(cm.exception.reason.startswith("升级前备份失败"))
+        self.assertEqual(self._backups(), [])
+
+    def test_ensure_upgrade_safe_is_noop_on_current_data(self):
+        (self.root / "config" / "settings.json").write_text(
+            json.dumps({"config_version": CONFIG_VERSION}), encoding="utf-8")
+        self._db(SCHEMA_VERSION).close()
+        self.assertIsNone(ensure_upgrade_safe(self.root))
+        self.assertEqual(self._backups(), [])
+
+    def test_ensure_upgrade_safe_backs_up_old_data(self):
+        self._db(SCHEMA_VERSION - 1).close()
+        d = ensure_upgrade_safe(self.root)
+        self.assertIsNotNone(d)
+        self.assertTrue((d / "manifest.json").is_file())
+
+    def test_list_verified_backups_skips_partial_and_bad_manifest(self):
+        self._db(SCHEMA_VERSION - 1).close()
+        d = ensure_upgrade_safe(self.root)
+        backups = self.root / "data" / "backups"
+        (backups / "pre-upgrade-x-1.partial").mkdir()
+        (backups / "pre-upgrade-bad-1").mkdir()
+        (backups / "pre-upgrade-bad-1" / "manifest.json").write_text("{", encoding="utf-8")
+        items = list_verified_backups(self.root)
+        self.assertEqual([i["path"] for i in items], [d])
+        self.assertIn("files", items[0])

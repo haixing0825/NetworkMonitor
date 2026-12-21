@@ -112,11 +112,18 @@ class OfflineMigrationTests(unittest.TestCase):
             conn.commit()
             conn.close()
 
+            from app.utils.upgrade_guard import ensure_upgrade_safe
+
+            backup_dir = ensure_upgrade_safe(Path(tmp))
+            self.assertIsNotNone(backup_dir)
+
             db = MonitorDatabase(db_path)
             self.assertEqual(db.get_schema_version(), SCHEMA_VERSION)
             self.assertEqual(len(db.export_rows()), 1)
-            backups = list((db_path.parent / "backups").glob("monitor.db.pre-v*.bak"))
+            backups = list((db_path.parent / "backups").glob("pre-upgrade-*"))
             self.assertEqual(len(backups), 1)
+            self.assertTrue((backups[0] / "manifest.json").is_file())
+            self.assertTrue((backups[0] / "monitor.db").is_file())
 
     def test_export_config_bundle_redacts_all_webhook_and_snmp_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

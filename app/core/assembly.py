@@ -16,6 +16,7 @@ from app.integrations.notifiers import MultiChannelNotifier
 from app.utils.config import ConfigManager
 from app.utils.database import MonitorDatabase
 from app.utils.logger import setup_logging
+from app.utils.upgrade_guard import ensure_upgrade_safe
 
 
 @dataclass
@@ -34,6 +35,7 @@ class MonitorCore:
 def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     """Load config, open the database and wire engine + runtime (nothing is started)."""
     config = config or ConfigManager()
+    ensure_upgrade_safe(config.root)
     config.ensure_files()
     set_custom_profiles(load_custom_profiles(config.custom_oid_profiles_path))
     settings = config.load_settings()

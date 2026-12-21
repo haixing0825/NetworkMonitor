@@ -184,8 +184,8 @@ class ConfigManager:
         if not self.settings_path.exists():
             self.save_settings(deepcopy(DEFAULT_SETTINGS))
 
-    def _backup_before_migration(self, from_ver: int, to_ver: int) -> Path | None:
-        """Snapshot existing config files into config/backups/ before an in-place upgrade."""
+    def _backup_before_migration(self, from_ver: int, to_ver: int) -> Path:
+        """Snapshot existing config files into config/backups/ before an in-place upgrade; fail closed."""
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         backup_dir = self.config_dir / "backups" / f"pre-migrate-v{from_ver}-to-v{to_ver}-{stamp}"
         try:
@@ -194,8 +194,12 @@ class ConfigManager:
                 if candidate.exists():
                     shutil.copy2(candidate, backup_dir / candidate.name)
             return backup_dir
-        except OSError:
-            return None
+        except OSError as exc:
+            from app.utils.upgrade_guard import UpgradeBlocked  # lazy: upgrade_guard imports this module
+
+            raise UpgradeBlocked(
+                f"升级前备份失败：{exc}", "原配置与数据未做任何修改。请检查磁盘与权限后重新启动。"
+            ) from exc
 
     def load_targets(self) -> list[dict[str, Any]]:
         self.ensure_files()

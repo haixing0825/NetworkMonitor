@@ -30,7 +30,6 @@ def _mkdir_failing_for_backups(self: Path, *args, **kwargs):
 
 
 class ReproducedGapTests(unittest.TestCase):
-    @unittest.expectedFailure
     def test_g1_config_backup_failure_blocks_migration(self) -> None:
         from app.utils.upgrade_guard import UpgradeBlocked
 
@@ -42,12 +41,13 @@ class ReproducedGapTests(unittest.TestCase):
             before = settings_path.read_bytes()
 
             with patch.object(Path, "mkdir", autospec=True, side_effect=_mkdir_failing_for_backups):
-                with self.assertRaises(UpgradeBlocked):
+                with self.assertRaises(UpgradeBlocked) as cm:
                     ConfigManager(root).load_settings()
 
+            self.assertTrue(cm.exception.reason.startswith("升级前备份失败"))
             self.assertEqual(settings_path.read_bytes(), before)
+            self.assertEqual(list(root.rglob("pre-upgrade-*")), [])
 
-    @unittest.expectedFailure
     def test_g1_db_backup_failure_blocks_migration(self) -> None:
         from app.utils.upgrade_guard import UpgradeBlocked, ensure_upgrade_safe
 
@@ -76,8 +76,11 @@ class ReproducedGapTests(unittest.TestCase):
             conn.close()
 
             with patch.object(Path, "mkdir", autospec=True, side_effect=_mkdir_failing_for_backups):
-                with self.assertRaises(UpgradeBlocked):
+                with self.assertRaises(UpgradeBlocked) as cm:
                     ensure_upgrade_safe(root)
+
+            self.assertTrue(cm.exception.reason.startswith("升级前备份失败"))
+            self.assertEqual(list(root.rglob("pre-upgrade-*")), [])
 
             check = sqlite3.connect(db_path)
             try:

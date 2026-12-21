@@ -1,16 +1,20 @@
 """Upgrade safety guard: blocks startup when an existing install cannot be upgraded safely."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import shutil
 import sqlite3
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from app.utils.config import CONFIG_VERSION
 from app.utils.database import SCHEMA_VERSION
+from app.version import APP_VERSION
 
 SPACE_FACTOR = 2.2
 
@@ -137,3 +141,134 @@ def inspect_upgrade(root: Path) -> UpgradePlan:
             )
 
     return UpgradePlan(config_from, db_from, needs_upgrade, required, free)
+
+
+DEFAULT_PREVIOUS_APP_VERSION = "4.1.1"
+_BACKUP_PREFIX = "pre-upgrade-"
+_BACKUP_HINT = "原配置与数据未做任何修改。请检查磁盘与权限后重新启动。"
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_previous_app_version(db_copy: Path) -> str:
+    try:
+        con = sqlite3.connect(db_copy)
+        try:
+            row = con.execute("SELECT value FROM app_state WHERE key='last_app_version'").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return DEFAULT_PREVIOUS_APP_VERSION
+    return str(row[0]) if row and row[0] else DEFAULT_PREVIOUS_APP_VERSION
+
+
+def _write_backup(root: Path, plan: UpgradePlan, partial: Path, app_version: str) -> None:
+    config_src = root / "config"
+    db_src = root / "data" / "monitor.db"
+    partial.mkdir(parents=True)
+
+    if config_src.is_dir():
+        (partial / "config").mkdir()
+        for source in sorted(config_src.glob("*.json")):
+            shutil.copy2(source, partial / "config" / source.name)
+
+    previous = DEFAULT_PREVIOUS_APP_VERSION
+    if plan.db_from is not None and db_src.is_file():
+        dest = partial / "monitor.db"
+        src_con = sqlite3.connect(db_src)
+        try:
+            dst_con = sqlite3.connect(dest)
+            try:
+                src_con.backup(dst_con)
+            finally:
+                dst_con.close()
+        finally:
+            src_con.close()
+        check = sqlite3.connect(dest)
+        try:
+            result = check.execute("PRAGMA quick_check").fetchone()
+            version = int(check.execute("PRAGMA user_version").fetchone()[0])
+        finally:
+            check.close()
+        if not result or result[0] != "ok":
+            raise sqlite3.DatabaseError(f"备份数据库校验未通过：{result[0] if result else '无结果'}")
+        if version != plan.db_from:
+            raise sqlite3.DatabaseError(f"备份数据库版本 v{version} 与原库 v{plan.db_from} 不一致")
+        previous = _read_previous_app_version(dest)
+
+    files: dict[str, dict[str, int | str]] = {}
+    for path in sorted(p for p in partial.rglob("*") if p.is_file()):
+        if path.suffix == ".json":
+            json.loads(path.read_text(encoding="utf-8"))
+        files[path.relative_to(partial).as_posix()] = {"bytes": path.stat().st_size, "sha256": _sha256(path)}
+
+    manifest = {
+        "app_version": app_version,
+        "previous_app_version": previous,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "config_version": plan.config_from,
+        "schema_version": plan.db_from,
+        "files": files,
+    }
+    (partial / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def create_verified_backup(root: Path, plan: UpgradePlan, *, app_version: str) -> Path:
+    """Copy config JSON and the database (SQLite backup API) into a verified pre-upgrade directory."""
+    root = Path(root)
+    backups = root / "data" / "backups"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = f"{_BACKUP_PREFIX}{app_version}-{stamp}"
+    partial: Path | None = None
+    try:
+        backups.mkdir(parents=True, exist_ok=True)
+        final = backups / name
+        counter = 1
+        while final.exists():
+            counter += 1
+            final = backups / f"{name}-{counter}"
+        partial = final.with_name(final.name + ".partial")
+        if partial.exists():
+            shutil.rmtree(partial)
+        _write_backup(root, plan, partial, app_version)
+        os.replace(partial, final)
+        return final
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if partial is not None:
+            shutil.rmtree(partial, ignore_errors=True)
+        raise UpgradeBlocked(f"升级前备份失败：{exc}", _BACKUP_HINT) from exc
+
+
+def ensure_upgrade_safe(root: Path) -> Path | None:
+    """Inspect the install and, when an upgrade is needed, take a verified backup first."""
+    root = Path(root)
+    plan = inspect_upgrade(root)
+    if not plan.needs_upgrade:
+        return None
+    return create_verified_backup(root, plan, app_version=APP_VERSION)
+
+
+def list_verified_backups(root: Path) -> list[dict]:
+    """Backups whose manifest parses, newest first; each item is the manifest plus ``path``."""
+    backups = Path(root) / "data" / "backups"
+    found: list[dict] = []
+    if not backups.is_dir():
+        return found
+    for directory in backups.iterdir():
+        if not directory.is_dir() or not directory.name.startswith(_BACKUP_PREFIX) \
+                or directory.name.endswith(".partial"):
+            continue
+        try:
+            manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(manifest, dict):
+            found.append({**manifest, "path": directory})
+    found.sort(key=lambda item: str(item.get("created_at", "")), reverse=True)
+    return found
