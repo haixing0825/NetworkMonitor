@@ -15,6 +15,9 @@ from typing import Any
 from app.core.assembly import build_monitor_core
 from app.core.tray import TrayIcon
 from app.desktop_shell import WindowSupervisor, remove_runtime_discovery, write_runtime_discovery
+from app.utils.config import application_root
+from app.utils.fatal_notice import show_fatal_notice
+from app.utils.upgrade_guard import UpgradeBlocked
 from app.web.servers import DualWebServerManager
 
 WEB_STATIC_DIR = Path(__file__).resolve().parent / "web_static"
@@ -22,7 +25,11 @@ WEB_STATIC_DIR = Path(__file__).resolve().parent / "web_static"
 
 def run_web_desktop(launch_flags: dict[str, bool], *, runtime_dir: Path) -> int:
     """Run the daemon until the tray's 退出 or SIGTERM/SIGINT; returns the exit code."""
-    core = build_monitor_core()
+    try:
+        core = build_monitor_core()
+    except UpgradeBlocked as e:
+        show_fatal_notice("网哨无法启动", f"{e.reason}\n\n{e.hint}", log_dir=application_root() / "logs")
+        return 3
     runtime, monitor, logger, queue_ = core.runtime, core.monitor, core.logger, core.event_queue
     if not (WEB_STATIC_DIR / "index.html").is_file():
         logger.error("界面资源缺失（%s），窗口将显示错误提示，请重新安装或先构建前端。", WEB_STATIC_DIR)
