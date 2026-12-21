@@ -61,8 +61,11 @@ class DesktopAlertPolicy:
             self._states.pop(key, None)
             return None
 
-        state = self._states.setdefault(key, {"failures": 0, "outage_open": False})
         status = str(result.get("status", "unknown")).lower()
+        if status == "unknown":
+            # R2.1: unknown neither opens nor closes an incident.
+            return None
+        state = self._states.setdefault(key, {"failures": 0, "outage_open": False})
         if status == "up":
             was_open = bool(state["outage_open"])
             state["failures"] = 0

@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from app.core.result_kinds import KIND_LABELS, ensure_kind
 from app.version import APP_VERSION
 
 SCHEMA_VERSION = 4
@@ -336,12 +337,13 @@ class MonitorDatabase:
         try:
             connection.execute(
                 """INSERT INTO check_history
-                (target_name, target_addr, check_type, status, latency, error_msg, check_time, detail, metrics_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (target_name, target_addr, check_type, status, latency, error_msg, check_time, detail, metrics_json,
+                 error_kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     target["name"], target["address"], target["check_type"], result["status"],
                     result.get("latency"), result.get("error_msg", ""), result["check_time"],
-                    result.get("detail", ""), metrics_json,
+                    result.get("detail", ""), metrics_json, result.get("error_kind") or None,
                 ),
             )
             connection.commit()
@@ -412,12 +414,13 @@ class MonitorDatabase:
             """SELECT
                 SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END)
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END)
             FROM inspection_items WHERE run_id = ?""", (run_id,),
         ).fetchone()
-        up, down, pending = (int(value or 0) for value in counts)
+        up, down, pending, unknown = (int(value or 0) for value in counts)
         total = int(run[2])
-        completed = up + down
+        completed = up + down + unknown
         status = "finished" if completed >= total else "running"
         finished_at = self._timestamp() if status == "finished" else None
         connection.execute(
@@ -435,6 +438,7 @@ class MonitorDatabase:
             "up": up,
             "down": down,
             "pending": pending,
+            "unknown": unknown,
         }
 
     def get_inspection_run(self, run_id: str) -> dict[str, Any] | None:
@@ -445,7 +449,8 @@ class MonitorDatabase:
                 """SELECT r.run_id, r.inspection_type, r.started_at, r.finished_at, r.status, r.target_count,
                     SUM(CASE WHEN i.status = 'up' THEN 1 ELSE 0 END) AS up_count,
                     SUM(CASE WHEN i.status = 'down' THEN 1 ELSE 0 END) AS down_count,
-                    SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END) AS pending_count
+                    SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                    SUM(CASE WHEN i.status = 'unknown' THEN 1 ELSE 0 END) AS unknown_count
                 FROM inspection_runs AS r
                 LEFT JOIN inspection_items AS i ON i.run_id = r.run_id
                 WHERE r.run_id = ?
@@ -455,9 +460,11 @@ class MonitorDatabase:
             if row is None:
                 return None
             total, up, down, pending = int(row[5]), int(row[6] or 0), int(row[7] or 0), int(row[8] or 0)
+            unknown = int(row[9] or 0)
             return {
                 "run_id": row[0], "inspection_type": row[1], "started_at": row[2], "finished_at": row[3],
-                "status": row[4], "total": total, "completed": up + down, "up": up, "down": down, "pending": pending,
+                "status": row[4], "total": total, "completed": up + down + unknown, "up": up, "down": down,
+                "pending": pending, "unknown": unknown,
             }
         finally:
             connection.close()
@@ -534,6 +541,15 @@ class MonitorDatabase:
         finally:
             connection.close()
 
+    @staticmethod
+    def _kind_fields(history: dict[str, Any] | None) -> dict[str, str]:
+        """error_kind plus its label/hint; legacy rows (NULL kind) are inferred from status."""
+        if not history:
+            return {"error_kind": "", "error_kind_label": "", "error_kind_hint": ""}
+        kind = str(ensure_kind({"status": history["status"], "error_kind": history.get("error_kind")})["error_kind"])
+        label, hint = KIND_LABELS.get(kind, ("", ""))
+        return {"error_kind": kind, "error_kind_label": label, "error_kind_hint": hint}
+
     def get_dashboard_snapshot(self, targets: list[dict[str, Any]], now: datetime | None = None) -> dict[str, Any]:
         """Build the dashboard view from saved results without new network I/O."""
         current_time = now or datetime.now()
@@ -566,7 +582,8 @@ class MonitorDatabase:
                 # scans every row of the target instead.
                 latest_rows = connection.execute(
                     """SELECT history.target_name, history.target_addr, history.check_type, history.status,
-                        history.latency, history.error_msg, history.check_time, history.detail, history.metrics_json
+                        history.latency, history.error_msg, history.check_time, history.detail, history.metrics_json,
+                        history.error_kind
                     FROM snapshot_targets AS t
                     JOIN check_history AS history ON history.id = (
                         SELECT h.id FROM check_history AS h
@@ -580,6 +597,7 @@ class MonitorDatabase:
                     f"{row[0]}|{row[1]}|{row[2]}": {
                         "status": row[3], "latency": row[4], "error_msg": row[5] or "", "check_time": row[6],
                         "detail": row[7] or "", "metrics": _decode_metrics(row[8]),
+                        "error_kind": row[9],
                     }
                     for row in latest_rows
                 }
@@ -617,6 +635,7 @@ class MonitorDatabase:
                 "check_time": history.get("check_time", "") if history else "",
                 "detail": history.get("detail", "") if history else "",
                 "metrics": history.get("metrics", {}) if history else {},
+                **self._kind_fields(history),
                 "asset_tag": str(target.get("asset_tag") or ""),
                 "location": str(target.get("location") or ""),
                 "owner": str(target.get("owner") or ""),

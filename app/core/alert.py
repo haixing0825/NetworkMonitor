@@ -328,6 +328,9 @@ class AlertEngine:
         """Atomically update health state and reserve one notification, if due."""
         if not target.get("alert_enabled", True):
             return None, ""
+        if result["status"] == "unknown":
+            # R2.1: an unknown result neither opens nor closes an incident.
+            return None, ""
         key = self._key(target)
         state = self._states.setdefault(
             key, {

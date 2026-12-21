@@ -88,7 +88,6 @@ class ReproducedGapTests(unittest.TestCase):
             finally:
                 check.close()
 
-    @unittest.expectedFailure
     def test_g2_desktop_policy_ignores_three_unknowns(self) -> None:
         policy = DesktopAlertPolicy({"failure_threshold": 3})
         target = {"name": "SW1", "address": "10.0.0.1", "check_type": "ping"}
