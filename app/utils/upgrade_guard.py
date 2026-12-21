@@ -7,6 +7,7 @@ import math
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -325,6 +326,10 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
     root = Path(root)
     backup_dir = Path(backup_dir)
     files = _verified_backup_files(backup_dir)
+    if not files:
+        raise _restore_blocked("清单中没有任何文件")
+    if "monitor.db" not in files and (root / "data" / "monitor.db").exists():
+        raise _restore_blocked("清单中没有 monitor.db，无法替换当前数据库")
     targets = {rel: root / "data" / rel if rel == "monitor.db" else root / rel for rel in files}
     staged: dict[str, Path] = {}
     try:
@@ -342,7 +347,7 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
                         db_target.with_name(db_target.name + suffix).unlink(missing_ok=True)
                 os.replace(temp, targets[rel])
         except OSError as exc:
-            raise UpgradeBlocked(f"恢复失败：{exc}", "请检查磁盘与目录权限后重试；备份目录未被改动。") from exc
+            raise UpgradeBlocked(f"恢复失败：{exc}", "部分文件可能已恢复，请直接重新执行恢复命令。备份目录未被改动。") from exc
     finally:
         for temp in staged.values():
             temp.unlink(missing_ok=True)
@@ -359,15 +364,30 @@ def _pick_backup(root: Path, directory: str | None) -> Path | None:
     return backups[0]["path"] if backups else None
 
 
+RESTORE_TITLE = "网哨数据恢复"
+
+
+def report_restore(message: str, *, error: bool) -> None:
+    """Print to the console when there is one; windowed builds (no stdout) get a dialog instead."""
+    stream = sys.stderr if error else sys.stdout
+    if stream is not None:
+        try:
+            print(message, file=stream)
+        except Exception:
+            pass
+    if sys.stdout is None:
+        from app.utils.fatal_notice import show_message
+
+        show_message(RESTORE_TITLE, message, error=error)
+
+
 def run_restore_command(root: Path, directory: str | None) -> int:
     """CLI body of ``--restore-pre-upgrade``; the caller already holds the single-instance guard."""
-    import sys
-
     root = Path(root)
     try:
         backup = _pick_backup(root, directory)
         if backup is None:
-            print(f"未找到升级前备份（{root}/data/backups）。", file=sys.stderr)
+            report_restore(f"未找到升级前备份（{root}/data/backups）。", error=True)
             return 1
         restore_backup(root, backup)
         previous = DEFAULT_PREVIOUS_APP_VERSION
@@ -377,8 +397,8 @@ def run_restore_command(root: Path, directory: str | None) -> int:
         except (OSError, ValueError, AttributeError):
             pass
     except UpgradeBlocked as exc:
-        print(f"{exc.reason}\n{exc.hint}", file=sys.stderr)
+        report_restore(f"{exc.reason}\n{exc.hint}", error=True)
         return 3
-    print(f"已恢复到升级前的数据（{backup}）。\n"
-          f"请安装 v{previous} 后再启动；若直接启动当前版本，会重新执行升级。")
+    report_restore(f"已恢复到升级前的数据（{backup}）。\n"
+                   f"请安装 v{previous} 后再启动；若直接启动当前版本，会重新执行升级。", error=False)
     return 0

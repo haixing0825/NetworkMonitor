@@ -30,13 +30,13 @@ def _run_web_desktop(launch_flags: dict[str, bool]) -> int:
 
 def _run_restore(args: list[str]) -> int:
     from app.utils.config import application_root
-    from app.utils.upgrade_guard import run_restore_command
+    from app.utils.upgrade_guard import report_restore, run_restore_command
 
     index = args.index("--restore-pre-upgrade")
     directory = args[index + 1] if index + 1 < len(args) and not args[index + 1].startswith("--") else None
     guard = SingleInstanceGuard()
     if not guard.acquire():
-        print("网哨正在运行，请先退出网哨（包括系统托盘中的图标）后再执行恢复。", file=sys.stderr)
+        report_restore("网哨正在运行，请先退出网哨（包括系统托盘中的图标）后再执行恢复。", error=True)
         return 1
     try:
         return run_restore_command(application_root(), directory)

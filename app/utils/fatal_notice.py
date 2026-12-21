@@ -45,3 +45,21 @@ def show_fatal_notice(title: str, message: str, *, log_dir: Path | None) -> None
         _show_dialog(title, message)
     except Exception:
         pass
+
+
+def show_message(title: str, message: str, *, error: bool) -> None:
+    """Show a native info/error dialog (for windowed builds with no console); never raises."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, message, title, 0x10 if error else 0x40)
+        elif sys.platform.startswith("linux"):
+            if shutil.which("zenity"):
+                cmd = ["zenity", "--error" if error else "--info", "--title", title, "--text", message]
+            elif shutil.which("kdialog"):
+                cmd = ["kdialog", "--error" if error else "--msgbox", message, "--title", title]
+            else:
+                return
+            subprocess.run(cmd, check=False, timeout=120)
+    except Exception:
+        pass

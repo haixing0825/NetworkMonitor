@@ -446,6 +446,37 @@ class RestoreBackupTests(unittest.TestCase):
         self.assertIn("备份校验失败", cm.exception.reason)
         self.assertEqual(_tree_hashes(self.root), current)
 
+    def test_restore_rejects_empty_manifest(self):
+        d = self.root / "data" / "backups" / "pre-upgrade-empty-files"
+        d.mkdir(parents=True)
+        (d / "manifest.json").write_text(json.dumps({"files": {}}), encoding="utf-8")
+        current = _tree_hashes(self.root)
+        with self.assertRaises(UpgradeBlocked) as cm:
+            restore_backup(self.root, d)
+        self.assertTrue(cm.exception.reason.startswith("备份校验失败"))
+        self.assertEqual(_tree_hashes(self.root), current)
+
+    def test_restore_rejects_manifest_without_database_when_live_db_exists(self):
+        d = self.root / "data" / "backups" / "pre-upgrade-no-db"
+        (d / "config").mkdir(parents=True)
+        import hashlib
+        body = b"{}"
+        (d / "config" / "targets.json").write_bytes(body)
+        manifest = {"files": {"config/targets.json": {"bytes": 2, "sha256": hashlib.sha256(body).hexdigest()}}}
+        (d / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        current = _tree_hashes(self.root)
+        with self.assertRaises(UpgradeBlocked) as cm:
+            restore_backup(self.root, d)
+        self.assertTrue(cm.exception.reason.startswith("备份校验失败"))
+        self.assertEqual(_tree_hashes(self.root), current)
+
+    def test_replace_failure_hint_says_rerun(self):
+        backup = self._upgrade_and_write_new_data()
+        with mock.patch("app.utils.upgrade_guard.os.replace", side_effect=OSError("denied")):
+            with self.assertRaises(UpgradeBlocked) as cm:
+                restore_backup(self.root, backup)
+        self.assertIn("部分文件可能已恢复，请直接重新执行恢复命令。", cm.exception.hint)
+
     def test_restore_rejects_missing_manifest(self):
         empty = self.root / "data" / "backups" / "pre-upgrade-empty"
         empty.mkdir(parents=True)
@@ -485,6 +516,59 @@ class RestoreCliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("请先退出网哨", err)
         guard.release.assert_not_called()
+
+    def test_success_text_exact_and_read_from_manifest(self):
+        backup = ensure_upgrade_safe(self.root)
+        mpath = backup / "manifest.json"
+        manifest = json.loads(mpath.read_text("utf-8"))
+        manifest["previous_app_version"] = "4.0.9"
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+        code, out, _, _ = self._run(["--restore-pre-upgrade"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out, f"已恢复到升级前的数据（{backup}）。\n"
+                              "请安装 v4.0.9 后再启动；若直接启动当前版本，会重新执行升级。\n")
+
+    def test_windowed_build_shows_dialog_instead_of_console(self):
+        ensure_upgrade_safe(self.root)
+        with mock.patch("app.utils.fatal_notice.show_message") as dialog, \
+                mock.patch("app.utils.upgrade_guard.sys.stdout", None), \
+                mock.patch("app.utils.upgrade_guard.sys.stderr", None):
+            from app.utils.upgrade_guard import run_restore_command
+            code = run_restore_command(self.root, None)
+        self.assertEqual(code, 0)
+        title, text = dialog.call_args.args
+        self.assertEqual(title, "网哨数据恢复")
+        self.assertIn("已恢复到升级前的数据", text)
+        self.assertIn("请安装 v4.1.1", text)
+        self.assertFalse(dialog.call_args.kwargs["error"])
+
+    def test_windowed_build_error_dialog(self):
+        with mock.patch("app.utils.fatal_notice.show_message") as dialog, \
+                mock.patch("app.utils.upgrade_guard.sys.stdout", None):
+            from app.utils.upgrade_guard import run_restore_command
+            self.assertEqual(run_restore_command(self.root, None), 1)
+        self.assertTrue(dialog.call_args.kwargs["error"])
+        self.assertIn("未找到升级前备份", dialog.call_args.args[1])
+
+    def test_dialog_not_shown_when_console_exists(self):
+        ensure_upgrade_safe(self.root)
+        with mock.patch("app.utils.fatal_notice.show_message") as dialog:
+            code, _, _, _ = self._run(["--restore-pre-upgrade"])
+        self.assertEqual(code, 0)
+        dialog.assert_not_called()
+
+    def test_show_message_picks_info_or_error_flags(self):
+        from app.utils.fatal_notice import show_message
+        with mock.patch("app.utils.fatal_notice.sys.platform", "linux"), \
+                mock.patch("app.utils.fatal_notice.shutil.which", side_effect=lambda n: "/z" if n == "zenity" else None), \
+                mock.patch("app.utils.fatal_notice.subprocess.run") as run:
+            show_message("t", "m", error=False)
+            show_message("t", "m", error=True)
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["--info", "--error"])
+        with mock.patch("app.utils.fatal_notice.sys.platform", "linux"), \
+                mock.patch("app.utils.fatal_notice.shutil.which", return_value="/x"), \
+                mock.patch("app.utils.fatal_notice.subprocess.run", side_effect=OSError("boom")):
+            show_message("t", "m", error=True)
 
     def test_restore_cli_reports_next_step(self):
         backup = ensure_upgrade_safe(self.root)

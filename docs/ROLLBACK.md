@@ -5,10 +5,11 @@
 ## 1. 何时需要回退
 
 - 升级到新版本后，发现数据或功能不符合预期，想退回原来的版本继续使用；
-- 启动时提示“数据来自更新版本的网哨”，而你需要改用旧版本；
 - 升级中途失败，想确认数据回到升级之前的样子。
 
 升级失败时，网哨不会改动原有数据；只有在你确实想放弃升级后写入的新数据时，才需要回退。
+
+如果启动时提示“数据来自更新版本的网哨”，说明数据比当前程序更新（例如用旧版程序打开了更新版本写过的数据）。这种情况的处理办法是安装对应的新版本，而不是执行本文的恢复。
 
 ## 2. 先完全退出网哨
 
@@ -16,16 +17,26 @@
 
 ## 3. 执行恢复命令
 
-在网哨所在目录打开命令行，执行：
+按安装方式选择命令（在命令行中执行）：
+
+| 安装方式 | 命令 |
+| --- | --- |
+| Windows 安装版 | 在安装目录运行 `NetworkMonitor.exe --restore-pre-upgrade` |
+| Windows 便携版 | 在 `NetworkMonitor-portable.exe` 所在目录运行 `NetworkMonitor-portable.exe --restore-pre-upgrade` |
+| Linux / 麒麟 .deb | `network-monitor --restore-pre-upgrade` |
+
+Windows 版本没有控制台窗口，命令行不会等待它结束，结果会以对话框弹出（成功为提示框，失败为错误框）；Linux 版同时输出到终端。
+
+不带目录时，会选用最近一份真正的“升级前”备份（备份里的数据库版本低于当前版本）。要指定某一份备份，把备份目录写在后面，可以是绝对路径或相对路径，例如 Windows 便携版：
 
 ```
-NetworkMonitor --restore-pre-upgrade
+NetworkMonitor-portable.exe --restore-pre-upgrade data\backups\pre-upgrade-4.2.0-20261221-093000
 ```
 
-不带目录时，会选用最近一份真正的“升级前”备份（备份里的数据库版本低于当前版本）。如果要指定某一份备份，把备份目录写在后面，可以是绝对路径或相对路径：
+相对路径相对于你执行命令时所在的目录，建议直接使用绝对路径。Linux 的 .deb 安装在 `/opt/network-monitor`（只读）时，数据目录在 `~/.local/share/NetworkMonitor`，例如：
 
 ```
-NetworkMonitor --restore-pre-upgrade data/backups/pre-upgrade-4.2.0-20261221-093000
+network-monitor --restore-pre-upgrade ~/.local/share/NetworkMonitor/data/backups/pre-upgrade-4.2.0-20261221-093000
 ```
 
 命令会先核对备份清单中每个文件的 sha256，任何一个对不上就停止，当前数据保持原样。校验通过后：
@@ -44,17 +55,17 @@ NetworkMonitor --restore-pre-upgrade data/backups/pre-upgrade-4.2.0-20261221-093
 
 其中版本号取自备份清单里记录的升级前版本。
 
-退出码：0 表示成功；1 表示网哨仍在运行或没有找到备份；3 表示备份校验失败或恢复失败（原因和建议会打印在标准错误输出）。
+退出码：0 表示成功；1 表示网哨仍在运行或没有找到备份；3 表示备份校验失败或恢复失败（原因和建议会输出到终端或对话框）。恢复中途因磁盘或权限出错时，部分文件可能已经恢复，直接重新执行恢复命令即可。
 
 ## 4. 从 GitHub Release 安装旧版本
 
-到项目的 GitHub Release 页面下载上一步提示的版本（例如 v4.1.1）并安装，然后启动。
+到项目的 GitHub Release 页面下载上一步提示的版本（例如 v4.1.1），按该版本的安装方式安装（便携版直接替换 `NetworkMonitor-portable.exe`，保留 `config` 与 `data` 文件夹），然后启动。
 
 ## 5. 注意：单独装回旧版不算回退成功
 
 单独装回旧版程序不算回退成功。
 
-升级后的数据库和配置已经是新格式，旧版本无法读取；只有先执行第 3 步恢复升级前的数据，再安装旧版本，回退才算完成。如果只重装旧版而不恢复数据，旧版本启动时会因为“数据来自更新版本的网哨”而拒绝运行。反过来，恢复数据后直接启动当前新版本，则会重新执行一次升级。
+升级后的数据库和配置已经是新格式。旧版本不保证能正确读取新格式的数据：在没有恢复升级前数据的情况下运行旧版本属于不受支持的用法，可能出现异常行为或数据损坏，不能视为回退。必须先执行第 3 步恢复升级前的数据，再安装旧版本，回退才算完成。反过来，恢复数据后直接启动当前新版本，则会重新执行一次升级。
 
 ## 6. 备份所在目录
 
@@ -67,13 +78,13 @@ data/backups/pre-upgrade-<升级后版本>-<时间>/
 └── config/*.json     # 升级前的配置
 ```
 
-数据目录就是网哨程序所在目录；Linux 下如果程序目录不可写，则为 `~/.local/share/NetworkMonitor`（或 `$XDG_DATA_HOME/NetworkMonitor`）。目录名以 `.partial` 结尾的是未完成的备份，会在下次备份时自动清理，不能用于恢复。
+数据目录就是网哨程序所在目录（Windows 安装版为安装目录，便携版为 `NetworkMonitor-portable.exe` 所在目录）；Linux 下如果程序目录不可写（例如 .deb 安装在 `/opt/network-monitor`），则为 `~/.local/share/NetworkMonitor`（设置了 `XDG_DATA_HOME` 时为 `$XDG_DATA_HOME/NetworkMonitor`）。目录名以 `.partial` 结尾的是未完成的备份，会在下次备份时自动清理，不能用于恢复。
 
 ## 7. Windows 便携版的用法
 
-便携版解压后，`NetworkMonitor.exe` 与 `config`、`data` 文件夹在同一目录下。
+便携版是单个 `NetworkMonitor-portable.exe`，首次运行会在它旁边创建 `config` 与 `data` 文件夹。
 
-1. 右键托盘图标选择退出，确认任务管理器中没有 `NetworkMonitor.exe`；
+1. 右键托盘图标选择退出，确认任务管理器中没有 `NetworkMonitor-portable.exe`；
 2. 在该目录的地址栏输入 `cmd` 回车，打开命令行；
-3. 执行 `NetworkMonitor.exe --restore-pre-upgrade`，或指定备份目录，例如 `NetworkMonitor.exe --restore-pre-upgrade data\backups\pre-upgrade-4.2.0-20261221-093000`；
-4. 看到“已恢复到升级前的数据”后，用 GitHub Release 中对应版本的便携包替换程序文件（保留 `config` 与 `data` 文件夹），再启动。
+3. 执行 `NetworkMonitor-portable.exe --restore-pre-upgrade`，或在后面指定备份目录；
+4. 弹出“已恢复到升级前的数据”对话框后，用 GitHub Release 中对应版本的 `NetworkMonitor-portable.exe` 替换现有文件（保留 `config` 与 `data` 文件夹），再启动。
