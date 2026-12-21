@@ -204,7 +204,7 @@ class AlertEngine:
         ]
         self.platform_events.set_enabled_checks(MonitorDatabase.target_key(t) for t in enabled)
         self.platform_events.set_baselines({
-            MonitorDatabase.target_key(t): str(t["name"]) for t in enabled if as_bool(t.get("baseline", False))
+            MonitorDatabase.target_key(t): str(t["name"]) for t in enabled if as_bool(t.get("baseline"), default=False)
         })
 
     def _restore_platform_events(self) -> None:

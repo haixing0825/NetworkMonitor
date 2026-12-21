@@ -284,6 +284,20 @@ class AlertEnginePlatformEventTests(unittest.TestCase):
         engine.process(b2, _res("timeout"))
         self.assertEqual(engine.platform_events.open_events(), [])
 
+    def test_baseline_flag_null_is_not_a_baseline(self) -> None:
+        engine, _, _, b1, b2, dev = self._baseline_setup()
+        engine.update_targets_topology([{**b1, "baseline": None}, {**b2, "baseline": None}, dev])
+        engine.process(b1, _res("timeout"))
+        engine.process(b2, _res("timeout"))
+        self.assertEqual(engine.platform_events.open_events(), [])
+
+    def test_normalize_target_treats_null_baseline_as_off(self) -> None:
+        from app.core.target_schema import normalize_target
+        base = {"name": "S", "address": "10.0.0.1", "check_type": "ping"}
+        self.assertIs(normalize_target({**base, "baseline": None})["baseline"], False)
+        self.assertIs(normalize_target(base)["baseline"], False)
+        self.assertIs(normalize_target({**base, "baseline": True})["baseline"], True)
+
     def test_open_baseline_event_closes_when_one_baseline_turns_unknown(self) -> None:
         engine, _, _, b1, b2, _ = self._baseline_setup()
         engine.process(b1, _res("timeout"))
