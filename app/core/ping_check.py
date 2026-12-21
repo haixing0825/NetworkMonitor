@@ -33,7 +33,7 @@ _DNS_FAIL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _REPLY_TIME_PATTERN = re.compile(r"(?:time|时间)\s*[=<]", re.IGNORECASE)
-_UNREACHABLE_PATTERN = re.compile(r"unreachable|无法访问目标主机", re.IGNORECASE)
+_UNREACHABLE_PATTERN = re.compile(r"unreachable|无法访问目标|ttl expired|传输中过期", re.IGNORECASE)
 _PERMISSION_PATTERN = re.compile(r"operation not permitted|permission denied|must be root", re.IGNORECASE)
 
 

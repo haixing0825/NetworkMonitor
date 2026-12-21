@@ -201,7 +201,8 @@ def check(
         if days_left is not None:
             result["tls_days_left"] = days_left
         return result
-    except requests.RequestException as error:
+    except (requests.RequestException, ValueError) as error:
+        # ValueError covers urllib3 LocationParseError from a server's broken redirect.
         if _is_dns_failure(error):
             return make_result(DNS_FAIL, error_msg=str(error))
         if isinstance(error, requests.Timeout):

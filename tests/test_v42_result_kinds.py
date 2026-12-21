@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import requests
+from urllib3.exceptions import LocationParseError
 from pysnmp.error import PySnmpError
 
 from app.core import http_check, ping_check, snmp_check, tcp_check
@@ -46,6 +47,7 @@ HTTP_CASES = [
     (requests.ConnectTimeout(), "timeout"), (requests.exceptions.SSLError(), "refused"),
     (requests.ConnectionError("refused"), "refused"), (requests.exceptions.InvalidURL("bad redirect"), "refused"),
     (requests.exceptions.InvalidSchema("ftp redirect"), "refused"),
+    (LocationParseError("a..b"), "refused"),
 ]
 
 
@@ -142,6 +144,9 @@ class OutageNotUnknownTests(unittest.TestCase):
         cases = [
             ("Reply from 10.0.0.9: Destination host unreachable.\nPackets: Sent = 1, Received = 1, Lost = 0 (0% loss)", "refused"),
             ("来自 10.0.0.9 的回复: 无法访问目标主机。", "refused"),
+            ("来自 10.0.0.9 的回复: 无法访问目标网。", "refused"),
+            ("Reply from 10.0.0.9: TTL expired in transit.", "refused"),
+            ("来自 10.0.0.9 的回复: TTL 传输中过期。", "refused"),
             ("Reply from 10.0.0.1: bytes=32 time=1ms TTL=64\n    Minimum = 1ms, Maximum = 1ms, Average = 1ms", "ok"),
             ("来自 10.0.0.1 的回复: 字节=32 时间=1ms TTL=64\n平均 = 1ms", "ok"),
             ("Reply from ::1: time<1ms\n    Minimum = 0ms, Maximum = 0ms, Average = 0ms", "ok"),
