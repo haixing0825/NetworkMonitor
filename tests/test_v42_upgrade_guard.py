@@ -114,6 +114,13 @@ class InspectUpgradeTests(unittest.TestCase):
         with self.assertRaises(UpgradeBlocked) as cm:
             inspect_upgrade(self.root)
         self.assertIn("数据来自更新版本的网哨", cm.exception.reason)
+        self.assertIn("配置 v99 / 数据库 无", cm.exception.reason)
+
+    def test_corrupt_database_blocks_with_notice(self):
+        (self.root / "data" / "monitor.db").write_bytes(b"not sqlite " * 100)
+        with self.assertRaises(UpgradeBlocked) as cm:
+            inspect_upgrade(self.root)
+        self.assertTrue(cm.exception.reason.startswith("无法读取数据库"))
 
     def test_corrupt_or_odd_settings_do_not_crash(self):
         path = self.root / "config" / "settings.json"

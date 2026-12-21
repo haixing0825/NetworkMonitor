@@ -36,6 +36,10 @@ class UpgradePlan:
     free_bytes: int
 
 
+def _fmt_ver(v: int | None) -> str:
+    return "无" if v is None else f"v{v}"
+
+
 def _fmt_mb(n: int) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
@@ -93,12 +97,18 @@ def inspect_upgrade(root: Path) -> UpgradePlan:
     db = data_dir / "monitor.db"
 
     config_from = _read_config_version(config_dir / "settings.json")
-    db_from = _read_db_version(db)
+    try:
+        db_from = _read_db_version(db)
+    except sqlite3.DatabaseError as exc:
+        raise UpgradeBlocked(
+            f"无法读取数据库：{exc}",
+            "数据库文件可能已损坏，原文件未做任何修改。请从备份恢复，或将其移走后重新启动。",
+        ) from exc
 
     if (config_from is not None and config_from > CONFIG_VERSION) or \
             (db_from is not None and db_from > SCHEMA_VERSION):
         raise UpgradeBlocked(
-            f"数据来自更新版本的网哨（配置 v{config_from or 0} / 数据库 v{db_from or 0}），"
+            f"数据来自更新版本的网哨（配置 {_fmt_ver(config_from)} / 数据库 {_fmt_ver(db_from)}），"
             f"当前程序只支持到配置 v{CONFIG_VERSION} / 数据库 v{SCHEMA_VERSION}。",
             "请安装对应的新版本，或按回退指南恢复升级前备份后再使用本版本。",
         )
