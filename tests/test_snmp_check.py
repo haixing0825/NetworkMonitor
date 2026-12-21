@@ -108,7 +108,7 @@ class CheckTests(unittest.TestCase):
         secret = "s3cr3t-community"
         with patch.object(snmp_check, "getCmd", AsyncMock(side_effect=RuntimeError(f"auth rejected for community={secret}"))):
             result = snmp_check.check("192.0.2.1", device_role="other", community=secret)
-        self.assertEqual(result["status"], "unknown")  # collector-side exception, F02 R2.1
+        self.assertEqual(result["status"], "unknown")  # collector-side exception, V4.2 R2.1
         self.assertEqual(result["error_kind"], "internal")
         self.assertNotIn(secret, result["error_msg"])
 

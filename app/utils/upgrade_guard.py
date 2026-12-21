@@ -21,7 +21,7 @@ from app.version import APP_VERSION
 
 SPACE_FACTOR = 2.2
 # With a verified backup of exactly this source already on disk (a retry after a
-# crash), only the migration copy and the config still need room (Ruling R23).
+# crash), only the migration copy and the config still need room.
 REUSE_SPACE_FACTOR = 1.2
 MIGRATING_SUFFIX = ".migrating"
 _BACKUP_PREFIX = "pre-upgrade-"
@@ -629,7 +629,7 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
 
 
 def pick_restore_backup(root: Path) -> dict | None:
-    """The backup ``--restore-pre-upgrade`` uses by default (Ruling R11), as a manifest item.
+    """The backup ``--restore-pre-upgrade`` uses by default, as a manifest item.
 
     The newest backup whose database predates SCHEMA_VERSION; failing that, the newest one.
     The health page names the same backup as 最近可用备份.

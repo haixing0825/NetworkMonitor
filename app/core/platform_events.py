@@ -1,4 +1,4 @@
-"""Platform events: persistent, widespread and common-cause unknowns (F02 R2.1, R2.2).
+"""Platform events: persistent, widespread and common-cause unknowns (V4.2 R2.1, R2.2).
 
 Unknown results neither open nor close device incidents, so a broken collector
 would otherwise go silent. This engine turns such unknowns into platform events:

@@ -678,7 +678,7 @@ class MonitorEngine:
                     make_result(INTERNAL, error_msg="不支持的检测类型")
                     if checker is None else checker(str(target["address"]))
                 )
-        except Exception as error:  # Per F02 R2.1 a checker failure is a collector error, not a device failure.
+        except Exception as error:  # Per V4.2 R2.1 a checker failure is a collector error, not a device failure.
             self.logger.exception("检测目标 %s 时发生异常", target.get("name", "未知"))
             result = make_result(INTERNAL, error_msg=str(error))
 

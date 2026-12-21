@@ -1,8 +1,14 @@
 """Upgrade the SQLite schema on a verified copy, then swap the copy in atomically (R1.2).
 
-The original database file is never written to: until ``os.replace`` succeeds it
-stays byte-for-byte as the previous version left it, so a crash at any point
-leaves either the old database or the fully verified new one.
+The original database's content is never changed. The only write to it is a
+deliberate ``wal_checkpoint(TRUNCATE)``, which folds rows already committed in its
+WAL into the main file (same logical content; the pre-upgrade backup is a byte
+copy of that checkpointed file). After that, until ``os.replace`` succeeds, the
+file stays byte-for-byte as it was, so a crash at any point leaves either the old
+database or the fully verified new one.
+
+The caller holds the single-instance guard: nothing else has the database open,
+which is what makes the checkpoint and the removal of drained -wal/-shm files safe.
 """
 from __future__ import annotations
 

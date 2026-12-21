@@ -1,4 +1,4 @@
-"""R1.1/R1.2: an upgrade killed part-way can be retried on the same disk (Ruling R23)."""
+"""R1.1/R1.2: an upgrade killed part-way can be retried on the same disk."""
 from __future__ import annotations
 
 import hashlib

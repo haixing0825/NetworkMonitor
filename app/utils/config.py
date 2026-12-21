@@ -74,7 +74,7 @@ DEFAULT_SETTINGS = {
     "slow_warning_consecutive": 3,
     # Multi-target correlation hint threshold (C02); 0 = disabled
     "correlation_alert_threshold": 3,
-    # Platform events for unknown results (F02 R2.1/R2.2)
+    # Platform events for unknown results (V4.2 R2.1/R2.2)
     "unknown_escalate_cycles": 5,
     "unknown_escalate_percent": 20,
     "aggregate_min_checks": 3,

@@ -1,4 +1,4 @@
-"""Classification of check results by error_kind (F02 R2.1).
+"""Classification of check results by error_kind (V4.2 R2.1).
 
 Device-side failures (timeout, refused) mean the target is down; collector-side
 problems (DNS, missing tool, permission, internal) leave the target unknown.
