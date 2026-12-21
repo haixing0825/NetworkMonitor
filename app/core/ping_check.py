@@ -32,6 +32,7 @@ _DNS_FAIL_PATTERN = re.compile(
     r"unknown host|name or service not known|temporary failure in name resolution|could not find host|找不到主机|nodename nor servname",
     re.IGNORECASE,
 )
+_REPLY_TIME_PATTERN = re.compile(r"(?:time|时间)\s*[=<]", re.IGNORECASE)
 _UNREACHABLE_PATTERN = re.compile(r"unreachable|无法访问目标主机", re.IGNORECASE)
 _PERMISSION_PATTERN = re.compile(r"operation not permitted|permission denied|must be root", re.IGNORECASE)
 
@@ -84,9 +85,10 @@ def check(address: str, *, count: int = 1, timeout_ms: int = 2000) -> dict[str, 
             return make_result(PERMISSION, error_msg=message)
         return make_result(TIMEOUT, error_msg=message)
 
-    # Windows ping exits 0 for "Reply from X: Destination host unreachable";
-    # a genuine reply always carries a TTL field.
-    if "ttl=" not in output.lower() or _UNREACHABLE_PATTERN.search(output):
+    # Windows ping exits 0 for "Reply from X: Destination host unreachable".
+    # A genuine reply carries a time field (IPv6 replies on Windows have no TTL);
+    # without one, trust the exit code unless the output says unreachable.
+    if not _REPLY_TIME_PATTERN.search(output) and _UNREACHABLE_PATTERN.search(output):
         return make_result(REFUSED, error_msg=output.strip()[-300:] or "Ping 失败")
 
     latency = _extract_latency(output, start)

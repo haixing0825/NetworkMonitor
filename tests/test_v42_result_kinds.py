@@ -144,6 +144,8 @@ class OutageNotUnknownTests(unittest.TestCase):
             ("来自 10.0.0.9 的回复: 无法访问目标主机。", "refused"),
             ("Reply from 10.0.0.1: bytes=32 time=1ms TTL=64\n    Minimum = 1ms, Maximum = 1ms, Average = 1ms", "ok"),
             ("来自 10.0.0.1 的回复: 字节=32 时间=1ms TTL=64\n平均 = 1ms", "ok"),
+            ("Reply from ::1: time<1ms\n    Minimum = 0ms, Maximum = 0ms, Average = 0ms", "ok"),
+            ("来自 ::1 的回复: 时间<1ms\n平均 = 0ms", "ok"),
             ("64 bytes from 10.0.0.1: icmp_seq=1 ttl=64 time=0.5 ms", "ok"),
         ]
         for text, kind in cases:
