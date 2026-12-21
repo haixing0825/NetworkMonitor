@@ -214,5 +214,79 @@ class RetryAfterCrashTests(unittest.TestCase):
         self.assertEqual(plan.required_bytes, math.ceil(1.2 * self.total))
 
 
+class TransientLockRetryTests(unittest.TestCase):
+    """Antivirus or the indexer can briefly hold a fresh file open on Windows (M4)."""
+
+    def setUp(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        self.root = Path(base) / "数据 目录"
+        (self.root / "config").mkdir(parents=True)
+        (self.root / "config" / "settings.json").write_text(
+            json.dumps({"config_version": CONFIG_VERSION - 1}), encoding="utf-8")
+        self.db = self.root / "data" / "monitor.db"
+        create_v3_database(self.db, history_rows=50)
+        sleep = mock.patch("app.utils.upgrade_guard.time.sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def _flaky_replace(self, failures: int, error: OSError):
+        real = os.replace
+        state = {"left": failures, "calls": 0}
+
+        def fake(src, dst):
+            state["calls"] += 1
+            if state["left"] > 0:
+                state["left"] -= 1
+                raise error
+            return real(src, dst)
+
+        return mock.patch("app.utils.upgrade_guard.os.replace", side_effect=fake), state
+
+    def test_upgrade_renames_retry_a_transient_lock(self):
+        patcher, state = self._flaky_replace(2, PermissionError(13, "file in use"))
+        with patcher:
+            backup = ensure_upgrade_safe(self.root)  # backup rename fails twice, then the swap
+        self.assertTrue((backup / "manifest.json").is_file())
+        self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
+        self.assertEqual(state["calls"], 4)
+
+    def test_swap_retries_a_sharing_violation_then_succeeds(self):
+        from app.utils.db_migration import migrate_database_via_copy
+        error = OSError(13, "sharing violation")
+        error.winerror = 32
+        patcher, state = self._flaky_replace(2, error)
+        with patcher:
+            migrate_database_via_copy(self.db)
+        self.assertEqual(state["calls"], 3)
+        self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
+
+    def test_restore_rename_retries(self):
+        from app.utils.upgrade_guard import restore_backup
+        backup = ensure_upgrade_safe(self.root)
+        patcher, state = self._flaky_replace(2, PermissionError(13, "file in use"))
+        with patcher:
+            restore_backup(self.root, backup)
+        self.assertEqual(_user_version(self.db), 3)
+        self.assertGreaterEqual(state["calls"], 4)
+
+    def test_persistent_lock_gives_up_within_about_five_seconds(self):
+        from app.utils.upgrade_guard import replace_with_retry
+        patcher, state = self._flaky_replace(1000, PermissionError(13, "file in use"))
+        with patcher, self.assertRaises(PermissionError):
+            replace_with_retry(self.db, self.db.with_name("x"))
+        waited = sum(call.args[0] for call in self.sleep.call_args_list)
+        self.assertGreater(state["calls"], 3)
+        self.assertLessEqual(waited, 5.0)
+
+    def test_other_errors_are_not_retried(self):
+        from app.utils.upgrade_guard import replace_with_retry
+        patcher, state = self._flaky_replace(1000, OSError(28, "No space left on device"))
+        with patcher, self.assertRaises(OSError):
+            replace_with_retry(self.db, self.db.with_name("x"))
+        self.assertEqual(state["calls"], 1)
+        self.sleep.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

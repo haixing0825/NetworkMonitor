@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +55,29 @@ class UpgradePlan:
     @property
     def reclaimable_bytes(self) -> int:
         return sum(size for _, size in self.leftovers)
+
+
+# Waits between attempts of a commit rename (about 4.5 s in total).
+_REPLACE_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0)
+
+
+def _transient_lock(exc: OSError) -> bool:
+    # Windows: ERROR_ACCESS_DENIED (5) / ERROR_SHARING_VIOLATION (32) while antivirus or
+    # the indexer briefly holds a freshly written file open.
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+
+
+def replace_with_retry(source: Path, target: Path) -> None:
+    """``os.replace`` that rides out a short-lived lock on Windows before giving up."""
+    for delay in (*_REPLACE_DELAYS, None):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            if delay is None or not _transient_lock(exc):
+                raise
+            _logger.warning("文件被占用，%.1f 秒后重试重命名 %s：%s", delay, source, exc)
+            time.sleep(delay)
 
 
 def _fmt_ver(v: int | None) -> str:
@@ -404,7 +428,7 @@ def create_verified_backup(root: Path, plan: UpgradePlan, *, app_version: str) -
         if partial.exists():
             shutil.rmtree(partial)
         _write_backup(root, plan, partial, app_version)
-        os.replace(partial, final)
+        replace_with_retry(partial, final)
         return final
     except (OSError, sqlite3.Error, ValueError) as exc:
         if partial is not None:
@@ -533,7 +557,7 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
                 if targets[rel] == db_target:
                     for suffix in ("-wal", "-shm"):
                         db_target.with_name(db_target.name + suffix).unlink(missing_ok=True)
-                os.replace(temp, targets[rel])
+                replace_with_retry(temp, targets[rel])
         except OSError as exc:
             raise UpgradeBlocked(f"恢复失败：{exc}", "部分文件可能已恢复，请直接重新执行恢复命令。备份目录未被改动。") from exc
     finally:

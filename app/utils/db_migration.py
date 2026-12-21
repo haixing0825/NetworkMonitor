@@ -7,14 +7,13 @@ leaves either the old database or the fully verified new one.
 from __future__ import annotations
 
 import logging
-import os
 import sqlite3
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 from app.utils.database import SCHEMA_VERSION, apply_schema, schema_state
-from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked
+from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked, replace_with_retry
 
 # Tests only: called with "backed_up" (by upgrade_guard), "copied", "migrated", "verified" and "swapped".
 FAULT_HOOK: Callable[[str], None] | None = None
@@ -120,7 +119,7 @@ def migrate_database_via_copy(db_path: Path) -> None:
         copy.close()
         copy = None
         _remove_drained_side_files(db_path)
-        os.replace(copy_path, db_path)
+        replace_with_retry(copy_path, db_path)
         _fault("swapped")
     except (OSError, sqlite3.Error, ValueError) as exc:
         for connection in (source, copy):

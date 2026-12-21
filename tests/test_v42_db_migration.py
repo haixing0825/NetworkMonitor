@@ -141,7 +141,8 @@ class MigrateViaCopyTests(unittest.TestCase):
 
     def test_swap_failure_keeps_old_db(self):
         sha = _sha256(self.db)
-        with mock.patch("app.utils.db_migration.os.replace", side_effect=PermissionError("file in use")):
+        with mock.patch("app.utils.upgrade_guard.os.replace", side_effect=PermissionError("file in use")), \
+                mock.patch("app.utils.upgrade_guard.time.sleep"):
             with self.assertRaises(UpgradeBlocked) as cm:
                 migrate_database_via_copy(self.db)
         self.assertTrue(cm.exception.reason.startswith("数据库升级失败："))
