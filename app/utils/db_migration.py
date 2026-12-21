@@ -14,10 +14,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app.utils.database import SCHEMA_VERSION, apply_schema, schema_state
-from app.utils.upgrade_guard import UpgradeBlocked
+from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked
 
-MIGRATING_SUFFIX = ".migrating"
-# Tests only: called with "copied", "migrated", "verified" and "swapped".
+# Tests only: called with "backed_up" (by upgrade_guard), "copied", "migrated", "verified" and "swapped".
 FAULT_HOOK: Callable[[str], None] | None = None
 
 _FAILURE_HINT = "已保留升级前的数据库，程序未做修改。可重新启动重试，或按回退指南恢复。"

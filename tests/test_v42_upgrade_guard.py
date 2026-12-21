@@ -293,20 +293,25 @@ class VerifiedBackupTests(unittest.TestCase):
     def test_backup_failure_leaves_no_partial_directory(self):
         self._db(SCHEMA_VERSION - 1).close()
         plan = inspect_upgrade(self.root)
-        real_connect = sqlite3.connect
-
-        class FailingBackup(sqlite3.Connection):
-            def backup(self, *args, **kwargs):
-                raise sqlite3.OperationalError("boom")
-
-        def fake_connect(*args, **kwargs):
-            return real_connect(*args, factory=FailingBackup, **kwargs)
-
-        with mock.patch("app.utils.upgrade_guard.sqlite3.connect", side_effect=fake_connect):
+        with mock.patch("app.utils.upgrade_guard._copy_with_sha256", side_effect=OSError("disk full")):
             with self.assertRaises(UpgradeBlocked) as cm:
                 create_verified_backup(self.root, plan, app_version="4.2.0-dev")
         self.assertTrue(cm.exception.reason.startswith("升级前备份失败"))
         self.assertEqual(list((self.root / "data" / "backups").glob("pre-upgrade-*")), [])
+
+    def test_backup_copy_that_reads_back_differently_fails(self):
+        self._db(SCHEMA_VERSION - 1).close()
+        plan = inspect_upgrade(self.root)
+        real = __import__("app.utils.upgrade_guard", fromlist=["_sha256"])._sha256
+
+        def flaky(path):
+            return "0" * 64 if path.name == "monitor.db" and path.parent.name.endswith(".partial") else real(path)
+
+        with mock.patch("app.utils.upgrade_guard._sha256", side_effect=flaky):
+            with self.assertRaises(UpgradeBlocked) as cm:
+                create_verified_backup(self.root, plan, app_version="4.2.0-dev")
+        self.assertIn("sha256 与原库不一致", cm.exception.reason)
+        self.assertEqual(self._backups(), [])
 
     def test_json_copy_failure_leaves_no_partial_directory(self):
         self._db(SCHEMA_VERSION - 1).close()
@@ -433,6 +438,11 @@ class RestoreBackupTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in data.glob("monitor.db*")), ["monitor.db"])
         self.assertTrue((self.root / "config" / "user_extra.json").exists())  # not in the backup: left alone
         self.assertTrue(backup.is_dir())
+
+    def test_restored_database_is_byte_identical_to_the_pre_upgrade_file(self):
+        backup = self._upgrade_and_write_new_data()
+        restore_backup(self.root, backup)
+        self.assertEqual(_tree_hashes(self.root)["data/monitor.db"], self.before["data/monitor.db"])
 
     def test_restore_rejects_tampered_backup(self):
         backup = self._upgrade_and_write_new_data()

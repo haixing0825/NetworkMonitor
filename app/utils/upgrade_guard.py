@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -18,6 +19,12 @@ from app.utils.database import SCHEMA_VERSION
 from app.version import APP_VERSION
 
 SPACE_FACTOR = 2.2
+# With a verified backup of exactly this source already on disk (a retry after a
+# crash), only the migration copy and the config still need room (Ruling R23).
+REUSE_SPACE_FACTOR = 1.2
+MIGRATING_SUFFIX = ".migrating"
+_BACKUP_PREFIX = "pre-upgrade-"
+_logger = logging.getLogger("network_monitor.upgrade")
 
 
 class UpgradeBlocked(RuntimeError):
@@ -39,6 +46,14 @@ class UpgradePlan:
     needs_upgrade: bool
     required_bytes: int
     free_bytes: int
+    # Our own leftovers from a killed run (path, bytes): counted as free, deleted before the backup.
+    leftovers: tuple[tuple[Path, int], ...] = ()
+    # A verified backup of exactly the current source, reused instead of taking another one.
+    reusable_backup: Path | None = None
+
+    @property
+    def reclaimable_bytes(self) -> int:
+        return sum(size for _, size in self.leftovers)
 
 
 def _fmt_ver(v: int | None) -> str:
@@ -125,27 +140,151 @@ def inspect_upgrade(root: Path) -> UpgradePlan:
     needs_upgrade = (config_from is not None and config_from < CONFIG_VERSION) or \
         (db_from is not None and db_from < SCHEMA_VERSION)
 
-    total = _size(db) + _size(db.with_name(db.name + "-wal"))
+    wal_bytes = _size(db.with_name(db.name + "-wal"))
+    total = _size(db) + wal_bytes
     if config_dir.is_dir():
         total += sum(_size(f) for f in config_dir.glob("*.json"))
-    required = math.ceil(SPACE_FACTOR * total)
-    free = shutil.disk_usage(data_dir if data_dir.is_dir() else root).free if needs_upgrade else 0
+    if not needs_upgrade:
+        return UpgradePlan(config_from, db_from, False, math.ceil(SPACE_FACTOR * total), 0)
 
-    if needs_upgrade:
-        for directory in (config_dir, data_dir):
-            if directory.is_dir():
-                _check_writable(directory)
-        if free < required:
-            raise UpgradeBlocked(
-                f"磁盘空间不足，无法安全升级：需要 {_fmt_mb(required)}，可用 {_fmt_mb(free)}。",
-                f"请清理 {data_dir} 所在磁盘后重新启动。",
-            )
+    for directory in (config_dir, data_dir):
+        if directory.is_dir():
+            _check_writable(directory)
+    leftovers = tuple(_find_leftovers(data_dir))
+    reusable = _find_reusable_backup(root, config_from, db_from, wal_bytes)
+    required = math.ceil((REUSE_SPACE_FACTOR if reusable else SPACE_FACTOR) * total)
+    free = shutil.disk_usage(data_dir if data_dir.is_dir() else root).free
+    plan = UpgradePlan(config_from, db_from, True, required, free, leftovers, reusable)
+    if free + plan.reclaimable_bytes < required:
+        raise _space_blocked(plan, data_dir)
+    return plan
 
-    return UpgradePlan(config_from, db_from, needs_upgrade, required, free)
+
+def _tree_size(directory: Path) -> int:
+    try:
+        return sum(_size(p) for p in directory.rglob("*") if p.is_file())
+    except OSError:
+        return 0
+
+
+def _find_leftovers(data_dir: Path) -> list[tuple[Path, int]]:
+    """Files only a killed upgrade leaves behind; none of them is ever authoritative.
+
+    ``monitor.db.migrating`` becomes live only through ``os.replace`` (after which the
+    name is gone), and a ``.partial`` backup directory never carries a final name.
+    """
+    found: list[tuple[Path, int]] = []
+    copy = data_dir / ("monitor.db" + MIGRATING_SUFFIX)
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        path = copy.with_name(copy.name + suffix)
+        if path.is_file():
+            found.append((path, _size(path)))
+    backups = data_dir / "backups"
+    try:
+        partials = sorted(p for p in backups.glob(f"{_BACKUP_PREFIX}*.partial") if p.is_dir())
+    except OSError:
+        partials = []
+    found.extend((p, _tree_size(p)) for p in partials)
+    return found
+
+
+def _backup_dirs(data_dir: Path) -> list[tuple[Path, int]]:
+    """Finished pre-upgrade backup directories with their sizes, oldest name first."""
+    try:
+        dirs = sorted(p for p in (data_dir / "backups").glob(f"{_BACKUP_PREFIX}*")
+                      if p.is_dir() and not p.name.endswith(".partial"))
+    except OSError:
+        return []
+    return [(p, _tree_size(p)) for p in dirs]
+
+
+def _space_blocked(plan: UpgradePlan, data_dir: Path) -> UpgradeBlocked:
+    available = plan.free_bytes + plan.reclaimable_bytes
+    reason = f"磁盘空间不足，无法安全升级：需要 {_fmt_mb(plan.required_bytes)}，可用 {_fmt_mb(available)}"
+    if plan.reclaimable_bytes:
+        reason += f"（含将自动清理的上次升级残留 {_fmt_mb(plan.reclaimable_bytes)}）"
+    hint = f"请清理 {data_dir} 所在磁盘后重新启动。"
+    backups = _backup_dirs(data_dir)
+    if backups:
+        lines = []
+        for path, size in backups:
+            keep = "，本次升级会直接使用它，请保留" if path == plan.reusable_backup else ""
+            lines.append(f"  {path}（{_fmt_mb(size)}{keep}）")
+        hint += ("\n以下是以前升级时留下的备份，确认不再需要回退到对应版本后，可以手动删除以腾出空间：\n"
+                 + "\n".join(lines))
+    hint += "\n请勿删除 monitor.db 和 config 目录。"
+    return UpgradeBlocked(reason + "。", hint)
+
+
+def _light_check_backup_db(path: Path, expected_version: int | None) -> None:
+    """Open a backup database read-only (no side files): version and table list only.
+
+    The full integrity pass runs once, on the migration copy (db_migration._verify).
+    """
+    con = sqlite3.connect(path.resolve().as_uri() + "?immutable=1", uri=True)
+    try:
+        version = int(con.execute("PRAGMA user_version").fetchone()[0])
+        tables = con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    finally:
+        con.close()
+    if not tables:
+        raise sqlite3.DatabaseError("备份数据库中没有任何表")
+    if version != expected_version:
+        raise sqlite3.DatabaseError(f"备份数据库版本 v{version} 与原库 v{expected_version} 不一致")
+
+
+def _find_reusable_backup(root: Path, config_from: int | None, db_from: int | None, wal_bytes: int) -> Path | None:
+    """The newest verified backup taken from exactly the current source, or None.
+
+    Matches on schema/config versions, every config file's sha256 and the source
+    database's sha256 (backups are byte copies of the checkpointed source). A non-empty
+    WAL may hold changes the main file lacks, so it never matches.
+    """
+    if db_from is not None and wal_bytes > 0:
+        return None
+    db = root / "data" / "monitor.db"
+    config_dir = root / "config"
+    configs = {f"config/{p.name}": p for p in sorted(config_dir.glob("*.json"))} if config_dir.is_dir() else {}
+    config_shas: dict[str, str] | None = None
+    source_sha: str | None = None
+    for item in list_verified_backups(root):
+        source, files = item.get("source"), item.get("files")
+        if not isinstance(source, dict) or not isinstance(files, dict):
+            continue  # manifests written before the source fingerprint are never reused
+        if item.get("schema_version") != db_from or item.get("config_version") != config_from:
+            continue
+        if {rel for rel in files if rel.startswith("config/")} != set(configs):
+            continue
+        try:
+            if config_shas is None:
+                config_shas = {rel: _sha256(path) for rel, path in configs.items()}
+            if any(not isinstance(files[rel], dict) or files[rel].get("sha256") != sha
+                   for rel, sha in config_shas.items()):
+                continue
+            info = source.get("monitor.db")
+            if db_from is None:
+                if info is not None or "monitor.db" in files:
+                    continue
+            else:
+                if not isinstance(info, dict) or info.get("bytes") != _size(db):
+                    continue
+                if source_sha is None:
+                    source_sha = _sha256(db)
+                db_file = files.get("monitor.db")
+                if info.get("sha256") != source_sha or not isinstance(db_file, dict) \
+                        or db_file.get("sha256") != source_sha:
+                    continue
+            _verified_backup_files(item["path"])
+            if db_from is not None:
+                _light_check_backup_db(item["path"] / "monitor.db", db_from)
+        except (OSError, sqlite3.Error, UpgradeBlocked) as exc:
+            _logger.warning("升级前备份 %s 无法复用：%s", item["path"], exc)
+            continue
+        return item["path"]
+    return None
 
 
 DEFAULT_PREVIOUS_APP_VERSION = "4.1.1"
-_BACKUP_PREFIX = "pre-upgrade-"
 _BACKUP_HINT = "原配置与数据未做任何修改。请检查磁盘与权限后重新启动。"
 
 
@@ -159,7 +298,7 @@ def _sha256(path: Path) -> str:
 
 def _read_previous_app_version(db_copy: Path) -> str:
     try:
-        con = sqlite3.connect(db_copy)
+        con = sqlite3.connect(db_copy.resolve().as_uri() + "?immutable=1", uri=True)
         try:
             row = con.execute("SELECT value FROM app_state WHERE key='last_app_version'").fetchone()
         finally:
@@ -169,45 +308,68 @@ def _read_previous_app_version(db_copy: Path) -> str:
     return str(row[0]) if row and row[0] else DEFAULT_PREVIOUS_APP_VERSION
 
 
+def _checkpoint_source(db: Path) -> None:
+    """Fold the WAL into ``monitor.db`` so the file alone holds every committed row.
+
+    This rewrites pages of the live file with the content they already have logically;
+    the caller holds the single-instance guard, so nothing else is writing.
+    """
+    con = sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True, timeout=5.0)
+    try:
+        con.execute("PRAGMA busy_timeout = 5000")
+        busy = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    finally:
+        con.close()
+    if busy:
+        raise sqlite3.OperationalError("数据库正被其他程序占用，无法完成检查点")
+    if _size(db.with_name(db.name + "-wal")) > 0:
+        raise ValueError("原库的 -wal 文件在检查点后仍有内容，可能有其他程序正在使用数据库")
+
+
+def _copy_with_sha256(source: Path, dest: Path) -> tuple[int, str]:
+    """Sequential byte copy; returns (bytes, sha256 of the stream read from ``source``)."""
+    digest = hashlib.sha256()
+    copied = 0
+    with source.open("rb") as fin, dest.open("xb") as fout:
+        for chunk in iter(lambda: fin.read(4 * 1024 * 1024), b""):
+            digest.update(chunk)
+            fout.write(chunk)
+            copied += len(chunk)
+        fout.flush()
+        os.fsync(fout.fileno())
+    return copied, digest.hexdigest()
+
+
 def _write_backup(root: Path, plan: UpgradePlan, partial: Path, app_version: str) -> None:
     config_src = root / "config"
     db_src = root / "data" / "monitor.db"
     partial.mkdir(parents=True)
+    files: dict[str, dict[str, int | str]] = {}
+    source: dict[str, dict[str, int | str]] = {}
 
     if config_src.is_dir():
         (partial / "config").mkdir()
-        for source in sorted(config_src.glob("*.json")):
-            shutil.copy2(source, partial / "config" / source.name)
+        for path in sorted(config_src.glob("*.json")):
+            dest = partial / "config" / path.name
+            expected = _sha256(path)
+            shutil.copy2(path, dest)
+            json.loads(dest.read_text(encoding="utf-8"))
+            actual = _sha256(dest)
+            if actual != expected:
+                raise ValueError(f"备份文件 config/{path.name} 与原文件不一致")
+            files[f"config/{path.name}"] = {"bytes": dest.stat().st_size, "sha256": actual}
 
     previous = DEFAULT_PREVIOUS_APP_VERSION
     if plan.db_from is not None and db_src.is_file():
+        _checkpoint_source(db_src)
         dest = partial / "monitor.db"
-        src_con = sqlite3.connect(db_src)
-        try:
-            dst_con = sqlite3.connect(dest)
-            try:
-                src_con.backup(dst_con)
-            finally:
-                dst_con.close()
-        finally:
-            src_con.close()
-        check = sqlite3.connect(dest)
-        try:
-            result = check.execute("PRAGMA quick_check").fetchone()
-            version = int(check.execute("PRAGMA user_version").fetchone()[0])
-        finally:
-            check.close()
-        if not result or result[0] != "ok":
-            raise sqlite3.DatabaseError(f"备份数据库校验未通过：{result[0] if result else '无结果'}")
-        if version != plan.db_from:
-            raise sqlite3.DatabaseError(f"备份数据库版本 v{version} 与原库 v{plan.db_from} 不一致")
+        copied, source_sha = _copy_with_sha256(db_src, dest)
+        # Verify by reading every byte back, then a light open (version and tables).
+        if _sha256(dest) != source_sha:
+            raise ValueError("备份数据库校验未通过：sha256 与原库不一致")
+        _light_check_backup_db(dest, plan.db_from)
         previous = _read_previous_app_version(dest)
-
-    files: dict[str, dict[str, int | str]] = {}
-    for path in sorted(p for p in partial.rglob("*") if p.is_file()):
-        if path.suffix == ".json":
-            json.loads(path.read_text(encoding="utf-8"))
-        files[path.relative_to(partial).as_posix()] = {"bytes": path.stat().st_size, "sha256": _sha256(path)}
+        files["monitor.db"] = source["monitor.db"] = {"bytes": copied, "sha256": source_sha}
 
     manifest = {
         "app_version": app_version,
@@ -215,13 +377,15 @@ def _write_backup(root: Path, plan: UpgradePlan, partial: Path, app_version: str
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "config_version": plan.config_from,
         "schema_version": plan.db_from,
-        "files": files,
+        "files": dict(sorted(files.items())),
+        # The source the backup was taken from; a retry reuses the backup only on a match.
+        "source": source,
     }
     (partial / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def create_verified_backup(root: Path, plan: UpgradePlan, *, app_version: str) -> Path:
-    """Copy config JSON and the database (SQLite backup API) into a verified pre-upgrade directory."""
+    """Copy config JSON and the checkpointed database byte for byte into a verified pre-upgrade directory."""
     root = Path(root)
     backups = root / "data" / "backups"
     for stale in backups.glob(f"{_BACKUP_PREFIX}*.partial"):  # left behind by a crashed run
@@ -248,22 +412,46 @@ def create_verified_backup(root: Path, plan: UpgradePlan, *, app_version: str) -
         raise UpgradeBlocked(f"升级前备份失败：{exc}", _BACKUP_HINT) from exc
 
 
+def _remove_leftovers(plan: UpgradePlan) -> None:
+    # Safe: the caller holds the single-instance guard and none of these is authoritative.
+    for path, size in plan.leftovers:
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise UpgradeBlocked(
+                f"无法清理上次升级留下的临时文件：{path}（{exc}）",
+                "请确认没有其他程序占用该文件后重新启动，或手动删除它。原配置与数据未做任何修改。",
+            ) from exc
+        _logger.info("已清理上次升级留下的临时文件：%s（%s）", path, _fmt_mb(size))
+
+
 def ensure_upgrade_safe(root: Path) -> Path | None:
     """Inspect the install and, when an upgrade is needed, take a verified backup first.
 
-    An older database is then migrated on a verified copy; config migration happens
-    later in ``ConfigManager.load_settings``.
+    Leftovers of a killed run are removed first, and a verified backup of exactly the
+    current data is reused instead of taking another. An older database is then
+    migrated on a verified copy; config migration happens later in
+    ``ConfigManager.load_settings``.
     """
     # Imported here: db_migration imports UpgradeBlocked from this module.
-    from app.utils.db_migration import migrate_database_via_copy
+    from app.utils import db_migration
 
     root = Path(root)
     plan = inspect_upgrade(root)
     if not plan.needs_upgrade:
         return None
-    backup = create_verified_backup(root, plan, app_version=APP_VERSION)
+    _remove_leftovers(plan)
+    if plan.reusable_backup is not None:
+        backup = plan.reusable_backup
+        _logger.info("复用上次升级时已校验的备份：%s", backup)
+    else:
+        backup = create_verified_backup(root, plan, app_version=APP_VERSION)
+    db_migration._fault("backed_up")
     if plan.db_from is not None and plan.db_from < SCHEMA_VERSION:
-        migrate_database_via_copy(root / "data" / "monitor.db")
+        db_migration.migrate_database_via_copy(root / "data" / "monitor.db")
     return backup
 
 
