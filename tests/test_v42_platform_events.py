@@ -284,6 +284,24 @@ class AlertEnginePlatformEventTests(unittest.TestCase):
         engine.process(b2, _res("timeout"))
         self.assertEqual(engine.platform_events.open_events(), [])
 
+    def test_baseline_hold_is_logged_once_per_episode(self) -> None:
+        engine, _, _, b1, b2, dev = self._baseline_setup()
+        held = "目标 D 因全部内网基准点异常，已暂缓告警"
+
+        def outage_cycles(count: int) -> list[str]:
+            with self.assertLogs(_LOG, "INFO") as logs:
+                _LOG.setLevel(logging.INFO)
+                for _ in range(count):
+                    engine.process(b1, _res("timeout"))
+                    engine.process(b2, _res("timeout"))
+                    engine.process(dev, _res("timeout"))
+            return [line for line in logs.output if held in line]
+
+        self.assertEqual(len(outage_cycles(5)), 1)
+        engine.process(b1, _res("ok"))  # the hold episode ends
+        self.assertEqual(engine.platform_events.open_events(), [])
+        self.assertEqual(len(outage_cycles(3)), 1)  # a new episode logs again
+
     def test_baseline_flag_null_is_not_a_baseline(self) -> None:
         engine, _, _, b1, b2, dev = self._baseline_setup()
         engine.update_targets_topology([{**b1, "baseline": None}, {**b2, "baseline": None}, dev])

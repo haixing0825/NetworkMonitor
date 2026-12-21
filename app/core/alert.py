@@ -13,7 +13,7 @@ from typing import Any
 
 from app.core.desktop_alert import as_bool
 from app.core.ops_reports import find_down_ancestor
-from app.core.platform_events import PlatformEvent, PlatformEventEngine
+from app.core.platform_events import BASELINE_RULE, PlatformEvent, PlatformEventEngine
 from app.integrations.wechat import WeChatNotifier
 from app.utils.database import MonitorDatabase
 
@@ -183,6 +183,8 @@ class AlertEngine:
         self._last_correlation_alert: datetime | None = None
         self._latest_status_by_name: dict[str, str] = {}
         self._targets_by_name: dict[str, dict[str, Any]] = {}
+        # Checks whose baseline hold was logged in the current baseline:all episode.
+        self._baseline_hold_logged: set[str] = set()
         self._lock = threading.Lock()
 
     @property
@@ -227,6 +229,9 @@ class AlertEngine:
         except Exception:
             self.logger.exception("平台事件判定失败：%s", target.get("name", "未知"))
             return
+        if any(event.rule_key == BASELINE_RULE for event in (*opened, *closed)):
+            with self._lock:
+                self._baseline_hold_logged.clear()  # a new hold episode logs again
         for action, events in (("close", closed), ("open", opened)):
             for event in events:
                 self._publish_platform_event(action, event)
@@ -342,7 +347,12 @@ class AlertEngine:
                 return None
 
         if self.platform_events.holds_device_alert(target):
-            self.logger.info("目标 %s 因全部内网基准点异常，已暂缓告警", t_name)
+            key = self._key(target)
+            with self._lock:
+                first = key not in self._baseline_hold_logged
+                self._baseline_hold_logged.add(key)
+            if first:  # once per hold episode, not every cycle
+                self.logger.info("目标 %s 因全部内网基准点异常，已暂缓告警", t_name)
             return None
 
         if is_target_muted(target):
