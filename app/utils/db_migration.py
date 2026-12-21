@@ -1,0 +1,143 @@
+"""Upgrade the SQLite schema on a verified copy, then swap the copy in atomically (R1.2).
+
+The original database file is never written to: until ``os.replace`` succeeds it
+stays byte-for-byte as the previous version left it, so a crash at any point
+leaves either the old database or the fully verified new one.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from app.utils.database import SCHEMA_VERSION, apply_schema, schema_state
+from app.utils.upgrade_guard import UpgradeBlocked
+
+MIGRATING_SUFFIX = ".migrating"
+# Tests only: called with "copied", "migrated", "verified" and "swapped".
+FAULT_HOOK: Callable[[str], None] | None = None
+
+_FAILURE_HINT = "已保留升级前的数据库，程序未做修改。可重新启动重试，或按回退指南恢复。"
+_logger = logging.getLogger("network_monitor.upgrade")
+
+
+def _fault(point: str) -> None:
+    if FAULT_HOOK is not None:
+        FAULT_HOOK(point)
+
+
+def table_counts(connection: sqlite3.Connection) -> dict[str, int]:
+    """Row count of every user table (SQLite's internal tables excluded)."""
+    names = [
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    ]
+    counts = {}
+    for name in names:
+        quoted = '"' + name.replace('"', '""') + '"'
+        counts[name] = int(connection.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()[0])
+    return counts
+
+
+def _user_version(connection: sqlite3.Connection) -> int:
+    return int(connection.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _remove_copy(copy_path: Path) -> None:
+    # A stale hot journal next to a fresh copy would be rolled back into it, so
+    # every side file of the copy goes too.
+    for suffix in ("-journal", "-wal", "-shm", ""):
+        copy_path.with_name(copy_path.name + suffix).unlink(missing_ok=True)
+
+
+def _verify(source: sqlite3.Connection, copy: sqlite3.Connection) -> None:
+    expected = table_counts(source)
+    if "app_state" in expected:
+        keys = {str(row[0]) for row in source.execute("SELECT key FROM app_state")}
+        expected["app_state"] = len(keys | schema_state().keys())
+    actual = table_counts(copy)
+    for table, count in expected.items():
+        if actual.get(table) != count:
+            raise ValueError(f"表 {table} 行数不一致：原库 {count} 行，副本 {actual.get(table)} 行")
+    check = copy.execute("PRAGMA quick_check").fetchone()
+    if not check or check[0] != "ok":
+        raise ValueError(f"副本完整性校验未通过：{check[0] if check else '无结果'}")
+    version = _user_version(copy)
+    if version != SCHEMA_VERSION:
+        raise ValueError(f"副本版本 v{version} 与目标 v{SCHEMA_VERSION} 不一致")
+
+
+def _remove_drained_side_files(db_path: Path) -> None:
+    wal = db_path.with_name(db_path.name + "-wal")
+    if wal.exists() and wal.stat().st_size > 0:
+        raise ValueError("原库的 -wal 文件在检查点后仍有内容，可能有其他程序正在使用数据库")
+    wal.unlink(missing_ok=True)
+    db_path.with_name(db_path.name + "-shm").unlink(missing_ok=True)
+
+
+def migrate_database_via_copy(db_path: Path) -> None:
+    """Upgrade ``db_path`` to SCHEMA_VERSION; a no-op when it is already current."""
+    db_path = Path(db_path)
+    copy_path = db_path.with_name(db_path.name + MIGRATING_SUFFIX)
+    started = time.monotonic()
+    source: sqlite3.Connection | None = None
+    copy: sqlite3.Connection | None = None
+    try:
+        _remove_copy(copy_path)
+        # mode=rw: never create an empty database where the old one is expected.
+        source = sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=5.0)
+        source.execute("PRAGMA busy_timeout = 5000")
+        busy = source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        if busy:
+            raise sqlite3.OperationalError("数据库正被其他程序占用，无法完成检查点")
+        from_version = _user_version(source)
+        if from_version >= SCHEMA_VERSION:
+            return
+        before = table_counts(source)
+        total = sum(before.values())
+        _logger.info("开始迁移数据库：v%d → v%d，%d 张表共 %d 行", from_version, SCHEMA_VERSION, len(before), total)
+
+        copy = sqlite3.connect(copy_path)
+        source.backup(copy)
+        # Rollback journal on the copy keeps all of its content inside the one file
+        # that gets renamed; MonitorDatabase switches it back to WAL on open.
+        copy.execute("PRAGMA journal_mode = DELETE")
+        _fault("copied")
+
+        apply_schema(copy)
+        _fault("migrated")
+
+        _verify(source, copy)
+        _fault("verified")
+
+        # Windows cannot replace a file that still has an open handle.
+        source.close()
+        source = None
+        copy.close()
+        copy = None
+        _remove_drained_side_files(db_path)
+        os.replace(copy_path, db_path)
+        _fault("swapped")
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        for connection in (source, copy):
+            if connection is not None:
+                connection.close()
+        source = copy = None
+        try:
+            _remove_copy(copy_path)
+        except OSError:
+            pass  # the next start removes it before copying again
+        raise UpgradeBlocked(f"数据库升级失败：{exc}", _FAILURE_HINT) from exc
+    finally:
+        for connection in (source, copy):
+            if connection is not None:
+                connection.close()
+    _logger.info(
+        "数据库迁移完成：v%d → v%d，共 %d 行，耗时 %.2f 秒",
+        from_version, SCHEMA_VERSION, total, time.monotonic() - started,
+    )

@@ -21,6 +21,7 @@ from app.utils.upgrade_guard import (
     inspect_upgrade,
     list_verified_backups,
 )
+from tests._v3_database import create_v3_database
 
 
 class FatalNoticeTests(unittest.TestCase):
@@ -225,10 +226,6 @@ class InspectUpgradeTests(unittest.TestCase):
         self.assertEqual(before, snap())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class VerifiedBackupTests(unittest.TestCase):
     def setUp(self):
         base = tempfile.mkdtemp()
@@ -335,13 +332,13 @@ class VerifiedBackupTests(unittest.TestCase):
         self.assertEqual(self._backups(), [])
 
     def test_ensure_upgrade_safe_backs_up_old_data(self):
-        self._db(SCHEMA_VERSION - 1).close()
+        create_v3_database(self.db, history_rows=1)
         d = ensure_upgrade_safe(self.root)
         self.assertIsNotNone(d)
         self.assertTrue((d / "manifest.json").is_file())
 
     def test_list_verified_backups_skips_partial_and_bad_manifest(self):
-        self._db(SCHEMA_VERSION - 1).close()
+        create_v3_database(self.db, history_rows=1)
         d = ensure_upgrade_safe(self.root)
         backups = self.root / "data" / "backups"
         (backups / "pre-upgrade-x-1.partial").mkdir()
@@ -350,3 +347,7 @@ class VerifiedBackupTests(unittest.TestCase):
         items = list_verified_backups(self.root)
         self.assertEqual([i["path"] for i in items], [d])
         self.assertIn("files", items[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

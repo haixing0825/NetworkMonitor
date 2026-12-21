@@ -9,7 +9,14 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+from app.version import APP_VERSION
+
+SCHEMA_VERSION = 4
+
+
+def schema_state() -> dict[str, str]:
+    """The app_state rows apply_schema upserts on every run."""
+    return {"schema_version": str(SCHEMA_VERSION), "last_app_version": APP_VERSION}
 
 
 def _decode_metrics(raw: Any) -> dict[str, Any]:
@@ -22,6 +29,147 @@ def _decode_metrics(raw: Any) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
     except (ValueError, TypeError):
         return {}
+
+
+def apply_schema(connection: sqlite3.Connection) -> None:
+    """Create or upgrade every table in place; safe to run repeatedly.
+
+    Ends by stamping ``user_version`` with SCHEMA_VERSION (never lowering it) and
+    recording the running app version in ``app_state.last_app_version``.
+    """
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS check_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_name TEXT NOT NULL,
+            target_addr TEXT NOT NULL,
+            check_type TEXT NOT NULL,
+            status TEXT NOT NULL,
+            latency REAL,
+            error_msg TEXT,
+            check_time TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_history_time ON check_history(check_time)")
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_history_target_latest
+        ON check_history(target_name, target_addr, check_type, id DESC)
+        """
+    )
+    # The monitor wall aggregates at most 24 hours for configured
+    # targets.  This index keeps that bounded read responsive even
+    # when the local history has grown over several weeks.
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_history_target_time
+        ON check_history(target_name, target_addr, check_type, check_time)
+        """
+    )
+    # Non-destructive migration: older databases predate the SNMP
+    # detail column, so retain their history and add it in place.
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(check_history)")}
+    if "detail" not in columns:
+        connection.execute("ALTER TABLE check_history ADD COLUMN detail TEXT")
+    if "metrics_json" not in columns:
+        connection.execute("ALTER TABLE check_history ADD COLUMN metrics_json TEXT")
+    if "error_kind" not in columns:
+        connection.execute("ALTER TABLE check_history ADD COLUMN error_kind TEXT")
+
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inspection_runs (
+            run_id TEXT PRIMARY KEY,
+            inspection_type TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            status TEXT NOT NULL,
+            target_count INTEGER NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inspection_items (
+            run_id TEXT NOT NULL,
+            target_key TEXT NOT NULL,
+            target_name TEXT NOT NULL,
+            target_addr TEXT NOT NULL,
+            check_type TEXT NOT NULL,
+            status TEXT NOT NULL,
+            latency REAL,
+            error_msg TEXT,
+            detail TEXT,
+            check_time TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (run_id, target_key),
+            FOREIGN KEY (run_id) REFERENCES inspection_runs(run_id)
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inspection_started ON inspection_runs(inspection_type, started_at DESC)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inspection_items_status ON inspection_items(run_id, status)"
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS alert_states (
+            target_key TEXT PRIMARY KEY,
+            failures INTEGER NOT NULL,
+            alerted INTEGER NOT NULL,
+            last_alert TEXT,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    # Small durable key-value bag for cross-restart flags such as
+    # "the daily report for YYYY-MM-DD was already sent".
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS app_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS incident_notes (
+            incident_id TEXT PRIMARY KEY,
+            resolution TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS platform_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rule_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            detail_json TEXT NOT NULL DEFAULT '[]',
+            opened_at TEXT NOT NULL,
+            closed_at TEXT
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_platform_events_open ON platform_events(rule_key, closed_at)"
+    )
+    now = datetime.now().isoformat(timespec="seconds")
+    connection.executemany(
+        """INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
+        [(key, value, now) for key, value in schema_state().items()],
+    )
+    current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if current_version < SCHEMA_VERSION:
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    connection.commit()
 
 
 class MonitorDatabase:
@@ -49,22 +197,6 @@ class MonitorDatabase:
         connection.execute("PRAGMA busy_timeout = 5000")
         return connection
 
-    def _backup_before_migration(self, connection: sqlite3.Connection, from_ver: int) -> Path | None:
-        """Create a consistent SQLite backup copy before upgrading an older schema."""
-        backup_dir = self.db_path.parent / "backups"
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_path = backup_dir / f"{self.db_path.name}.pre-v{SCHEMA_VERSION}-from-v{from_ver}-{stamp}.bak"
-        try:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            dest = sqlite3.connect(backup_path, timeout=5.0)
-            try:
-                connection.backup(dest)
-            finally:
-                dest.close()
-            return backup_path
-        except Exception:
-            return None
-
     def get_schema_version(self) -> int:
         """Return the current SQLite PRAGMA user_version integer."""
         connection = self._connect()
@@ -77,133 +209,20 @@ class MonitorDatabase:
     def initialize(self) -> None:
         connection = self._connect()
         try:
-            existing_tables = {
-                str(r[0])
-                for r in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            }
-            cur_ver_row = connection.execute("PRAGMA user_version").fetchone()
-            current_version = int(cur_ver_row[0]) if cur_ver_row else 0
-            if existing_tables and current_version < SCHEMA_VERSION:
-                self._backup_before_migration(connection, current_version)
+            has_tables = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+            ).fetchone()
+            current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if has_tables and current_version < SCHEMA_VERSION:
+                # Imported here: upgrade_guard imports SCHEMA_VERSION from this module.
+                from app.utils.upgrade_guard import UpgradeBlocked
 
+                raise UpgradeBlocked(
+                    "数据库需要升级，但未经过升级前检查",
+                    "请通过网哨主程序启动以完成带备份的升级。",
+                )
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS check_history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    target_name TEXT NOT NULL,
-                    target_addr TEXT NOT NULL,
-                    check_type TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    latency REAL,
-                    error_msg TEXT,
-                    check_time TEXT NOT NULL
-                )
-                """
-            )
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_history_time ON check_history(check_time)")
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_history_target_latest
-                ON check_history(target_name, target_addr, check_type, id DESC)
-                """
-            )
-            # The monitor wall aggregates at most 24 hours for configured
-            # targets.  This index keeps that bounded read responsive even
-            # when the local history has grown over several weeks.
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_history_target_time
-                ON check_history(target_name, target_addr, check_type, check_time)
-                """
-            )
-            # Non-destructive migration: older databases predate the SNMP
-            # detail column, so retain their history and add it in place.
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(check_history)")}
-            if "detail" not in columns:
-                connection.execute("ALTER TABLE check_history ADD COLUMN detail TEXT")
-            if "metrics_json" not in columns:
-                connection.execute("ALTER TABLE check_history ADD COLUMN metrics_json TEXT")
-
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS inspection_runs (
-                    run_id TEXT PRIMARY KEY,
-                    inspection_type TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    finished_at TEXT,
-                    status TEXT NOT NULL,
-                    target_count INTEGER NOT NULL
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS inspection_items (
-                    run_id TEXT NOT NULL,
-                    target_key TEXT NOT NULL,
-                    target_name TEXT NOT NULL,
-                    target_addr TEXT NOT NULL,
-                    check_type TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    latency REAL,
-                    error_msg TEXT,
-                    detail TEXT,
-                    check_time TEXT,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (run_id, target_key),
-                    FOREIGN KEY (run_id) REFERENCES inspection_runs(run_id)
-                )
-                """
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_inspection_started ON inspection_runs(inspection_type, started_at DESC)"
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_inspection_items_status ON inspection_items(run_id, status)"
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS alert_states (
-                    target_key TEXT PRIMARY KEY,
-                    failures INTEGER NOT NULL,
-                    alerted INTEGER NOT NULL,
-                    last_alert TEXT,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            # Small durable key-value bag for cross-restart flags such as
-            # "the daily report for YYYY-MM-DD was already sent".
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS app_state (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS incident_notes (
-                    incident_id TEXT PRIMARY KEY,
-                    resolution TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            if current_version < SCHEMA_VERSION:
-                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                connection.execute(
-                    """INSERT INTO app_state (key, value, updated_at)
-                    VALUES ('schema_version', ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
-                    (str(SCHEMA_VERSION), self._timestamp()),
-                )
-            connection.commit()
+            apply_schema(connection)
         finally:
             connection.close()
 

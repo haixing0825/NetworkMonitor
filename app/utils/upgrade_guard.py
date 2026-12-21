@@ -246,12 +246,22 @@ def create_verified_backup(root: Path, plan: UpgradePlan, *, app_version: str) -
 
 
 def ensure_upgrade_safe(root: Path) -> Path | None:
-    """Inspect the install and, when an upgrade is needed, take a verified backup first."""
+    """Inspect the install and, when an upgrade is needed, take a verified backup first.
+
+    An older database is then migrated on a verified copy; config migration happens
+    later in ``ConfigManager.load_settings``.
+    """
+    # Imported here: db_migration imports UpgradeBlocked from this module.
+    from app.utils.db_migration import migrate_database_via_copy
+
     root = Path(root)
     plan = inspect_upgrade(root)
     if not plan.needs_upgrade:
         return None
-    return create_verified_backup(root, plan, app_version=APP_VERSION)
+    backup = create_verified_backup(root, plan, app_version=APP_VERSION)
+    if plan.db_from is not None and plan.db_from < SCHEMA_VERSION:
+        migrate_database_via_copy(root / "data" / "monitor.db")
+    return backup
 
 
 def list_verified_backups(root: Path) -> list[dict]:

@@ -35,6 +35,9 @@ class MonitorCore:
 def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     """Load config, open the database and wire engine + runtime (nothing is started)."""
     config = config or ConfigManager()
+    # Attach the log file before the upgrade guard so migration progress is recorded;
+    # the configured level is applied once settings are loaded below.
+    setup_logging(config.root / "logs")
     ensure_upgrade_safe(config.root)
     config.ensure_files()
     set_custom_profiles(load_custom_profiles(config.custom_oid_profiles_path))
