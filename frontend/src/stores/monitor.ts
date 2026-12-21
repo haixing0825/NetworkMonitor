@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { api, isReadonlyMode, withSession } from "../api/client";
-import type { Snapshot, TargetRow } from "../types/monitor";
+import type { PlatformHealth, Snapshot, TargetRow } from "../types/monitor";
 
 export const POLL_INTERVAL_MS = 5000;
 const REFRESH_DEBOUNCE_MS = 300;
@@ -18,6 +18,8 @@ interface MonitorState {
   daemonExited: boolean;
   /** A newer browser window took over (browser mode); this one no longer updates. */
   superseded: boolean;
+  /** Open platform events (local mode only), from /platform-health. */
+  openPlatformEventCount: number;
   lastUpdatedAt: number | null;
   now: number;
 }
@@ -39,6 +41,7 @@ export const useMonitorStore = defineStore("monitor", {
     connectionLost: false,
     daemonExited: false,
     superseded: false,
+    openPlatformEventCount: 0,
     lastUpdatedAt: null,
     now: Date.now(),
   }),
@@ -100,6 +103,17 @@ export const useMonitorStore = defineStore("monitor", {
       }
     },
 
+    /** Authoritative count: refetched, never incremented (open/close of one rule_key must not double count). */
+    async refreshPlatformEventCount(): Promise<void> {
+      if (isReadonlyMode()) return;
+      try {
+        const health = await api.get<PlatformHealth>("/platform-health");
+        this.openPlatformEventCount = health.platform_events?.open?.length ?? 0;
+      } catch {
+        // keep the last known count
+      }
+    },
+
     applySnapshot(snap: Snapshot): void {
       this.snapshot = snap;
       this.targets = snap.targets ?? [];
@@ -118,6 +132,7 @@ export const useMonitorStore = defineStore("monitor", {
     start(): void {
       if (!clockTimer) clockTimer = setInterval(() => { this.now = Date.now(); }, 1000);
       void this.fetchSnapshotOnce();
+      void this.refreshPlatformEventCount();
       if (isReadonlyMode() || typeof EventSource === "undefined") {
         this.startPolling();
         return;
@@ -157,6 +172,7 @@ export const useMonitorStore = defineStore("monitor", {
           this.scheduleRefresh();
         }
       });
+      source.addEventListener("platform_event", () => { void this.refreshPlatformEventCount(); });
       source.addEventListener("heartbeat", () => {
         if (this.connectionLost) this.handleSseConnected();
       });

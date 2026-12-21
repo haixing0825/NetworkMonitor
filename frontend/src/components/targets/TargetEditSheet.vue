@@ -4,6 +4,7 @@ import { api, encodeKey } from "../../api/client";
 import { showToast, toastError } from "../../composables/toast";
 import { useMonitorStore } from "../../stores/monitor";
 import type { TargetRow } from "../../types/monitor";
+import { kindHint, kindLabel } from "../../utils/kinds";
 import { formatLatency } from "../../utils/status";
 import NmButton from "../ui/NmButton.vue";
 import NmSegmented from "../ui/NmSegmented.vue";
@@ -15,7 +16,7 @@ const DEFAULTS = {
   name: "", address: "", check_type: "ping", device_role: "other", group: "默认", interval: 60,
   alert_enabled: true, enabled: true, snmp_port: 161, snmp_version: "v2c", snmp_community: "public",
   snmp_v3_user: "", snmp_v3_auth_proto: "SHA", snmp_v3_auth_key: "", snmp_v3_priv_proto: "AES", snmp_v3_priv_key: "",
-  snmp_critical_ports: "", http_expected_text: "", http_timeout_seconds: 5, http_verify_tls: true, notes: "",
+  snmp_critical_ports: "", http_expected_text: "", http_timeout_seconds: 5, http_verify_tls: true, notes: "", baseline: false,
   parent: "", asset_tag: "", location: "", owner: "", warranty_until: "", ssh_credential_id: "", ssh_vendor: "auto",
 };
 type Draft = typeof DEFAULTS;
@@ -29,7 +30,10 @@ const store = useMonitorStore();
 const draft = reactive<Draft>({ ...DEFAULTS });
 const saving = ref(false);
 const testing = ref(false);
-const testResult = ref<{ status: string; latency: number | null; error_msg?: string; detail?: string } | null>(null);
+interface TestResult { status: string; latency: number | null; error_msg?: string; detail?: string; error_kind?: string; error_kind_label?: string; error_kind_hint?: string }
+const testResult = ref<TestResult | null>(null);
+const unknownLabel = computed(() => testResult.value?.error_kind_label || kindLabel(testResult.value?.error_kind) || "未知");
+const unknownHint = computed(() => testResult.value?.error_kind_hint || kindHint(testResult.value?.error_kind));
 const suggestedName = ref("");
 const error = ref("");
 const credentials = ref<{ id: string; name: string; username: string }[]>([]);
@@ -75,7 +79,7 @@ async function testConnection(): Promise<void> {
   testResult.value = null;
   error.value = "";
   try {
-    const res = await api.post<{ result: { status: string; latency: number | null; error_msg?: string; detail?: string }; suggested_name: string }>(
+    const res = await api.post<{ result: TestResult; suggested_name: string }>(
       "/targets/test-connection", { ...payload(), source_key: props.target?.key ?? "" },
     );
     testResult.value = res.result;
@@ -136,6 +140,8 @@ async function save(): Promise<void> {
           <label class="sw"><NmSwitch v-model="draft.enabled" label="启用监控" /><span>启用监控</span></label>
           <label class="sw"><NmSwitch v-model="draft.alert_enabled" label="发送告警" /><span>发送告警</span></label>
         </div>
+        <label class="sw baseline"><input v-model="draft.baseline" type="checkbox" /><span>作为内网基准点</span></label>
+        <p class="baseline-help">至少配置 2 个基准点；全部无响应时暂缓其他设备告警</p>
       </fieldset>
 
       <fieldset v-if="draft.check_type === 'http'">
@@ -200,9 +206,11 @@ async function save(): Promise<void> {
     </form>
 
     <div v-if="testResult" class="sheet-card test-result" role="status">
-      <NmStatusBadge :status="testResult.status === 'up' ? 'up' : 'down'" :label="testResult.status === 'up' ? '连接成功' : '连接失败'" />
+      <NmStatusBadge v-if="testResult.status === 'unknown'" status="unknown" :label="unknownLabel" :title="unknownHint || undefined" />
+      <NmStatusBadge v-else :status="testResult.status === 'up' ? 'up' : 'down'" :label="testResult.status === 'up' ? '连接成功' : '连接失败'" />
       <span class="num">{{ formatLatency(testResult.latency) }}</span>
-      <span class="cell-ellipsis" :title="testResult.error_msg || testResult.detail">{{ testResult.error_msg || testResult.detail }}</span>
+      <span class="cell-ellipsis" :title="testResult.status === 'unknown' ? unknownHint || testResult.error_msg : testResult.error_msg || testResult.detail">{{ testResult.error_msg || testResult.detail }}</span>
+      <span v-if="testResult.status === 'unknown' && unknownHint" class="unknown-hint">{{ unknownHint }}</span>
       <NmButton v-if="suggestedName && suggestedName !== draft.name" size="sm" variant="quiet" @click="draft.name = suggestedName">使用设备名「{{ suggestedName }}」</NmButton>
     </div>
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
@@ -219,6 +227,9 @@ async function save(): Promise<void> {
 /* Field, fieldset and row2 styles live in styles/forms.css. */
 .switches { display: flex; gap: 20px; }
 .sw { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink); }
+.baseline { margin-top: 8px; }
+.baseline-help { font-size: 12px; color: var(--ink-secondary); margin: 2px 0 0; }
+.unknown-hint { font-size: 12px; color: var(--ink-secondary); }
 .sw-inline { height: 32px; }
 .test-result { display: flex; align-items: center; gap: 12px; font-size: 13px; }
 </style>

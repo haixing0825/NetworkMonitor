@@ -27,6 +27,11 @@ export interface TargetRow {
   muted_until?: string;
   notes?: string;
   snmp_critical_ports?: string;
+  /** Collection-result classification (V4.2). The LAN read-only rows carry no hint. */
+  error_kind?: string;
+  error_kind_label?: string;
+  error_kind_hint?: string;
+  baseline?: boolean;
   [field: string]: unknown;
 }
 
@@ -47,4 +52,42 @@ export interface Snapshot {
   topology_positions: Record<string, unknown>;
   overview: Record<string, unknown>;
   warranty_warnings: unknown[];
+}
+
+export interface PlatformEventOpen {
+  rule_key: string;
+  title: string;
+  affected: string[];
+  open_notified: boolean;
+}
+
+export interface PlatformEventRecent {
+  rule_key: string;
+  title: string;
+  opened_at: string | null;
+  closed_at: string | null;
+  affected?: string[];
+}
+
+export interface UnknownCheck {
+  name: string;
+  check_type: string;
+  error_kind: string;
+  label: string;
+  hint: string;
+}
+
+export interface PlatformHealth {
+  scheduler: { heartbeat_at: string | null; heartbeat_age_s: number | null; in_flight: number; due_backlog: number };
+  last_success_at: string | null;
+  storage_errors: { count: number; last: { time: string; target: string; error: string } | null };
+  disk: { path: string; free_bytes: number | null; total_bytes: number | null };
+  latest_backup: { path: string; created_at: string | null; app_version: string | null } | null;
+  notifications: { count_24h: number; last: { time: string; channel: string; error: string } | null };
+  collection: {
+    by_kind: Record<string, number>;
+    stale: number;
+    unknown_checks: UnknownCheck[];
+  };
+  platform_events: { open: PlatformEventOpen[]; recent: PlatformEventRecent[] };
 }

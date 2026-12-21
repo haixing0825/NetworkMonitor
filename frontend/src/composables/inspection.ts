@@ -9,6 +9,7 @@ interface RunSummary {
   completed?: number;
   up?: number;
   down?: number;
+  unknown?: number;
   pending?: number;
 }
 
@@ -28,7 +29,9 @@ export function useInspection() {
     const t = today.value;
     if (!t.status || t.status === "not_started") return t.total ? `未开始（${t.total} 个网页）` : "无网页目标";
     const down = t.down ?? 0;
-    return down ? `${t.completed ?? 0}/${t.total ?? 0} · ${down} 项失败` : `${t.completed ?? 0}/${t.total ?? 0} 正常`;
+    const unknown = t.unknown ?? 0;
+    const base = down ? `${t.completed ?? 0}/${t.total ?? 0} · ${down} 项失败` : `${t.completed ?? 0}/${t.total ?? 0} 正常`;
+    return unknown ? `${base} · 未知 ${unknown}` : base;
   });
   const hasFailures = computed(() => !running.value && (today.value.down ?? 0) > 0);
 

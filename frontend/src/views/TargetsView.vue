@@ -7,6 +7,7 @@ import { useInspection } from "../composables/inspection";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
+import { kindHint } from "../utils/kinds";
 import { CHECK_TYPE_LABELS, categoryOf, compareRows, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../utils/status";
 import BatchImportSheet from "../components/targets/BatchImportSheet.vue";
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
@@ -184,6 +185,14 @@ function goDiscovery(): void {
   void router?.push({ path: "/tools", query: { tool: "snmp-discovery" } });
 }
 
+/** Unknown rows show why (collector-side problem) instead of a bare "等待结果". */
+function unknownLabel(row: TargetRow): string {
+  return uiStatus(row) === "unknown" && row.status === "unknown" ? String(row.error_kind_label || "未知") : "";
+}
+function unknownHint(row: TargetRow): string {
+  return String(row.error_kind_hint || kindHint(row.error_kind) || "");
+}
+
 function rowClass(row: TargetRow): Record<string, boolean> {
   const s = uiStatus(row);
   return { "row-down": s === "down", selected: detailOpen.value && detailTarget.value?.key === row.key, muted: Boolean(row.muted) };
@@ -249,7 +258,7 @@ function rowClass(row: TargetRow): Record<string, boolean> {
           <tbody>
             <tr v-for="row in rows" :key="row.key" :class="rowClass(row)" tabindex="0"
                 @click="openDetail(row)" @keydown.enter="openDetail(row)" @contextmenu="onContextMenu(row, $event)">
-              <td><NmStatusBadge :status="uiStatus(row)" /><span v-if="row.muted" class="mute-mark" title="已静默">静默</span></td>
+              <td><span :title="unknownLabel(row) ? unknownHint(row) || undefined : undefined"><NmStatusBadge :status="uiStatus(row)" :label="unknownLabel(row)" /></span><span v-if="row.muted" class="mute-mark" title="已静默">静默</span></td>
               <td><span class="cell-ellipsis name" :title="row.name">{{ row.name }}</span></td>
               <td><span class="cell-ellipsis num" :title="row.address">{{ row.address }}</span></td>
               <td class="col-proto"><span class="proto-chip">{{ CHECK_TYPE_LABELS[row.check_type] ?? row.check_type }}</span></td>
