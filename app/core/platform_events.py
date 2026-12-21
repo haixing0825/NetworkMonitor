@@ -251,6 +251,8 @@ class PlatformEventEngine:
         if event.rule_key == BASELINE_RULE:
             if not self._baselines_known:
                 return False  # restored before the target list was loaded
+            if event.restored and any(key not in self._status for key in self._baselines):
+                return False  # restored: wait until every baseline has reported again
             return not self._baselines_all_down()
         if event.rule_key == GLOBAL_RULE:
             enabled = self._enabled or frozenset()

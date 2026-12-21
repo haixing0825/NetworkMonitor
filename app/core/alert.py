@@ -11,6 +11,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
+from app.core.desktop_alert import as_bool
 from app.core.ops_reports import find_down_ancestor
 from app.core.platform_events import PlatformEvent, PlatformEventEngine
 from app.integrations.wechat import WeChatNotifier
@@ -203,7 +204,7 @@ class AlertEngine:
         ]
         self.platform_events.set_enabled_checks(MonitorDatabase.target_key(t) for t in enabled)
         self.platform_events.set_baselines({
-            MonitorDatabase.target_key(t): str(t["name"]) for t in enabled if t.get("baseline")
+            MonitorDatabase.target_key(t): str(t["name"]) for t in enabled if as_bool(t.get("baseline", False))
         })
 
     def _restore_platform_events(self) -> None:

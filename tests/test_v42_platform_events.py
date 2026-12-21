@@ -256,6 +256,42 @@ class AlertEnginePlatformEventTests(unittest.TestCase):
             engine.process(b2, _res("timeout"))
         self.assertEqual(actions, [None, None, "alert"])
 
+    def test_restored_baseline_event_waits_for_every_baseline(self) -> None:
+        engine, notifier, _, b1, b2, dev = self._baseline_setup()
+        engine.platform_events.restore([PlatformEvent("baseline:all", "全部内网基准点异常：2 个基准点无响应", ("B1", "B2"))])
+        engine.process(dev, _res("timeout"))
+        self.assertEqual([e.rule_key for e in engine.platform_events.open_events()], ["baseline:all"])
+        engine.process(b1, _res("timeout"))
+        engine.process(b2, _res("timeout"))
+        self.assertEqual(notifier.messages, [])
+        self.assertEqual(len(engine.platform_events.open_events()), 1)
+        engine.process(b1, _res("ok"))
+        self.assertEqual(engine.platform_events.open_events(), [])
+        self.assertEqual(len(notifier.messages), 1)
+        self.assertTrue(notifier.messages[0].startswith("【平台恢复】"))
+
+    def test_restored_baseline_event_closes_when_baselines_removed(self) -> None:
+        engine, _, _, b1, b2, dev = self._baseline_setup()
+        engine.platform_events.restore([PlatformEvent("baseline:all", "全部内网基准点异常：2 个基准点无响应", ("B1", "B2"))])
+        engine.update_targets_topology([{**b1, "baseline": False}, {**b2, "baseline": False}, dev])
+        engine.process(dev, _res("ok"))
+        self.assertEqual(engine.platform_events.open_events(), [])
+
+    def test_baseline_flag_string_false_is_not_a_baseline(self) -> None:
+        engine, _, _, b1, b2, dev = self._baseline_setup()
+        engine.update_targets_topology([{**b1, "baseline": "false"}, {**b2, "baseline": "false"}, dev])
+        engine.process(b1, _res("timeout"))
+        engine.process(b2, _res("timeout"))
+        self.assertEqual(engine.platform_events.open_events(), [])
+
+    def test_open_baseline_event_closes_when_one_baseline_turns_unknown(self) -> None:
+        engine, _, _, b1, b2, _ = self._baseline_setup()
+        engine.process(b1, _res("timeout"))
+        engine.process(b2, _res("timeout"))
+        self.assertEqual(len(engine.platform_events.open_events()), 1)
+        engine.process(b1, _res("dns_fail"))
+        self.assertEqual(engine.platform_events.open_events(), [])
+
     def test_dns_outage_two_minutes_yields_one_event_and_ip_still_alerts(self) -> None:
         domains = [_target(name) for name in ("Web1", "Web2", "Web3")]
         ip_target = _target("Core", "ping", "10.0.0.1")
