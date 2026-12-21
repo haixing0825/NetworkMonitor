@@ -102,9 +102,9 @@ class MigrateViaCopyTests(unittest.TestCase):
         self.assertIn("error_kind", columns)
         self.assertIn("platform_events", tables)
         self.assertEqual(self._migrating_files(), [])
-        self.assertEqual(len(logs.records), 2)
         self.assertIn("1015", logs.output[0])  # 1000 + 3 + 9 + 2 + 1 app_state row in the source
-        self.assertIn("秒", logs.output[1])
+        self.assertIn("数据库迁移完成", logs.output[-1])
+        self.assertIn("秒", logs.output[-1])
 
     def test_kill_at_each_point_keeps_old_db_recoverable(self):
         for point in ("copied", "migrated", "verified"):

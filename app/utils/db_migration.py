@@ -101,8 +101,10 @@ def migrate_database_via_copy(db_path: Path) -> None:
             return
         before = table_counts(source)
         total = sum(before.values())
-        _logger.info("开始迁移数据库：v%d → v%d，%d 张表共 %d 行", from_version, SCHEMA_VERSION, len(before), total)
+        _logger.info("开始迁移数据库：v%d → v%d，%d 张表共 %d 行（统计耗时 %.2f 秒）",
+                     from_version, SCHEMA_VERSION, len(before), total, time.monotonic() - started)
 
+        phase = time.monotonic()
         copy = sqlite3.connect(copy_path)
         # quick_check walks b-trees in key order (random I/O); mmap makes it far cheaper.
         copy.execute(f"PRAGMA mmap_size = {MMAP_BYTES}")
@@ -110,12 +112,18 @@ def migrate_database_via_copy(db_path: Path) -> None:
         # Rollback journal on the copy keeps all of its content inside the one file
         # that gets renamed; MonitorDatabase switches it back to WAL on open.
         copy.execute("PRAGMA journal_mode = DELETE")
+        _logger.info("已复制到迁移副本：%.1f MB，耗时 %.2f 秒",
+                     copy_path.stat().st_size / (1024 * 1024), time.monotonic() - phase)
         _fault("copied")
 
+        phase = time.monotonic()
         apply_schema(copy)
+        _logger.info("副本表结构升级完成，耗时 %.2f 秒", time.monotonic() - phase)
         _fault("migrated")
 
+        phase = time.monotonic()
         _verify(before, source, copy)
+        _logger.info("副本核对通过（行数与完整性校验），耗时 %.2f 秒", time.monotonic() - phase)
         _fault("verified")
 
         # Windows cannot replace a file that still has an open handle.
@@ -123,8 +131,10 @@ def migrate_database_via_copy(db_path: Path) -> None:
         source = None
         copy.close()
         copy = None
+        phase = time.monotonic()
         _remove_drained_side_files(db_path)
         replace_with_retry(copy_path, db_path)
+        _logger.info("已切换到升级后的数据库，耗时 %.2f 秒", time.monotonic() - phase)
         _fault("swapped")
     except (OSError, sqlite3.Error, ValueError) as exc:
         for connection in (source, copy):

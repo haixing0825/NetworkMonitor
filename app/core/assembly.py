@@ -38,7 +38,7 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     # Attach the log file before the upgrade guard so migration progress is recorded;
     # the configured level is applied once settings are loaded below.
     setup_logging(config.root / "logs")
-    ensure_upgrade_safe(config.root)
+    ensure_upgrade_safe(config.root, show_notice=True)
     config.ensure_files()
     set_custom_profiles(load_custom_profiles(config.custom_oid_profiles_path))
     settings = config.load_settings()

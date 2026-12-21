@@ -44,6 +44,17 @@ def _run_restore(args: list[str]) -> int:
         guard.release()
 
 
+def _upgrade_in_progress() -> bool:
+    """The running instance is still upgrading data (its window cannot be woken yet)."""
+    try:
+        from app.utils.config import application_root
+        from app.utils.upgrade_guard import upgrade_marker_path
+
+        return upgrade_marker_path(application_root()).is_file()
+    except Exception:
+        return False
+
+
 def run(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--ui-window" in args:
@@ -62,6 +73,11 @@ def run(argv: list[str] | None = None) -> int:
         if launch_flags["autostart"]:
             return 0  # already running: a login autostart must not pop the window up
         if notify_existing_instance_to_show(default_runtime_dir()):
+            return 0
+        if _upgrade_in_progress():
+            from app.utils.fatal_notice import show_message
+
+            show_message("网哨", "正在升级数据，请稍候完成后再打开。", error=False)
             return 0
         print("网哨已在运行，但无法唤醒它的窗口；请从系统托盘打开，或结束旧进程后重试。", file=sys.stderr)
         return 1

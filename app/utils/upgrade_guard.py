@@ -51,6 +51,7 @@ class UpgradePlan:
     leftovers: tuple[tuple[Path, int], ...] = ()
     # A verified backup of exactly the current source, reused instead of taking another one.
     reusable_backup: Path | None = None
+    data_bytes: int = 0  # database + WAL + config/*.json
 
     @property
     def reclaimable_bytes(self) -> int:
@@ -137,16 +138,11 @@ def _check_writable(directory: Path) -> None:
         ) from exc
 
 
-def inspect_upgrade(root: Path) -> UpgradePlan:
-    """Read-only pre-upgrade inspection; raises UpgradeBlocked when an upgrade cannot proceed safely."""
-    root = Path(root)
-    config_dir = root / "config"
-    data_dir = root / "data"
-    db = data_dir / "monitor.db"
-
-    config_from = _read_config_version(config_dir / "settings.json")
+def _read_versions(root: Path) -> tuple[int | None, int | None, bool]:
+    """(config_from, db_from, needs_upgrade); raises UpgradeBlocked for unreadable or newer data."""
+    config_from = _read_config_version(root / "config" / "settings.json")
     try:
-        db_from = _read_db_version(db)
+        db_from = _read_db_version(root / "data" / "monitor.db")
     except sqlite3.DatabaseError as exc:
         raise UpgradeBlocked(
             f"无法读取数据库：{exc}",
@@ -163,13 +159,23 @@ def inspect_upgrade(root: Path) -> UpgradePlan:
 
     needs_upgrade = (config_from is not None and config_from < CONFIG_VERSION) or \
         (db_from is not None and db_from < SCHEMA_VERSION)
+    return config_from, db_from, needs_upgrade
+
+
+def inspect_upgrade(root: Path) -> UpgradePlan:
+    """Read-only pre-upgrade inspection; raises UpgradeBlocked when an upgrade cannot proceed safely."""
+    root = Path(root)
+    config_dir = root / "config"
+    data_dir = root / "data"
+    db = data_dir / "monitor.db"
+    config_from, db_from, needs_upgrade = _read_versions(root)
 
     wal_bytes = _size(db.with_name(db.name + "-wal"))
     total = _size(db) + wal_bytes
     if config_dir.is_dir():
         total += sum(_size(f) for f in config_dir.glob("*.json"))
     if not needs_upgrade:
-        return UpgradePlan(config_from, db_from, False, math.ceil(SPACE_FACTOR * total), 0)
+        return UpgradePlan(config_from, db_from, False, math.ceil(SPACE_FACTOR * total), 0, data_bytes=total)
 
     for directory in (config_dir, data_dir):
         if directory.is_dir():
@@ -178,7 +184,7 @@ def inspect_upgrade(root: Path) -> UpgradePlan:
     reusable = _find_reusable_backup(root, config_from, db_from, wal_bytes)
     required = math.ceil((REUSE_SPACE_FACTOR if reusable else SPACE_FACTOR) * total)
     free = shutil.disk_usage(data_dir if data_dir.is_dir() else root).free
-    plan = UpgradePlan(config_from, db_from, True, required, free, leftovers, reusable)
+    plan = UpgradePlan(config_from, db_from, True, required, free, leftovers, reusable, total)
     if free + plan.reclaimable_bytes < required:
         raise _space_blocked(plan, data_dir)
     return plan
@@ -385,13 +391,17 @@ def _write_backup(root: Path, plan: UpgradePlan, partial: Path, app_version: str
 
     previous = DEFAULT_PREVIOUS_APP_VERSION
     if plan.db_from is not None and db_src.is_file():
+        started = time.monotonic()
         _checkpoint_source(db_src)
         dest = partial / "monitor.db"
         copied, source_sha = _copy_with_sha256(db_src, dest)
+        _logger.info("数据库已复制到备份：%s，耗时 %.2f 秒", _fmt_mb(copied), time.monotonic() - started)
+        started = time.monotonic()
         # Verify by reading every byte back, then a light open (version and tables).
         if _sha256(dest) != source_sha:
             raise ValueError("备份数据库校验未通过：sha256 与原库不一致")
         _light_check_backup_db(dest, plan.db_from)
+        _logger.info("备份校验通过（sha256 回读与只读打开），耗时 %.2f 秒", time.monotonic() - started)
         previous = _read_previous_app_version(dest)
         files["monitor.db"] = source["monitor.db"] = {"bytes": copied, "sha256": source_sha}
 
@@ -452,31 +462,79 @@ def _remove_leftovers(plan: UpgradePlan) -> None:
         _logger.info("已清理上次升级留下的临时文件：%s（%s）", path, _fmt_mb(size))
 
 
-def ensure_upgrade_safe(root: Path) -> Path | None:
+UPGRADE_MARKER = "upgrade-in-progress"
+UPGRADE_NOTICE_TITLE = "网哨数据升级"
+UPGRADE_NOTICE_TEXT = "正在升级数据，可能需要数分钟，请勿关闭程序。"
+
+
+def upgrade_marker_path(root: Path) -> Path:
+    """Present while an upgrade runs; a second launch reads it to tell the user to wait."""
+    return Path(root) / "data" / UPGRADE_MARKER
+
+
+def _write_marker(root: Path) -> None:
+    marker = upgrade_marker_path(root)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"pid": os.getpid(), "started_at": datetime.now().isoformat(timespec="seconds")}),
+                          encoding="utf-8")
+    except OSError as exc:
+        _logger.warning("无法写入升级进行中标记 %s：%s", marker, exc)
+
+
+def _remove_marker(root: Path) -> None:
+    try:
+        upgrade_marker_path(root).unlink(missing_ok=True)
+    except OSError as exc:
+        _logger.warning("无法删除升级进行中标记：%s", exc)
+
+
+def ensure_upgrade_safe(root: Path, *, show_notice: bool = False) -> Path | None:
     """Inspect the install and, when an upgrade is needed, take a verified backup first.
 
     Leftovers of a killed run are removed first, and a verified backup of exactly the
     current data is reused instead of taking another. An older database is then
     migrated on a verified copy; config migration happens later in
-    ``ConfigManager.load_settings``.
+    ``ConfigManager.load_settings``. The caller must hold the single-instance guard.
+    ``show_notice`` shows a non-blocking native notice while an upgrade actually runs.
     """
     # Imported here: db_migration imports UpgradeBlocked from this module.
-    from app.utils import db_migration
+    from app.utils import db_migration, fatal_notice
 
     root = Path(root)
-    plan = inspect_upgrade(root)
-    if not plan.needs_upgrade:
+    _remove_marker(root)  # the guard is held: a marker here is left by a killed run
+    if not _read_versions(root)[2]:
         return None
-    _remove_leftovers(plan)
-    if plan.reusable_backup is not None:
-        backup = plan.reusable_backup
-        _logger.info("复用上次升级时已校验的备份：%s", backup)
-    else:
-        backup = create_verified_backup(root, plan, app_version=APP_VERSION)
-    db_migration._fault("backed_up")
-    if plan.db_from is not None and plan.db_from < SCHEMA_VERSION:
-        db_migration.migrate_database_via_copy(root / "data" / "monitor.db")
-    return backup
+    started = time.monotonic()
+    notice = fatal_notice.show_progress_notice(UPGRADE_NOTICE_TITLE, UPGRADE_NOTICE_TEXT) if show_notice else None
+    _write_marker(root)
+    try:
+        plan = inspect_upgrade(root)
+        _logger.info(
+            "升级前检查：配置 %s → v%d，数据库 %s → v%d；数据 %s，需要 %s，可用 %s，可清理残留 %s；%s；耗时 %.2f 秒",
+            _fmt_ver(plan.config_from), CONFIG_VERSION, _fmt_ver(plan.db_from), SCHEMA_VERSION,
+            _fmt_mb(plan.data_bytes), _fmt_mb(plan.required_bytes), _fmt_mb(plan.free_bytes),
+            _fmt_mb(plan.reclaimable_bytes),
+            f"复用已校验的备份 {plan.reusable_backup}" if plan.reusable_backup else "需要新建备份",
+            time.monotonic() - started,
+        )
+        _remove_leftovers(plan)
+        if plan.reusable_backup is not None:
+            backup = plan.reusable_backup
+        else:
+            phase = time.monotonic()
+            _logger.info("开始升级前备份：数据 %s", _fmt_mb(plan.data_bytes))
+            backup = create_verified_backup(root, plan, app_version=APP_VERSION)
+            _logger.info("升级前备份完成：%s，耗时 %.2f 秒", backup, time.monotonic() - phase)
+        db_migration._fault("backed_up")
+        if plan.db_from is not None and plan.db_from < SCHEMA_VERSION:
+            db_migration.migrate_database_via_copy(root / "data" / "monitor.db")
+        _logger.info("数据升级完成，总耗时 %.2f 秒", time.monotonic() - started)
+        return backup
+    finally:
+        _remove_marker(root)
+        if notice is not None:
+            notice.close()
 
 
 def list_verified_backups(root: Path) -> list[dict]:
