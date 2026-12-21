@@ -113,6 +113,10 @@ class MonitorEngine:
         self._pause_periods: list[list[datetime | None]] = []
         self._next_cleanup: float = 0.0
         self._inflight: set[str] = set()
+        # Scheduler liveness for the platform-health page; ``clock`` is injectable for tests.
+        self.clock: Callable[[], float] = time.time
+        self._heartbeat: float | None = None
+        self._due_backlog = 0
         self._last_inspection_run_id: str | None = None
         self._last_report_date: date | None = None
         self._report_suppressed_today: bool = False
@@ -379,10 +383,24 @@ class MonitorEngine:
             submitted.append(target)
         return submitted
 
+    def health(self) -> dict[str, Any]:
+        """Scheduler liveness: last loop heartbeat, checks in flight, and the due-but-unsubmitted backlog."""
+        with self._lock:
+            heartbeat, in_flight, backlog = self._heartbeat, len(self._inflight), self._due_backlog
+        if heartbeat is None:
+            return {"heartbeat_at": None, "heartbeat_age_s": None, "in_flight": in_flight, "due_backlog": backlog}
+        return {
+            "heartbeat_at": datetime.fromtimestamp(heartbeat).isoformat(timespec="seconds"),
+            "heartbeat_age_s": round(max(0.0, self.clock() - heartbeat), 1),
+            "in_flight": in_flight,
+            "due_backlog": backlog,
+        }
+
     def _run(self, stop_event: threading.Event) -> None:
         last_wall = time.time()
         resume_grace_until = 0.0
         while not stop_event.is_set():
+            self._heartbeat = self.clock()
             now = time.monotonic()
             curr_wall = time.time()
             if detect_sleep_resume(last_wall, curr_wall):
@@ -407,7 +425,10 @@ class MonitorEngine:
                         if now >= self._next_run.get(key, 0):
                             due_targets.append(target.copy())
                             self._next_run[key] = now + max(1, int(target.get("interval", 60)))
-                self._queue_checks(due_targets, stop_event)
+                submitted = self._queue_checks(due_targets, stop_event)
+                self._due_backlog = max(0, len(due_targets) - len(submitted))
+            else:
+                self._due_backlog = 0
             self._wake_event.wait(timeout=0.3)
             self._wake_event.clear()
 

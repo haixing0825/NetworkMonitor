@@ -1,0 +1,84 @@
+"""Platform-health route of the local service (V4.2 R2.1): is the monitor itself healthy?
+
+Local session only; it is deliberately not mounted on the read-only LAN app.
+"""
+from __future__ import annotations
+
+import shutil
+from datetime import datetime
+from typing import Any
+
+from fastapi import APIRouter
+
+from app.core.result_kinds import KIND_LABELS
+from app.utils.upgrade_guard import list_verified_backups
+
+RECENT_EVENT_LIMIT = 20
+UNKNOWN_CHECK_LIMIT = 100
+
+
+def _disk(runtime: Any) -> dict[str, Any]:
+    path = runtime.database.db_path.parent
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return {"path": str(path), "free_bytes": None, "total_bytes": None}
+    return {"path": str(path), "free_bytes": usage.free, "total_bytes": usage.total}
+
+
+def _latest_backup(runtime: Any) -> dict[str, Any] | None:
+    backups = list_verified_backups(runtime.config.root)
+    if not backups:
+        return None
+    latest = backups[0]
+    return {
+        "path": str(latest["path"]), "created_at": latest.get("created_at"), "app_version": latest.get("app_version"),
+    }
+
+
+def _collection(runtime: Any, targets: list[dict[str, Any]]) -> dict[str, Any]:
+    enabled = [target for target in targets if target.get("enabled", True)]
+    rows = runtime.database.get_dashboard_snapshot(enabled)["targets"]
+    by_kind = dict.fromkeys(KIND_LABELS, 0)
+    stale = 0
+    unknown: list[dict[str, str]] = []
+    for row in rows:
+        if row.get("stale"):
+            stale += 1
+            continue
+        kind = str(row.get("error_kind") or "")
+        if kind in by_kind:
+            by_kind[kind] += 1
+        if row.get("status") == "unknown" and len(unknown) < UNKNOWN_CHECK_LIMIT:
+            unknown.append({
+                "name": row["name"], "check_type": row["check_type"], "error_kind": kind,
+                "label": row.get("error_kind_label", ""), "hint": row.get("error_kind_hint", ""),
+            })
+    return {"by_kind": by_kind, "stale": stale, "unknown_checks": unknown}
+
+
+def build_platform_health_router(runtime: Any) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/platform-health")
+    def platform_health() -> dict[str, Any]:
+        targets = runtime.get_state_snapshot()["targets"]
+        open_events = [
+            {"rule_key": e.rule_key, "title": e.title, "affected": list(e.affected), "open_notified": e.open_notified}
+            for e in runtime.alert_engine.platform_events.open_events()
+        ]
+        return {
+            "scheduler": runtime.monitor.health(),
+            "last_success_at": runtime.database.last_success_time(datetime.now()),
+            "storage_errors": runtime.storage_error_summary(),
+            "disk": _disk(runtime),
+            "latest_backup": _latest_backup(runtime),
+            "notifications": runtime.notifier.failure_summary(),
+            "collection": _collection(runtime, targets),
+            "platform_events": {
+                "open": open_events,
+                "recent": runtime.database.list_platform_events(closed_only=True, limit=RECENT_EVENT_LIMIT),
+            },
+        }
+
+    return router

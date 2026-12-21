@@ -1,0 +1,204 @@
+import json
+import queue
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+from tests._local_session import login
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+class PlatformHealthApiTests(unittest.TestCase):
+    PORT = 19331
+
+    def setUp(self) -> None:
+        from app.core.alert import AlertEngine
+        from app.core.monitor import MonitorEngine
+        from app.core.runtime import MonitorRuntime
+        from app.integrations.notifiers import MultiChannelNotifier
+        from app.utils.config import ConfigManager, DEFAULT_SETTINGS
+        from app.utils.database import MonitorDatabase
+        from app.web.local_app import create_local_app
+        from app.web.local_auth import LocalAuthManager
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        cfg = ConfigManager(self.root)
+        cfg.ensure_files()
+        self.db = MonitorDatabase(self.root / "data" / "monitor.db")
+        self.targets = [
+            {"name": "网关", "address": "10.0.0.1", "check_type": "ping", "enabled": True, "interval": 60},
+            {"name": "官网", "address": "http://x", "check_type": "http", "enabled": True, "interval": 60},
+            {"name": "老设备", "address": "10.0.0.3", "check_type": "ping", "enabled": True, "interval": 60},
+            {"name": "停用", "address": "10.0.0.4", "check_type": "ping", "enabled": False, "interval": 60},
+        ]
+        settings = dict(DEFAULT_SETTINGS)
+        self.alert = AlertEngine(settings, mock.Mock(), mock.Mock())
+        self.notifier = MultiChannelNotifier({"wechat_webhook": "https://example.invalid/hook?key=SECRET"}, mock.Mock())
+        self.monitor = MonitorEngine(self.targets, self.db, self.alert, queue.Queue(), mock.Mock())
+        self.rt = MonitorRuntime(
+            config=cfg, database=self.db, monitor=self.monitor, alert_engine=self.alert, notifier=self.notifier,
+            event_queue=queue.Queue(), logger=mock.Mock(), targets=self.targets, settings=settings, tray=None,
+        )
+        self.auth = LocalAuthManager(expected_port=self.PORT)
+        app = create_local_app(self.rt, self.auth, on_show_window=lambda: None)
+        self.auth.issue_bootstrap_file(self.root)
+        self.client = TestClient(app, base_url=f"http://127.0.0.1:{self.PORT}", client=("127.0.0.1", 50000))
+        self.app = app
+
+    def _login(self) -> None:
+        login(self.client, self.auth)
+
+    def _save(self, index: int, status: str, kind: str, when: datetime | None = None, **extra) -> None:
+        self.db.save_result(self.targets[index], {
+            "status": status, "latency": None, "error_msg": "", "error_kind": kind,
+            "check_time": (when or datetime.now()).isoformat(timespec="seconds"), **extra,
+        })
+
+    def test_health_requires_local_session(self) -> None:
+        response = self.client.get("/api/local/platform-health")
+        self.assertIn(response.status_code, (401, 403))
+
+    def test_not_exposed_on_readonly_lan_app(self) -> None:
+        import app.web.readonly_app as readonly_app
+        self.assertNotIn("platform-health", Path(readonly_app.__file__).read_text(encoding="utf-8"))
+        self.assertNotIn("platform_health", Path(readonly_app.__file__).read_text(encoding="utf-8"))
+
+    def test_all_top_level_fields(self) -> None:
+        self._login()
+        self._save(0, "up", "ok")
+        self._save(1, "unknown", "dns_fail")
+        self._save(2, "up", "ok", datetime.now() - timedelta(hours=3))
+        body = self.client.get("/api/local/platform-health").json()
+        self.assertEqual(
+            set(body),
+            {"scheduler", "last_success_at", "storage_errors", "disk", "latest_backup", "notifications",
+             "collection", "platform_events"},
+        )
+        self.assertEqual(set(body["scheduler"]), {"heartbeat_at", "heartbeat_age_s", "in_flight", "due_backlog"})
+        self.assertTrue(body["last_success_at"])
+        self.assertEqual(body["storage_errors"], {"count": 0, "last": None})
+        self.assertGreater(body["disk"]["total_bytes"], 0)
+        self.assertEqual(Path(body["disk"]["path"]), self.root / "data")
+        self.assertIsNone(body["latest_backup"])
+        self.assertEqual(body["notifications"], {"count_24h": 0, "last": None})
+        self.assertEqual(body["platform_events"], {"open": [], "recent": []})
+
+    def test_collection_counts_and_unknown_list(self) -> None:
+        from app.core.result_kinds import KIND_LABELS
+        self._login()
+        self._save(0, "up", "ok")
+        self._save(1, "unknown", "dns_fail")
+        self._save(2, "up", "ok", datetime.now() - timedelta(hours=3))  # stale
+        collection = self.client.get("/api/local/platform-health").json()["collection"]
+        self.assertEqual(set(collection["by_kind"]), set(KIND_LABELS))
+        self.assertEqual(collection["by_kind"]["ok"], 1)
+        self.assertEqual(collection["by_kind"]["dns_fail"], 1)
+        self.assertEqual(collection["stale"], 1)
+        self.assertEqual(sum(collection["by_kind"].values()), 2)
+        self.assertEqual(len(collection["unknown_checks"]), 1)
+        item = collection["unknown_checks"][0]
+        self.assertEqual((item["name"], item["check_type"], item["error_kind"]), ("官网", "http", "dns_fail"))
+        self.assertTrue(item["label"] and item["hint"])
+
+    def test_latest_backup_and_events(self) -> None:
+        from app.core.platform_events import PlatformEvent
+        self._login()
+        backup = self.root / "data" / "backups"
+        for stamp, version in (("20260101-000000", "4.0.0"), ("20260201-000000", "4.1.1")):
+            from app.utils import upgrade_guard
+            directory = backup / f"{upgrade_guard._BACKUP_PREFIX}{stamp}"
+            directory.mkdir(parents=True)
+            (directory / "manifest.json").write_text(json.dumps(
+                {"app_version": version, "created_at": f"{stamp}", "files": {}}), encoding="utf-8")
+        old = PlatformEvent("common:dns_fail:ping", "旧事件", ("a",))
+        self.db.open_platform_event(old, "2026-01-01T00:00:00")
+        self.db.close_platform_event("common:dns_fail:ping", "2026-01-01T01:00:00")
+        self.db.open_platform_event(PlatformEvent("unknown:global", "进行中", ("b",)), "2026-01-02T00:00:00")
+        body = self.client.get("/api/local/platform-health").json()
+        self.assertEqual(body["latest_backup"]["app_version"], "4.1.1")
+        self.assertEqual([e["title"] for e in body["platform_events"]["recent"]], ["旧事件"])
+
+    def test_last_success_ignores_dns_failures_and_old_rows(self) -> None:
+        self._login()
+        self._save(0, "up", "ok", datetime.now() - timedelta(minutes=10))
+        self._save(1, "unknown", "dns_fail")
+        value = self.client.get("/api/local/platform-health").json()["last_success_at"]
+        self.assertLess(datetime.fromisoformat(value), datetime.now() - timedelta(minutes=9))
+        self.assertIsNone(self.db.last_success_time(datetime.now() + timedelta(days=30)))
+
+    def test_last_success_query_uses_time_index(self) -> None:
+        connection = self.db._connect()
+        try:
+            plan = " ".join(str(row) for row in connection.execute(
+                "EXPLAIN QUERY PLAN SELECT check_time FROM check_history WHERE check_time >= ? "
+                "AND (error_kind IS NULL OR error_kind IN ('ok','timeout','refused')) "
+                "ORDER BY check_time DESC LIMIT 1", ("2026-01-01T00:00:00",)))
+        finally:
+            connection.close()
+        self.assertIn("idx_history_time", plan)
+        self.assertNotIn("SCAN check_history", plan)
+
+    def test_storage_errors_summary(self) -> None:
+        self._login()
+        self.rt._handle_result(self.targets[0], {"status": "up", "check_time": _now()}, "disk full")
+        body = self.client.get("/api/local/platform-health").json()["storage_errors"]
+        self.assertEqual(body["count"], 1)
+        self.assertEqual((body["last"]["target"], body["last"]["error"]), ("网关", "disk full"))
+        self.rt._handle_result(self.targets[0], {"status": "up", "check_time": _now()}, "")
+        body = self.client.get("/api/local/platform-health").json()["storage_errors"]
+        self.assertEqual(body["count"], 0)
+        self.assertEqual(body["last"]["error"], "disk full")
+
+    def test_notifier_failure_is_recorded(self) -> None:
+        self._login()
+        adapter = mock.Mock()
+        adapter.send_markdown.return_value = False
+        with mock.patch.object(self.notifier, "_active_adapters", return_value=[("企业微信", adapter)]):
+            self.assertFalse(self.notifier.send_markdown("x"))
+        self.assertEqual(self.notifier.failure_summary()["count_24h"], 1)
+        body = self.client.get("/api/local/platform-health").json()["notifications"]
+        self.assertEqual(body["count_24h"], 1)
+        self.assertEqual(body["last"]["channel"], "企业微信")
+
+    def test_notifier_exception_error_has_no_url(self) -> None:
+        adapter = mock.Mock()
+        adapter.send_markdown.side_effect = RuntimeError("POST https://oapi.example.com/send?access_token=SECRET failed")
+        with mock.patch.object(self.notifier, "_active_adapters", return_value=[("钉钉", adapter)]):
+            self.notifier.send_markdown("x")
+        stored = json.dumps(self.notifier.failure_summary()["last"], ensure_ascii=False)
+        self.assertNotIn("SECRET", stored)
+        self.assertNotIn("https://", stored)
+
+    def test_heartbeat_age_grows_when_loop_stalls(self) -> None:
+        now = [1000.0]
+        self.monitor.clock = lambda: now[0]
+        self.assertIsNone(self.monitor.health()["heartbeat_at"])
+        self.monitor._heartbeat = now[0]
+        self.assertEqual(self.monitor.health()["heartbeat_age_s"], 0.0)
+        now[0] += 42
+        health = self.monitor.health()
+        self.assertEqual(health["heartbeat_age_s"], 42.0)
+        self.assertTrue(health["heartbeat_at"])
+
+    def test_loop_records_heartbeat_and_backlog(self) -> None:
+        import threading
+        stop = threading.Event()
+        with mock.patch.object(self.monitor, "_queue_checks", side_effect=lambda t, *_: stop.set() or []):
+            self.monitor._run(stop)
+        health = self.monitor.health()
+        self.assertIsNotNone(health["heartbeat_at"])
+        self.assertEqual(health["due_backlog"], 3)
+        self.monitor._executor.shutdown(wait=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

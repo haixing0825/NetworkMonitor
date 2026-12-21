@@ -24,6 +24,7 @@ import logging
 import queue
 import threading
 import time
+from datetime import datetime
 from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
@@ -82,6 +83,7 @@ class MonitorRuntime:
         self._active_alerts: dict[str, str] = {}
         self._live_results: dict[str, dict[str, Any]] = {}
         self._storage_errors: dict[str, str] = {}
+        self._last_storage_failure: dict[str, str] | None = None
         self._inspection_state: dict[str, Any] = {"status": "idle"}
         self._policy = DesktopAlertPolicy(self._settings)
         self._policy.sync_targets(self._targets)
@@ -212,6 +214,12 @@ class MonitorRuntime:
             else:
                 self.pause_monitoring()
 
+    def storage_error_summary(self) -> dict[str, Any]:
+        """Targets whose latest write is failing, plus the most recent failure since start."""
+        with self._lock:
+            last = dict(self._last_storage_failure) if self._last_storage_failure else None
+            return {"count": len(self._storage_errors), "last": last}
+
     def _handle_result(self, target: dict[str, Any], result: dict[str, Any], storage_error: str) -> None:
         key = target_key(target)
         with self._lock:
@@ -225,6 +233,10 @@ class MonitorRuntime:
             if storage_error:
                 self._live_results = {**self._live_results, key: dict(result)}
                 self._storage_errors = {**self._storage_errors, key: storage_error}
+                self._last_storage_failure = {
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                    "target": str(current.get("name") or ""), "error": str(storage_error),
+                }
             elif key in self._live_results or key in self._storage_errors:
                 self._live_results = {k: v for k, v in self._live_results.items() if k != key}
                 self._storage_errors = {k: v for k, v in self._storage_errors.items() if k != key}

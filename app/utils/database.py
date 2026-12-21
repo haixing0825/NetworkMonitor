@@ -274,9 +274,26 @@ class MonitorDatabase:
         finally:
             connection.close()
 
-    def list_platform_events(self, *, open_only: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+    def last_success_time(self, now: datetime | None = None, days: int = 7) -> str | None:
+        """Newest check that reached its target (ok, or a clean timeout/refused); None if none in ``days``.
+
+        Bounded by check_time so SQLite walks idx_history_time backwards instead of scanning ~all rows.
+        """
+        since = ((now or datetime.now()) - timedelta(days=days)).isoformat(timespec="seconds")
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT check_time FROM check_history WHERE check_time >= ? "
+                "AND (error_kind IS NULL OR error_kind IN ('ok','timeout','refused')) "
+                "ORDER BY check_time DESC LIMIT 1", (since,),
+            ).fetchone()
+        finally:
+            connection.close()
+        return str(row[0]) if row else None
+
+    def list_platform_events(self, *, open_only: bool = False, closed_only: bool = False, limit: int = 50) -> list[dict[str, Any]]:
         """Newest first; ``affected`` is the list of check names stored with the event."""
-        where = "WHERE closed_at IS NULL" if open_only else ""
+        where = "WHERE closed_at IS NULL" if open_only else "WHERE closed_at IS NOT NULL" if closed_only else ""
         connection = self._connect()
         try:
             rows = connection.execute(
