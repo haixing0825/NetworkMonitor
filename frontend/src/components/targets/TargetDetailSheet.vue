@@ -10,6 +10,7 @@ import MetricTrendChart, { type TrendPoint } from "../charts/MetricTrendChart.vu
 import NmButton from "../ui/NmButton.vue";
 import NmSegmented from "../ui/NmSegmented.vue";
 import NmSheet from "../ui/NmSheet.vue";
+import { unknownHint, unknownText } from "../../utils/kinds";
 import NmStatusBadge from "../ui/NmStatusBadge.vue";
 import LiveDiagTerminal from "./LiveDiagTerminal.vue";
 
@@ -60,6 +61,8 @@ const row = computed<TargetRow | null>(() => {
   return store.targets.find((t) => t.key === props.target!.key) ?? props.target;
 });
 const status = computed(() => (row.value ? uiStatus(row.value) : "unknown"));
+const unknownLabelText = computed(() => (row.value && status.value === "unknown" ? unknownText(row.value) : ""));
+const unknownHintText = computed(() => (row.value && status.value === "unknown" ? unknownHint(row.value) : ""));
 const isSnmp = computed(() => row.value?.check_type === "snmp");
 const host = computed(() => extractHost(String(row.value?.address ?? "")));
 
@@ -241,7 +244,7 @@ defineExpose({ startDiag: (kind: "ping" | "traceroute") => terminal.value?.start
     <template v-if="row">
       <section class="sheet-card">
         <div class="facts">
-          <div><span class="muted-text">当前状态</span><NmStatusBadge :status="status" /></div>
+          <div><span class="muted-text">当前状态</span><span :title="unknownHintText || undefined"><NmStatusBadge :status="status" :label="unknownLabelText" /></span><span v-if="unknownHintText" class="muted-text unknown-hint">{{ unknownHintText }}</span></div>
           <div><span class="muted-text">响应延迟</span><strong class="num">{{ formatLatency(row.latency) }}</strong></div>
           <div><span class="muted-text">最近检测</span><strong class="num">{{ formatCheckTime(row.check_time) }}</strong></div>
           <template v-if="detail">

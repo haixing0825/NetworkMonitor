@@ -15,13 +15,19 @@ const health = ref<PlatformHealth | null>(null);
 const loadError = ref("");
 let timer: ReturnType<typeof setInterval> | null = null;
 
+let loading = false;
 async function load(): Promise<void> {
+  if (loading) return; // a slow response must not stack requests or be overwritten by an older one
+  loading = true;
   try {
-    health.value = await api.get<PlatformHealth>("/platform-health");
-    store.openPlatformEventCount = health.value.platform_events?.open?.length ?? 0;
+    const data = await api.get<PlatformHealth>("/platform-health");
+    health.value = data;
+    store.applyPlatformHealth(data);
     loadError.value = "";
   } catch (error) {
     loadError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    loading = false;
   }
 }
 

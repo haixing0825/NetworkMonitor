@@ -104,11 +104,14 @@ export const useMonitorStore = defineStore("monitor", {
     },
 
     /** Authoritative count: refetched, never incremented (open/close of one rule_key must not double count). */
+    applyPlatformHealth(health: PlatformHealth): void {
+      this.openPlatformEventCount = health.platform_events?.open?.length ?? 0;
+    },
+
     async refreshPlatformEventCount(): Promise<void> {
       if (isReadonlyMode()) return;
       try {
-        const health = await api.get<PlatformHealth>("/platform-health");
-        this.openPlatformEventCount = health.platform_events?.open?.length ?? 0;
+        this.applyPlatformHealth(await api.get<PlatformHealth>("/platform-health"));
       } catch {
         // keep the last known count
       }

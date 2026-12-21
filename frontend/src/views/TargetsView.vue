@@ -7,7 +7,7 @@ import { useInspection } from "../composables/inspection";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
-import { kindHint } from "../utils/kinds";
+import { unknownHint, unknownText } from "../utils/kinds";
 import { CHECK_TYPE_LABELS, categoryOf, compareRows, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../utils/status";
 import BatchImportSheet from "../components/targets/BatchImportSheet.vue";
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
@@ -187,10 +187,7 @@ function goDiscovery(): void {
 
 /** Unknown rows show why (collector-side problem) instead of a bare "等待结果". */
 function unknownLabel(row: TargetRow): string {
-  return uiStatus(row) === "unknown" && row.status === "unknown" ? String(row.error_kind_label || "未知") : "";
-}
-function unknownHint(row: TargetRow): string {
-  return String(row.error_kind_hint || kindHint(row.error_kind) || "");
+  return uiStatus(row) === "unknown" ? unknownText(row) : "";
 }
 
 function rowClass(row: TargetRow): Record<string, boolean> {

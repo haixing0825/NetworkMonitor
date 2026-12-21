@@ -16,3 +16,13 @@ export function kindLabel(kind: string | undefined | null): string {
 export function kindHint(kind: string | undefined | null): string {
   return (kind && KIND_LABELS[kind]?.[1]) || "";
 }
+
+/** Text for a row whose status is unknown: the kind label, else 未知 (stale rows carry 数据过期). */
+export function unknownText(row: { error_kind_label?: string }): string {
+  return String(row.error_kind_label || "未知");
+}
+
+/** Tooltip for an unknown row: backend hint, else the local hint for its kind (LAN rows carry no hint). */
+export function unknownHint(row: { error_kind?: string; error_kind_hint?: string }): string {
+  return String(row.error_kind_hint || kindHint(row.error_kind) || "");
+}

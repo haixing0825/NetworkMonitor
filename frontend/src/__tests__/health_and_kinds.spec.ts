@@ -5,6 +5,8 @@ import { createMemoryHistory, createRouter } from "vue-router";
 import HealthView from "../views/HealthView.vue";
 import SidebarNav from "../components/layout/SidebarNav.vue";
 import TargetsView from "../views/TargetsView.vue";
+import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
+import NocWallView from "../views/NocWallView.vue";
 import TargetEditSheet from "../components/targets/TargetEditSheet.vue";
 import { installGuards, routes } from "../router";
 import { useMonitorStore } from "../stores/monitor";
@@ -92,6 +94,14 @@ describe("health view", () => {
     wrapper.unmount();
     await vi.advanceTimersByTimeAsync(30_000);
     expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not stack polls while a request is pending", async () => {
+    vi.useFakeTimers();
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>(() => {}));
+    mount(HealthView);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 
   it("does not fetch in readonly mode", async () => {
@@ -205,5 +215,37 @@ describe("error kind hints and baseline", () => {
     expect(result.textContent).toContain("这不代表设备故障");
     expect(result.textContent).not.toContain("连接失败");
     expect(result.textContent).not.toContain("连接成功");
+  });
+
+  it("falls back to the local hint for readonly rows without one (tooltip)", () => {
+    const store = useMonitorStore();
+    store.targets = [T({ name: "lan", status: "unknown", error_kind: "dns_fail", error_kind_label: "域名解析失败" })];
+    const row = mount(TargetsView).find("tbody tr");
+    expect(row.find("td span[title]").attributes("title")).toContain("本机无法解析该域名");
+  });
+
+  it("shows 数据过期 for stale rows", () => {
+    const store = useMonitorStore();
+    store.targets = [T({ name: "old", status: "unknown", error_kind: "", error_kind_label: "数据过期" })];
+    expect(mount(TargetsView).find("tbody tr").text()).toContain("数据过期");
+  });
+
+  it("detail sheet shows label and hint for an unknown dns_fail row", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ summary: { total: 0, up: 0, down: 0, availability: null, avg_latency: null }, history: [], transitions: [], critical_ports: [], snmp: null }));
+    const target = T({ name: "oa", status: "unknown", error_kind: "dns_fail", error_kind_label: "域名解析失败", error_kind_hint: "请检查本机 DNS" });
+    mount(TargetDetailSheet, { props: { open: true, readonlyMode: false, target }, attachTo: document.body });
+    await flushPromises();
+    const facts = document.body.querySelector(".facts")!.textContent!;
+    expect(facts).toContain("域名解析失败");
+    expect(facts).toContain("请检查本机 DNS");
+    expect(facts).not.toContain("等待结果");
+  });
+
+  it("NOC wall card shows the kind label with a local-hint tooltip for unknown rows", () => {
+    const store = useMonitorStore();
+    store.targets = [T({ name: "lan", status: "unknown", error_kind: "dns_fail", error_kind_label: "域名解析失败" })];
+    const why = mount(NocWallView, { props: { readonlyMode: true } }).find(".why-unknown");
+    expect(why.text()).toBe("域名解析失败");
+    expect(why.attributes("title")).toContain("本机无法解析该域名");
   });
 });

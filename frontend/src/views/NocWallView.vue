@@ -5,6 +5,7 @@ import { isReadonlyMode } from "../api/client";
 import { toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
+import { unknownHint, unknownText } from "../utils/kinds";
 import { compareRows, faultReason, formatCheckTime, formatClock, formatLatency, uiStatus } from "../utils/status";
 
 interface Trend { key: string; name: string; up: number; total: number }
@@ -197,6 +198,7 @@ defineExpose({ toggleFullscreen });
               </div>
             </template>
             <div v-if="['down', 'suppressed', 'warn'].includes(uiStatus(row))" class="why cell-ellipsis" :class="`why-${uiStatus(row)}`" :title="faultReason(row)">{{ faultReason(row) }}</div>
+            <div v-else-if="uiStatus(row) === 'unknown'" class="why why-unknown cell-ellipsis" :title="unknownHint(row) || undefined">{{ unknownText(row) }}</div>
           </article>
         </div>
       </div>
@@ -278,6 +280,7 @@ defineExpose({ toggleFullscreen });
 .why-down { color: #FF6961; }
 .why-warn { color: #FF9F0A; }
 .why-suppressed { color: #BF5AF2; }
+.why-unknown { color: #8E8E93; }
 .s-up, .s-down, .s-warn, .s-suppressed, .s-unknown, .s-disabled { display: inline-block; flex-shrink: 0; }
 .s-up { width: 7px; height: 7px; border-radius: 50%; background: #30D158; }
 .s-down { width: 8px; height: 8px; border-radius: 2px; background: #FF453A; }
