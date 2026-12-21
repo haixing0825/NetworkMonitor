@@ -6,6 +6,9 @@ import re
 import subprocess
 import time
 
+from app.core.result_kinds import (
+    DNS_FAIL, INTERNAL, OK, PERMISSION, TIMEOUT, TOOL_MISSING, make_result,
+)
 from app.utils.proc_env import clean_subprocess_env
 
 # On Windows, ping.exe is itself a console app; without this flag it flashes
@@ -25,6 +28,11 @@ _POSIX_RTT_PATTERN = re.compile(r"=\s*[\d.]+/([\d.]+)/[\d.]+")
 _PER_PACKET_TIME_PATTERN = re.compile(r"(?:time|时间)[=<]\s*(\d+(?:\.\d+)?)\s*ms", re.IGNORECASE)
 _WINDOWS_LOSS_PATTERN = re.compile(r"(\d+)%\s*(?:loss|丢失)", re.IGNORECASE)
 _POSIX_LOSS_PATTERN = re.compile(r"(\d+)%\s*packet loss", re.IGNORECASE)
+_DNS_FAIL_PATTERN = re.compile(
+    r"unknown host|name or service not known|temporary failure in name resolution|could not find host|找不到主机|nodename nor servname",
+    re.IGNORECASE,
+)
+_PERMISSION_PATTERN = re.compile(r"operation not permitted|permission denied|must be root", re.IGNORECASE)
 
 
 def check(address: str, *, count: int = 1, timeout_ms: int = 2000) -> dict[str, object]:
@@ -38,7 +46,7 @@ def check(address: str, *, count: int = 1, timeout_ms: int = 2000) -> dict[str, 
     address = str(address or "").strip()
     if not address or address.startswith("-"):
         # A leading "-" would be parsed by ping as an option, not a host.
-        return {"status": "down", "latency": None, "error_msg": f"无效的 Ping 地址：{address!r}"}
+        return make_result(INTERNAL, error_msg=f"无效的 Ping 地址：{address!r}")
     count = max(1, min(_MAX_COUNT, int(count)))
     timeout_ms = max(_MIN_TIMEOUT_MS, min(_MAX_TIMEOUT_MS, int(timeout_ms)))
     if platform.system() == "Windows":
@@ -60,17 +68,24 @@ def check(address: str, *, count: int = 1, timeout_ms: int = 2000) -> dict[str, 
             env=clean_subprocess_env(),
         )
     except FileNotFoundError:
-        return {"status": "down", "latency": None, "error_msg": "系统未找到 ping 命令"}
+        return make_result(TOOL_MISSING, error_msg="系统未找到 ping 命令")
+    except PermissionError:
+        return make_result(PERMISSION, error_msg="没有权限执行 ping 命令")
     except subprocess.TimeoutExpired:
-        return {"status": "down", "latency": None, "error_msg": "Ping 命令执行超时"}
+        return make_result(INTERNAL, error_msg="Ping 命令执行超时")
 
     output = (completed.stdout or "") + (completed.stderr or "")
     if completed.returncode != 0:
-        return {"status": "down", "latency": None, "error_msg": output.strip()[-300:] or "Ping 失败"}
+        message = output.strip()[-300:] or "Ping 失败"
+        if _DNS_FAIL_PATTERN.search(output):
+            return make_result(DNS_FAIL, error_msg=message)
+        if _PERMISSION_PATTERN.search(output):
+            return make_result(PERMISSION, error_msg=message)
+        return make_result(TIMEOUT, error_msg=message)
 
     latency = _extract_latency(output, start)
     detail = _extract_loss_detail(output, count) if count > 1 else ""
-    return {"status": "up", "latency": latency, "error_msg": "", "detail": detail}
+    return make_result(OK, latency=latency, detail=detail)
 
 
 def _extract_latency(output: str, start: float) -> float:

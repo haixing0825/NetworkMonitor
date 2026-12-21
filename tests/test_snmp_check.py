@@ -108,7 +108,8 @@ class CheckTests(unittest.TestCase):
         secret = "s3cr3t-community"
         with patch.object(snmp_check, "getCmd", AsyncMock(side_effect=RuntimeError(f"auth rejected for community={secret}"))):
             result = snmp_check.check("192.0.2.1", device_role="other", community=secret)
-        self.assertEqual(result["status"], "down")
+        self.assertEqual(result["status"], "unknown")  # collector-side exception, F02 R2.1
+        self.assertEqual(result["error_kind"], "internal")
         self.assertNotIn(secret, result["error_msg"])
 
     def test_switch_role_adds_interface_summary_to_detail(self) -> None:
@@ -175,7 +176,7 @@ class NonAsciiHostnameRegressionTests(unittest.TestCase):
             result = snmp_check.check("192.0.2.1", device_role="other", community="public", timeout=0.5)
         finally:
             platform.node = original_node
-        self.assertIn(result["status"], ("up", "down"))  # must not raise
+        self.assertIn(result["status"], ("up", "down", "unknown"))  # must not raise
 
 
 if __name__ == "__main__":

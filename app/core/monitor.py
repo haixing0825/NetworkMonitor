@@ -12,6 +12,7 @@ from typing import Any, Callable
 from app.core import http_check, ping_check, snmp_check, tcp_check
 from app.core.alert import AlertEngine
 from app.core.daily_report import build_daily_report
+from app.core.result_kinds import INTERNAL, ensure_kind, make_result
 from app.utils.database import MonitorDatabase
 
 
@@ -648,16 +649,16 @@ class MonitorEngine:
             else:
                 checker = CHECKERS.get(check_type)
                 result = (
-                    {"status": "down", "latency": None, "error_msg": "不支持的检测类型"}
+                    make_result(INTERNAL, error_msg="不支持的检测类型")
                     if checker is None else checker(str(target["address"]))
                 )
-        except Exception as error:  # A malformed target or checker failure is a real failed check.
+        except Exception as error:  # Per F02 R2.1 a checker failure is a collector error, not a device failure.
             self.logger.exception("检测目标 %s 时发生异常", target.get("name", "未知"))
-            result = {"status": "down", "latency": None, "error_msg": str(error)}
+            result = make_result(INTERNAL, error_msg=str(error))
 
         if stop_event and stop_event.is_set():
             return
-        result = dict(result)
+        result = ensure_kind(result)
         result["check_time"] = datetime.now().isoformat(timespec="seconds")
         storage_errors: list[str] = []
         try:

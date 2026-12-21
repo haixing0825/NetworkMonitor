@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import platform
 import queue
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +30,7 @@ from pysnmp.hlapi.asyncio import (
 )
 from pysnmp.proto.rfc1905 import EndOfMibView, NoSuchInstance, NoSuchObject
 
+from app.core.result_kinds import DNS_FAIL, INTERNAL, OK, REFUSED, TIMEOUT, make_result
 from app.core.snmp_profiles import match_vendor_profile
 
 try:  # Optional SHA-256 protocol available in newer pysnmp builds.
@@ -704,9 +706,11 @@ async def _check_async(
             lookupMib=False,
         )
         if error_indication:
-            return {"status": "down", "latency": None, "error_msg": _redact(str(error_indication), *secrets), "detail": ""}
+            indication = str(error_indication)
+            kind = TIMEOUT if "timeout" in indication.lower() else REFUSED
+            return make_result(kind, error_msg=_redact(indication, *secrets), detail="")
         if error_status:
-            return {"status": "down", "latency": None, "error_msg": _redact(error_status.prettyPrint(), *secrets), "detail": ""}
+            return make_result(REFUSED, error_msg=_redact(error_status.prettyPrint(), *secrets), detail="")
         latency = round((time.perf_counter() - start) * 1000, 2)
 
         sys_descr = var_binds[0][1].prettyPrint() if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
@@ -825,15 +829,11 @@ async def _check_async(
                     metrics["hardware_issues"] = hw_ddm["hardware_issues"]
                     detail_parts.append(f"硬件异常({len(hw_ddm['hardware_issues'])})")
 
-        return {
-            "status": "up",
-            "latency": latency,
-            "error_msg": "",
-            "detail": "，".join(detail_parts),
-            "metrics": metrics,
-        }
+        return make_result(OK, latency=latency, detail="，".join(detail_parts), metrics=metrics)
     except Exception as error:
-        return {"status": "down", "latency": None, "error_msg": _redact(str(error), *secrets), "detail": ""}
+        text = str(error)
+        kind = DNS_FAIL if "transport address" in text.lower() or isinstance(error, socket.gaierror) else INTERNAL
+        return make_result(kind, error_msg=_redact(text, *secrets), detail="")
     finally:
         engine.closeDispatcher()
 
@@ -964,7 +964,7 @@ def check(
             )
         )
     except Exception as error:  # pragma: no cover
-        return {"status": "down", "latency": None, "error_msg": _redact(str(error), community, v3_auth_key, v3_priv_key), "detail": ""}
+        return make_result(INTERNAL, error_msg=_redact(str(error), community, v3_auth_key, v3_priv_key), detail="")
 
 
 def inspect_device(

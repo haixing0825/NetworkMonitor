@@ -40,7 +40,8 @@ class HostArgumentSafetyTests(unittest.TestCase):
         with patch.object(ping_check.subprocess, "run") as run:
             result = ping_check.check("-f")
         run.assert_not_called()
-        self.assertEqual(result["status"], "down")
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["error_kind"], "internal")
 
 
 if __name__ == "__main__":

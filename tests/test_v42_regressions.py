@@ -103,7 +103,6 @@ class ReproducedGapTests(unittest.TestCase):
         results = [policy.process(target, {"status": "down"}) for _ in range(3)]
         self.assertEqual(results, [None, None, None])
 
-    @unittest.expectedFailure
     def test_g3_missing_ping_is_unknown_tool_missing(self) -> None:
         with patch.object(ping_check.subprocess, "run", side_effect=FileNotFoundError("ping")):
             result = ping_check.check("10.0.0.1")
