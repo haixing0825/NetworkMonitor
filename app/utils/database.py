@@ -542,10 +542,16 @@ class MonitorDatabase:
             connection.close()
 
     @staticmethod
-    def _kind_fields(history: dict[str, Any] | None) -> dict[str, str]:
+    def _kind_fields(history: dict[str, Any] | None, stale: bool = False) -> dict[str, str]:
         """error_kind plus its label/hint; legacy rows (NULL kind) are inferred from status."""
         if not history:
             return {"error_kind": "", "error_kind_label": "", "error_kind_hint": ""}
+        if stale:
+            # Staleness is a collection-quality mark, separate from the kinds.
+            return {
+                "error_kind": "", "error_kind_label": "数据过期",
+                "error_kind_hint": "最近一次结果已超过预期检测间隔，可能是检测未运行或被阻塞",
+            }
         kind = str(ensure_kind({"status": history["status"], "error_kind": history.get("error_kind")})["error_kind"])
         label, hint = KIND_LABELS.get(kind, ("", ""))
         return {"error_kind": kind, "error_kind_label": label, "error_kind_hint": hint}
@@ -635,7 +641,7 @@ class MonitorDatabase:
                 "check_time": history.get("check_time", "") if history else "",
                 "detail": history.get("detail", "") if history else "",
                 "metrics": history.get("metrics", {}) if history else {},
-                **self._kind_fields(history),
+                **self._kind_fields(history, stale),
                 "asset_tag": str(target.get("asset_tag") or ""),
                 "location": str(target.get("location") or ""),
                 "owner": str(target.get("owner") or ""),

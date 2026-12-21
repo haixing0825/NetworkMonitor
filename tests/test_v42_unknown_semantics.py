@@ -124,6 +124,14 @@ class DatabaseKindTests(unittest.TestCase):
             self._save(status)  # error_kind absent -> stored NULL
             self.assertEqual(self._row()["error_kind"], kind)
 
+    def test_stale_row_is_marked_expired_not_last_kind(self) -> None:
+        self._save("down", error_kind="refused", check_time="2020-01-01T00:00:00")
+        row = self._row()
+        self.assertTrue(row["stale"])
+        self.assertEqual(row["error_kind"], "")
+        self.assertEqual(row["error_kind_label"], "数据过期")
+        self.assertEqual(row["error_kind_hint"], "最近一次结果已超过预期检测间隔，可能是检测未运行或被阻塞")
+
     def test_readonly_targets_include_kind_label(self) -> None:
         from app.web.readonly_app import create_readonly_app
 
