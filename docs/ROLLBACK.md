@@ -78,7 +78,11 @@ data/backups/pre-upgrade-<升级后版本>-<时间>/
 └── config/*.json     # 升级前的配置
 ```
 
-数据目录就是网哨程序所在目录（Windows 安装版为安装目录，便携版为 `NetworkMonitor-portable.exe` 所在目录）；Linux 下如果程序目录不可写（例如 .deb 安装在 `/opt/network-monitor`），则为 `~/.local/share/NetworkMonitor`（设置了 `XDG_DATA_HOME` 时为 `$XDG_DATA_HOME/NetworkMonitor`）。目录名以 `.partial` 结尾的是未完成的备份，会在下次备份时自动清理，不能用于恢复。
+数据目录就是网哨程序所在目录（Windows 安装版为安装目录，便携版为 `NetworkMonitor-portable.exe` 所在目录）；Linux 下如果程序目录不可写（例如 .deb 安装在 `/opt/network-monitor`），则为 `~/.local/share/NetworkMonitor`（设置了 `XDG_DATA_HOME` 时为 `$XDG_DATA_HOME/NetworkMonitor`）。目录名以 `.partial` 结尾的是未完成的备份，会在下次升级开始前自动清理，不能用于恢复。
+
+### 可以删除哪些备份
+
+每次升级都会多一份完整的数据库备份，网哨不会自动删除它们。确认已不需要回退到某个版本后，可以手动删除对应的 `data/backups/pre-upgrade-*` 目录来释放空间；升级因磁盘空间不足而停止时，提示中会列出这些备份及其大小。被标注“本次升级会直接使用它，请保留”的那一份是上次中断的升级留下的、与当前数据一致的备份，删除它会让下次升级需要更多空间。无论如何都不要删除 `data/monitor.db` 和 `config` 目录。
 
 ## 7. Windows 便携版的用法
 
