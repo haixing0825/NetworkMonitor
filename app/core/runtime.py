@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
 from app.core.sound import play_alert_beep
+from app.integrations.notifiers import scrub_error
 from app.utils.database import MonitorDatabase
 
 TRAY_REFRESH_MIN_INTERVAL_SECONDS = 2.0
@@ -235,7 +236,7 @@ class MonitorRuntime:
                 self._storage_errors = {**self._storage_errors, key: storage_error}
                 self._last_storage_failure = {
                     "time": datetime.now().isoformat(timespec="seconds"),
-                    "target": str(current.get("name") or ""), "error": str(storage_error),
+                    "target": str(current.get("name") or ""), "error": scrub_error(storage_error),
                 }
             elif key in self._live_results or key in self._storage_errors:
                 self._live_results = {k: v for k, v in self._live_results.items() if k != key}

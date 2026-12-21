@@ -43,6 +43,8 @@ def _collection(runtime: Any, targets: list[dict[str, Any]]) -> dict[str, Any]:
     stale = 0
     unknown: list[dict[str, str]] = []
     for row in rows:
+        if not row.get("check_time"):
+            continue  # never checked: pending, neither stale nor counted
         if row.get("stale"):
             stale += 1
             continue

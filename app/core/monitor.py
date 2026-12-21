@@ -116,7 +116,8 @@ class MonitorEngine:
         # Scheduler liveness for the platform-health page; ``clock`` is injectable for tests.
         self.clock: Callable[[], float] = time.time
         self._heartbeat: float | None = None
-        self._due_backlog = 0
+        # Keys that came due but were skipped (still in flight) or failed to submit; kept until they run.
+        self._backlog: set[str] = set()
         self._last_inspection_run_id: str | None = None
         self._last_report_date: date | None = None
         self._report_suppressed_today: bool = False
@@ -245,6 +246,7 @@ class MonitorEngine:
         with self._lock:
             self.targets = targets
             self._next_run.clear()
+            self._backlog &= {MonitorDatabase.target_key(t) for t in targets}
         if hasattr(self.alert_engine, "update_targets_topology"):
             self.alert_engine.update_targets_topology(targets)
         self._wake_event.set()
@@ -355,7 +357,9 @@ class MonitorEngine:
     def _release_targets(self, targets: list[dict[str, Any]]) -> None:
         with self._lock:
             for target in targets:
-                self._inflight.discard(MonitorDatabase.target_key(target))
+                key = MonitorDatabase.target_key(target)
+                self._inflight.discard(key)
+                self._backlog.discard(key)
 
     def _queue_checks(
         self, candidates: list[dict[str, Any]], stop_event: threading.Event | None, inspection_run_id: str | None = None,
@@ -386,7 +390,7 @@ class MonitorEngine:
     def health(self) -> dict[str, Any]:
         """Scheduler liveness: last loop heartbeat, checks in flight, and the due-but-unsubmitted backlog."""
         with self._lock:
-            heartbeat, in_flight, backlog = self._heartbeat, len(self._inflight), self._due_backlog
+            heartbeat, in_flight, backlog = self._heartbeat, len(self._inflight), len(self._backlog)
         if heartbeat is None:
             return {"heartbeat_at": None, "heartbeat_age_s": None, "in_flight": in_flight, "due_backlog": backlog}
         return {
@@ -426,9 +430,10 @@ class MonitorEngine:
                             due_targets.append(target.copy())
                             self._next_run[key] = now + max(1, int(target.get("interval", 60)))
                 submitted = self._queue_checks(due_targets, stop_event)
-                self._due_backlog = max(0, len(due_targets) - len(submitted))
-            else:
-                self._due_backlog = 0
+                submitted_keys = {MonitorDatabase.target_key(t) for t in submitted}
+                with self._lock:
+                    self._backlog |= {MonitorDatabase.target_key(t) for t in due_targets} - submitted_keys
+                    self._backlog -= submitted_keys
             self._wake_event.wait(timeout=0.3)
             self._wake_event.clear()
 

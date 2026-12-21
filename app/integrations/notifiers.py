@@ -35,6 +35,11 @@ def redact_secrets(message: str, secrets: Iterable[str] = ()) -> str:
     return _SECRET_QUERY_RE.sub(r"\1<已隐藏>", text)
 
 
+def scrub_error(message: Any, secrets: Iterable[str] = ()) -> str:
+    """Short error text safe to store and show: secrets and URLs removed, at most 200 characters."""
+    return _URL_RE.sub("[地址已隐藏]", redact_secrets(str(message), secrets))[:200]
+
+
 def strip_wecom_tags(markdown_text: str) -> str:
     """Remove WeCom-specific <font color=...> wrappers for DingTalk/Feishu/plain channels."""
     return _FONT_TAG_RE.sub("", str(markdown_text or "")).strip()
@@ -344,9 +349,19 @@ class MultiChannelNotifier:
                 self._record_failure(name, error)
         return any_ok
 
+    def _secret_values(self) -> list[str]:
+        cfg = self._settings
+        values = [str(cfg.get(k, "")) for k in (
+            "wechat_webhook", "dingtalk_webhook", "dingtalk_secret", "feishu_webhook", "feishu_secret", "custom_webhook_url",
+        )]
+        for line in str(cfg.get("custom_webhook_headers", "")).splitlines():
+            if ":" in line:
+                values.append(line.split(":", 1)[1].strip())
+        return [v for v in values if v.strip()]
+
     def _record_failure(self, channel: str, error: str) -> None:
         # Stored text is shown on the health page: never keep a URL (webhook tokens live in it).
-        safe = _URL_RE.sub("[地址已隐藏]", redact_secrets(error))[:200]
+        safe = scrub_error(error, self._secret_values())
         with self._failures_lock:
             self.failures.append({"time": datetime.now().isoformat(timespec="seconds"), "channel": channel, "error": safe})
 

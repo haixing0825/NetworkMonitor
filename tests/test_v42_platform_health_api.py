@@ -68,9 +68,10 @@ class PlatformHealthApiTests(unittest.TestCase):
         self.assertIn(response.status_code, (401, 403))
 
     def test_not_exposed_on_readonly_lan_app(self) -> None:
-        import app.web.readonly_app as readonly_app
-        self.assertNotIn("platform-health", Path(readonly_app.__file__).read_text(encoding="utf-8"))
-        self.assertNotIn("platform_health", Path(readonly_app.__file__).read_text(encoding="utf-8"))
+        from app.web.readonly_app import create_readonly_app
+        client = TestClient(create_readonly_app(lambda: {}, password="2468"), client=("192.168.1.40", 51000))
+        self.assertIn(client.get("/api/local/platform-health").status_code, (404, 401, 403))
+        self.assertEqual(client.get("/api/local/platform-health").status_code, 404)
 
     def test_all_top_level_fields(self) -> None:
         self._login()
@@ -189,15 +190,81 @@ class PlatformHealthApiTests(unittest.TestCase):
         self.assertEqual(health["heartbeat_age_s"], 42.0)
         self.assertTrue(health["heartbeat_at"])
 
-    def test_loop_records_heartbeat_and_backlog(self) -> None:
+    def _run_loop(self, iterations: int):
+        """Drive the real scheduler loop for ``iterations`` passes."""
         import threading
         stop = threading.Event()
-        with mock.patch.object(self.monitor, "_queue_checks", side_effect=lambda t, *_: stop.set() or []):
+        passes = [0]
+        original = self.monitor._wake_event.wait
+
+        def counting_wait(timeout=None):
+            passes[0] += 1
+            if passes[0] >= iterations:
+                stop.set()
+            return original(0)
+
+        with mock.patch.object(self.monitor._wake_event, "wait", side_effect=counting_wait):
             self.monitor._run(stop)
-        health = self.monitor.health()
-        self.assertIsNotNone(health["heartbeat_at"])
-        self.assertEqual(health["due_backlog"], 3)
-        self.monitor._executor.shutdown(wait=False)
+
+    def test_backlog_persists_while_check_is_hung_then_clears(self) -> None:
+        import threading
+        self.monitor.targets = self.targets[:1]
+        release = threading.Event()
+        started = threading.Event()
+
+        def hung(task_target, stop_event):
+            started.set()
+            release.wait(10)
+
+        self.addCleanup(release.set)
+        self.addCleanup(self.monitor._executor.shutdown, wait=False)
+        with mock.patch.object(self.monitor, "_check_target", side_effect=hung):
+            self._run_loop(1)
+            self.assertTrue(started.wait(5))
+            self.assertEqual(self.monitor.health()["in_flight"], 1)
+            self.assertEqual(self.monitor.health()["due_backlog"], 0)
+            # The target comes due again while its check is still running.
+            self.monitor._next_run.clear()
+            self._run_loop(1)
+            self.assertEqual(self.monitor.health()["due_backlog"], 1)
+            # Nothing is due for several passes; the backlog must not flicker away.
+            self._run_loop(5)
+            self.assertEqual(self.monitor.health()["due_backlog"], 1)
+            release.set()
+            for _ in range(100):
+                if self.monitor.health()["in_flight"] == 0:
+                    break
+                threading.Event().wait(0.05)
+            self.assertEqual(self.monitor.health()["due_backlog"], 0)
+
+    def test_loop_records_heartbeat(self) -> None:
+        with mock.patch.object(self.monitor, "_check_target"):
+            self._run_loop(1)
+        self.assertIsNotNone(self.monitor.health()["heartbeat_at"])
+        self.monitor._executor.shutdown(wait=True)
+
+    def test_never_checked_target_is_not_stale(self) -> None:
+        self._login()
+        self._save(0, "up", "ok")
+        collection = self.client.get("/api/local/platform-health").json()["collection"]
+        self.assertEqual(collection["stale"], 0)
+        self.assertEqual(sum(collection["by_kind"].values()), 1)
+
+    def test_raised_error_with_configured_secret_is_redacted(self) -> None:
+        adapter = mock.Mock()
+        adapter.send_markdown.side_effect = RuntimeError("bad token SECRET")
+        self.notifier.update_settings({"dingtalk_secret": "SECRETVALUE", "wechat_webhook": "https://h/x?key=abc"})
+        adapter.send_markdown.side_effect = RuntimeError("signing SECRETVALUE failed")
+        with mock.patch.object(self.notifier, "_active_adapters", return_value=[("钉钉", adapter)]):
+            self.notifier.send_markdown("x")
+        self.assertNotIn("SECRETVALUE", self.notifier.failure_summary()["last"]["error"])
+
+    def test_storage_error_last_is_scrubbed_and_truncated(self) -> None:
+        self.rt._handle_result(self.targets[0], {"status": "up", "check_time": _now()},
+                               "write to https://h/x?key=abc failed " + "z" * 500)
+        last = self.rt.storage_error_summary()["last"]["error"]
+        self.assertNotIn("https://", last)
+        self.assertLessEqual(len(last), 200)
 
 
 if __name__ == "__main__":
