@@ -3,16 +3,22 @@ from __future__ import annotations
 
 import collections
 import logging
+import queue
 import re
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
 from app.core.ops_reports import find_down_ancestor
+from app.core.platform_events import PlatformEvent, PlatformEventEngine
 from app.integrations.wechat import WeChatNotifier
+from app.utils.database import MonitorDatabase
 
 _CORRELATION_WINDOW_SECONDS = 60
+# Platform event notifications list at most this many affected checks.
+_PLATFORM_LIST_LIMIT = 20
 
 
 def is_target_muted(target: dict[str, Any], now: datetime | None = None) -> bool:
@@ -155,11 +161,19 @@ class AlertEngine:
         notifier: WeChatNotifier,
         logger: logging.Logger,
         state_store: Any | None = None,
+        *,
+        event_queue: queue.Queue[dict[str, Any]] | None = None,
+        platform_clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self.platform_events = PlatformEventEngine(settings, clock=platform_clock)
         self.settings = settings
         self.notifier = notifier
         self.logger = logger
         self._state_store = state_store
+        self._event_queue = event_queue
+        # Keeps each platform event's database write and queue push in order.
+        self._platform_io_lock = threading.Lock()
+        self._restore_platform_events()
         self._states = self._load_states()
         self._warning_cooldowns: dict[str, datetime] = {}
         # Consecutive slow 'up' results per target, for slow_warning_consecutive.
@@ -170,10 +184,67 @@ class AlertEngine:
         self._targets_by_name: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
+    @property
+    def settings(self) -> dict[str, Any]:
+        return self._settings
+
+    @settings.setter
+    def settings(self, value: dict[str, Any]) -> None:
+        self._settings = value
+        self.platform_events.settings = value
+
     def update_targets_topology(self, targets: list[dict[str, Any]]) -> None:
         """Sync target definitions so parent-dependency suppression stays current."""
         with self._lock:
             self._targets_by_name = {str(t.get("name", "")): t.copy() for t in targets if t.get("name")}
+        self.platform_events.set_enabled_checks(
+            MonitorDatabase.target_key(t) for t in targets
+            if t.get("enabled", True) and all(field in t for field in ("name", "address", "check_type"))
+        )
+
+    def _restore_platform_events(self) -> None:
+        if self._state_store is None:
+            return
+        try:
+            rows = self._state_store.list_platform_events(open_only=True, limit=500)
+        except Exception:
+            self.logger.exception("读取未关闭的平台事件失败")
+            return
+        self.platform_events.restore(
+            PlatformEvent(str(row["rule_key"]), str(row["title"]), tuple(row.get("affected") or ()))
+            for row in reversed(rows)
+        )
+
+    def _observe_platform(self, target: dict[str, Any], result: dict[str, Any]) -> None:
+        """Feed every result to the platform event rules; persist, queue and notify outside any lock."""
+        try:
+            opened, closed = self.platform_events.observe(target, result)
+        except Exception:
+            self.logger.exception("平台事件判定失败：%s", target.get("name", "未知"))
+            return
+        for action, events in (("close", closed), ("open", opened)):
+            for event in events:
+                self._publish_platform_event(action, event)
+
+    def _publish_platform_event(self, action: str, event: PlatformEvent) -> None:
+        stamp = datetime.now().isoformat(timespec="seconds")
+        with self._platform_io_lock:
+            if self._state_store is not None:
+                try:
+                    if action == "open":
+                        self._state_store.open_platform_event(event, stamp)
+                    else:
+                        self._state_store.close_platform_event(event.rule_key, stamp)
+                except Exception:
+                    self.logger.exception("保存平台事件失败：%s", event.title)
+            if self._event_queue is not None:
+                self._event_queue.put({
+                    "event": "platform_event", "action": action, "rule_key": event.rule_key,
+                    "title": event.title, "affected": list(event.affected),
+                })
+        self.logger.info("平台事件%s：%s", "开启" if action == "open" else "关闭", event.title)
+        if not self.notifier.send_markdown(self._platform_message(action, event, stamp)):
+            self.logger.error("平台事件通知发送失败：%s", event.title)
 
     def _load_states(self) -> dict[str, dict[str, Any]]:
         """Restore failures/cooldowns without restoring a half-sent webhook flag."""
@@ -232,6 +303,7 @@ class AlertEngine:
 
     def process(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
         """Process one result, without holding state locks during webhook I/O."""
+        self._observe_platform(target, result)
         self._update_slow_streak(target, result)
         t_name = str(target.get("name", ""))
         if t_name:
@@ -407,6 +479,19 @@ class AlertEngine:
             f"> **检测类型**：{target['check_type'].upper()}\n"
             f"{detail_line}"
             f"> **时间**：{result['check_time']}"
+        )
+
+    @staticmethod
+    def _platform_message(action: str, event: PlatformEvent, stamp: str) -> str:
+        names = list(event.affected)
+        listed = "、".join(names[:_PLATFORM_LIST_LIMIT])
+        if len(names) > _PLATFORM_LIST_LIMIT:
+            listed += f" 等 {len(names) - _PLATFORM_LIST_LIMIT} 项"
+        prefix = "【平台事件】" if action == "open" else "【平台恢复】"
+        return (
+            f"{prefix}{event.title}\n"
+            f"> **受影响检查项**：{listed or '-'}\n"
+            f"> **时间**：{stamp}"
         )
 
     @staticmethod

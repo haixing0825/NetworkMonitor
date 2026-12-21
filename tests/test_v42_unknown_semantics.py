@@ -46,9 +46,12 @@ class UnknownSemanticsTests(unittest.TestCase):
         actions = [engine.process(TARGET, _res("down")) for _ in range(3)]
         self.assertEqual(actions, [None, None, "alert"])
         self.assertEqual([engine.process(TARGET, _res("unknown")) for _ in range(5)], [None] * 5)
-        self.assertEqual(len(notifier.messages), 1)
+        # The fifth unknown escalates to a platform event (Task 9), never to a device incident.
+        device = [m for m in notifier.messages if not m.startswith(("【平台事件】", "【平台恢复】"))]
+        self.assertEqual(len(device), 1)
         self.assertEqual(engine.process(TARGET, _res("up")), "recovery")
-        self.assertEqual(len(notifier.messages), 2)
+        device = [m for m in notifier.messages if not m.startswith(("【平台事件】", "【平台恢复】"))]
+        self.assertEqual(len(device), 2)
 
         engine, notifier = self._engine()
         seq = ["down", "down", "unknown", "unknown", "unknown", "down"]

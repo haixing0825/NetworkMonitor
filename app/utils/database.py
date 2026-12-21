@@ -240,6 +240,55 @@ class MonitorDatabase:
             return value.isoformat(timespec="seconds")
         return value
 
+    def open_platform_event(self, event: Any, opened_at: str) -> int:
+        """Record a newly opened platform event (an ``app.core.platform_events.PlatformEvent``)."""
+        connection = self._connect()
+        try:
+            cursor = connection.execute(
+                "INSERT INTO platform_events (rule_key, title, detail_json, opened_at) VALUES (?, ?, ?, ?)",
+                (event.rule_key, event.title, json.dumps(list(event.affected), ensure_ascii=False), opened_at),
+            )
+            connection.commit()
+            return int(cursor.lastrowid or 0)
+        finally:
+            connection.close()
+
+    def close_platform_event(self, rule_key: str, closed_at: str) -> None:
+        connection = self._connect()
+        try:
+            connection.execute(
+                "UPDATE platform_events SET closed_at = ? WHERE rule_key = ? AND closed_at IS NULL",
+                (closed_at, rule_key),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def list_platform_events(self, *, open_only: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+        """Newest first; ``affected`` is the list of check names stored with the event."""
+        where = "WHERE closed_at IS NULL" if open_only else ""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                f"SELECT id, rule_key, title, detail_json, opened_at, closed_at FROM platform_events {where} "
+                "ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        finally:
+            connection.close()
+        events = []
+        for row_id, rule_key, title, detail_json, opened_at, closed_at in rows:
+            try:
+                affected = json.loads(detail_json or "[]")
+            except ValueError:
+                affected = []
+            events.append({
+                "id": int(row_id), "rule_key": str(rule_key), "title": str(title),
+                "affected": [str(name) for name in affected] if isinstance(affected, list) else [],
+                "opened_at": opened_at, "closed_at": closed_at,
+            })
+        return events
+
     def load_alert_states(self) -> dict[str, dict[str, Any]]:
         """Load the durable portion of alert state after an application restart."""
         connection = self._connect()

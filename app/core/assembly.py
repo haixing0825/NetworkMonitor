@@ -51,7 +51,7 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     targets = config.load_targets()
     event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     notifier = MultiChannelNotifier(settings, logger)
-    alert_engine = AlertEngine(settings, notifier, logger, state_store=database)
+    alert_engine = AlertEngine(settings, notifier, logger, state_store=database, event_queue=event_queue)
 
     def run_scheduled_config_backup() -> None:
         creds = {c["id"]: c for c in load_ssh_credentials(config.ssh_credentials_path)}

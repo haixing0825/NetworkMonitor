@@ -193,6 +193,11 @@ class MonitorRuntime:
             self._handle_result(event["target"], event["result"], str(event.get("storage_error", "")))
         elif event_type in INSPECTION_EVENTS:
             self._handle_inspection(event_type, event)
+        elif event_type == "platform_event":
+            self.broadcast({
+                "type": "platform_event", "action": event.get("action"),
+                "rule_key": event.get("rule_key"), "title": event.get("title"),
+            })
         elif event_type == "tray_show":
             if self.on_show_window is not None:
                 self.on_show_window()
