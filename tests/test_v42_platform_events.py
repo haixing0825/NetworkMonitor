@@ -38,10 +38,17 @@ class FakeClock:
 
 
 class _Recorder:
+    """Records delivered messages; while ``fail`` is set every send fails (and is only counted)."""
+
     def __init__(self) -> None:
         self.messages: list[str] = []
+        self.attempts = 0
+        self.fail = False
 
     def send_markdown(self, content: str) -> bool:
+        self.attempts += 1
+        if self.fail:
+            return False
         self.messages.append(content)
         return True
 
@@ -123,7 +130,7 @@ class PlatformEventEngineTests(unittest.TestCase):
         for target in targets:
             engine.observe(target, _res("dns_fail"))
         self.assertEqual([(e.title, e.affected) for e in engine.open_events()],
-                         [("域名解析失败：3 个 HTTP 检查项受影响", ("A", "B", "C", "D"))])
+                         [("域名解析失败：4 个 HTTP 检查项受影响", ("A", "B", "C", "D"))])
         for target in targets[:3]:
             self.assertEqual(engine.observe(target, _res("ok")), ([], []))
         opened, closed = engine.observe(targets[3], _res("timeout"))
@@ -142,6 +149,16 @@ class PlatformEventEngineTests(unittest.TestCase):
         self.assertEqual(engine.open_events(), [])
         engine.observe(targets[0], _res("dns_fail"))
         self.assertEqual([e.rule_key for e in engine.open_events()], ["common:dns_fail:http"])
+
+    def test_set_enabled_checks_prunes_state_of_removed_checks(self) -> None:
+        engine = PlatformEventEngine(dict(SETTINGS), clock=FakeClock())
+        kept, removed = _target("A"), _target("B")
+        engine.set_enabled_checks([_key(kept), _key(removed)])
+        engine.observe(kept, _res("dns_fail"))
+        engine.observe(removed, _res("dns_fail"))
+        engine.set_enabled_checks([_key(kept)])
+        for state in (engine._latest, engine._streaks, engine._names):
+            self.assertEqual(set(state), {_key(kept)})
 
     def test_settings_changes_apply(self) -> None:
         settings = dict(SETTINGS)
@@ -243,6 +260,85 @@ class AlertEnginePlatformEventTests(unittest.TestCase):
         self.assertIn("Web19", message)
         self.assertNotIn("Web20", message)
         self.assertIn("等 5 项", message)
+
+    def _outage(self, engine: AlertEngine, targets: list[dict[str, Any]], kind: str) -> None:
+        for target in targets:
+            engine.process(target, _res(kind))
+
+    def test_undelivered_open_notification_is_retried_once_after_60_seconds(self) -> None:
+        targets = [_target(name) for name in ("A", "B", "C")]
+        engine, notifier, _, clock = self._engine(targets)
+        notifier.fail = True
+        self._outage(engine, targets, "dns_fail")  # opens at t=0; the webhook is down
+        self.assertEqual((notifier.attempts, notifier.messages), (1, []))
+        notifier.fail = False
+        clock.advance(30)
+        self._outage(engine, targets, "dns_fail")
+        self.assertEqual(notifier.messages, [])
+        clock.advance(30)
+        self._outage(engine, targets, "dns_fail")  # t=60: retried on the first observe only
+        self.assertEqual(len(notifier.messages), 1)
+        self.assertTrue(notifier.messages[0].startswith("【平台事件】域名解析失败：3 个 HTTP 检查项受影响"))
+        for _ in range(5):
+            clock.advance(60)
+            self._outage(engine, targets, "dns_fail")
+        self.assertEqual(len(notifier.messages), 1)
+        self._outage(engine, targets, "ok")
+        self.assertEqual(len(notifier.messages), 2)
+        self.assertTrue(notifier.messages[1].startswith("【平台恢复】"))
+        self.assertNotIn("未能送达", notifier.messages[1])
+
+    def test_retries_are_rate_limited(self) -> None:
+        targets = [_target(name) for name in ("A", "B", "C")]
+        engine, notifier, _, clock = self._engine(targets)
+        notifier.fail = True
+        self._outage(engine, targets, "dns_fail")
+        for _ in range(10):
+            clock.advance(5)  # up to 50 s after the failed attempt
+            self._outage(engine, targets, "dns_fail")
+        self.assertEqual(notifier.attempts, 1)
+        clock.advance(10)
+        self._outage(engine, targets, "dns_fail")
+        self.assertEqual(notifier.attempts, 2)
+
+    def test_close_of_never_notified_event_sends_one_combined_recovery(self) -> None:
+        targets = [_target(name) for name in ("A", "B", "C")]
+        engine, notifier, _, clock = self._engine(targets)
+        notifier.fail = True
+        for _ in range(3):  # t = 0, 30, 60: the open attempt and its retry both fail
+            self._outage(engine, targets, "dns_fail")
+            clock.advance(30)
+        self.assertEqual((notifier.attempts, notifier.messages), (2, []))
+        notifier.fail = False
+        self._outage(engine, targets, "ok")
+        for _ in range(3):
+            clock.advance(60)
+            self._outage(engine, targets, "ok")
+        self.assertEqual(len(notifier.messages), 1)
+        message = notifier.messages[0]
+        self.assertTrue(message.startswith("【平台恢复】"))
+        self.assertIn("（此前的平台事件通知未能送达）", message)
+        self.assertIn("域名解析失败：3 个 HTTP 检查项受影响", message)
+
+    def test_title_and_record_follow_the_affected_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = MonitorDatabase(Path(tmp) / "monitor.db")
+            targets = [_target(name) for name in ("A", "B", "C", "D", "E")]
+            engine, notifier, events, _ = self._engine(targets, state_store=db)
+            self._outage(engine, targets, "dns_fail")
+            self.assertIn("域名解析失败：3 个 HTTP 检查项受影响", notifier.messages[0])
+            self.assertEqual([e.title for e in engine.platform_events.open_events()],
+                             ["域名解析失败：5 个 HTTP 检查项受影响"])
+            self._outage(engine, targets, "ok")
+            closed = notifier.messages[-1]
+            self.assertTrue(closed.startswith("【平台恢复】域名解析失败：5 个 HTTP 检查项受影响"))
+            self.assertIn("A、B、C、D、E", closed)
+            row = db.list_platform_events(limit=1)[0]
+            self.assertEqual((row["title"], row["affected"]),
+                             ("域名解析失败：5 个 HTTP 检查项受影响", ["A", "B", "C", "D", "E"]))
+            self.assertIsNotNone(row["closed_at"])
+            platform = [e for e in self._drain(events) if e.get("event") == "platform_event"]
+            self.assertEqual(platform[-1]["title"], "域名解析失败：5 个 HTTP 检查项受影响")
 
     def test_events_persist_and_reload(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

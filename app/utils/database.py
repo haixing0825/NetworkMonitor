@@ -253,12 +253,22 @@ class MonitorDatabase:
         finally:
             connection.close()
 
-    def close_platform_event(self, rule_key: str, closed_at: str) -> None:
+    def close_platform_event(
+        self, rule_key: str, closed_at: str, *, title: str | None = None, affected: Any = None,
+    ) -> None:
+        """Close the open row(s) of rule_key, optionally recording the final title and affected checks."""
+        sets, params = ["closed_at = ?"], [closed_at]
+        if title is not None:
+            sets.append("title = ?")
+            params.append(title)
+        if affected is not None:
+            sets.append("detail_json = ?")
+            params.append(json.dumps(list(affected), ensure_ascii=False))
         connection = self._connect()
         try:
             connection.execute(
-                "UPDATE platform_events SET closed_at = ? WHERE rule_key = ? AND closed_at IS NULL",
-                (closed_at, rule_key),
+                f"UPDATE platform_events SET {', '.join(sets)} WHERE rule_key = ? AND closed_at IS NULL",
+                (*params, rule_key),
             )
             connection.commit()
         finally:

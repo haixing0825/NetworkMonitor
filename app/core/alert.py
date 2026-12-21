@@ -225,6 +225,15 @@ class AlertEngine:
         for action, events in (("close", closed), ("open", opened)):
             for event in events:
                 self._publish_platform_event(action, event)
+        # Retry open notifications that did not get through (e.g. the webhook host
+        # needs the same broken DNS); at most once per minute per event.
+        try:
+            due = self.platform_events.due_notifications()
+        except Exception:
+            self.logger.exception("平台事件通知重试失败")
+            return
+        for event in due:
+            self._notify_platform_event("open", event, datetime.now().isoformat(timespec="seconds"))
 
     def _publish_platform_event(self, action: str, event: PlatformEvent) -> None:
         stamp = datetime.now().isoformat(timespec="seconds")
@@ -234,7 +243,9 @@ class AlertEngine:
                     if action == "open":
                         self._state_store.open_platform_event(event, stamp)
                     else:
-                        self._state_store.close_platform_event(event.rule_key, stamp)
+                        self._state_store.close_platform_event(
+                            event.rule_key, stamp, title=event.title, affected=event.affected,
+                        )
                 except Exception:
                     self.logger.exception("保存平台事件失败：%s", event.title)
             if self._event_queue is not None:
@@ -243,8 +254,14 @@ class AlertEngine:
                     "title": event.title, "affected": list(event.affected),
                 })
         self.logger.info("平台事件%s：%s", "开启" if action == "open" else "关闭", event.title)
-        if not self.notifier.send_markdown(self._platform_message(action, event, stamp)):
+        self._notify_platform_event(action, event, stamp)
+
+    def _notify_platform_event(self, action: str, event: PlatformEvent, stamp: str) -> None:
+        delivered = self.notifier.send_markdown(self._platform_message(action, event, stamp))
+        if not delivered:
             self.logger.error("平台事件通知发送失败：%s", event.title)
+        elif action == "open":
+            self.platform_events.mark_notified(event.rule_key)
 
     def _load_states(self) -> dict[str, dict[str, Any]]:
         """Restore failures/cooldowns without restoring a half-sent webhook flag."""
@@ -488,8 +505,11 @@ class AlertEngine:
         if len(names) > _PLATFORM_LIST_LIMIT:
             listed += f" 等 {len(names) - _PLATFORM_LIST_LIMIT} 项"
         prefix = "【平台事件】" if action == "open" else "【平台恢复】"
+        # Closing an event whose open notification never arrived: say what it was.
+        missed = "（此前的平台事件通知未能送达）\n" if action == "close" and not event.open_notified else ""
         return (
             f"{prefix}{event.title}\n"
+            f"{missed}"
             f"> **受影响检查项**：{listed or '-'}\n"
             f"> **时间**：{stamp}"
         )

@@ -28,6 +28,8 @@ WINDOW_SECONDS = 120
 # A check counts towards the global ratio only after this many unknowns in a row.
 GLOBAL_MIN_STREAK = 2
 GLOBAL_RULE = "unknown:global"
+# An undelivered open notification is retried at most this often per event.
+NOTIFY_RETRY_SECONDS = 60
 # setting -> (default, minimum, maximum); the range matches the settings validator.
 _SETTING_LIMITS = {
     "unknown_escalate_cycles": (5, 2, 60),
@@ -41,6 +43,13 @@ class PlatformEvent:
     rule_key: str  # "common:{kind}:{check_type}" | "unknown:{target_key}" | "unknown:global" | "baseline:all"
     title: str
     affected: tuple[str, ...]  # check names, sorted
+    # Whether the open notification reached the operator (meaningful on closed events).
+    open_notified: bool = field(default=True, compare=False)
+
+
+def _common_title(kind: str, check_type: str, count: int) -> str:
+    label = KIND_LABELS.get(kind, (kind, ""))[0]
+    return f"{label}：{count} 个 {check_type.upper()} 检查项受影响"
 
 
 @dataclass
@@ -51,10 +60,17 @@ class _OpenEvent:
     # Loaded from the database after a restart: affected keys are rebuilt by observation.
     restored: bool = False
     restored_names: frozenset[str] = frozenset()
+    # Restored events count as notified: their notification went out before the restart.
+    notified: bool = False
+    last_attempt: float = 0.0
 
     def snapshot(self) -> PlatformEvent:
-        names = set(self.affected.values()) | self.restored_names
-        return PlatformEvent(self.rule_key, self.title, tuple(sorted(names)))
+        names = tuple(sorted(set(self.affected.values()) | self.restored_names))
+        title = self.title
+        if self.rule_key.startswith("common:"):
+            _, kind, check_type = self.rule_key.split(":", 2)
+            title = _common_title(kind, check_type, len(names))
+        return PlatformEvent(self.rule_key, title, names, open_notified=self.notified)
 
 
 def _check_type_of_key(key: str) -> str:
@@ -88,6 +104,9 @@ class PlatformEventEngine:
         enabled = frozenset(keys)
         with self._lock:
             self._enabled = enabled
+            for state in (self._latest, self._streaks, self._names):
+                for key in [key for key in state if key not in enabled]:
+                    del state[key]
 
     def restore(self, events: Iterable[PlatformEvent]) -> None:
         """Adopt events still open in the database so the same rule is not reopened."""
@@ -95,7 +114,28 @@ class PlatformEventEngine:
             for event in events:
                 self._open.setdefault(event.rule_key, _OpenEvent(
                     event.rule_key, event.title, restored=True, restored_names=frozenset(event.affected),
+                    notified=True,
                 ))
+
+    def due_notifications(self) -> list[PlatformEvent]:
+        """Open events whose open notification is still undelivered and due for a retry.
+
+        Each returned event counts as attempted now; report the outcome with ``mark_notified``.
+        """
+        with self._lock:
+            now = self._clock()
+            due = []
+            for event in self._open.values():
+                if not event.notified and now - event.last_attempt >= NOTIFY_RETRY_SECONDS:
+                    event.last_attempt = now
+                    due.append(event.snapshot())
+            return due
+
+    def mark_notified(self, rule_key: str) -> None:
+        with self._lock:
+            event = self._open.get(rule_key)
+            if event is not None:
+                event.notified = True
 
     def open_events(self) -> list[PlatformEvent]:
         with self._lock:
@@ -141,6 +181,7 @@ class PlatformEventEngine:
                 ):
                     event = rule()
                     if event is not None:
+                        event.last_attempt = now
                         self._open[event.rule_key] = event
                         opened.append(event.snapshot())
             return opened, closed
@@ -156,9 +197,7 @@ class PlatformEventEngine:
         }
         if len(hit) < self._setting("aggregate_min_checks"):
             return None
-        label = KIND_LABELS.get(kind, (kind, ""))[0]
-        title = f"{label}：{len(hit)} 个 {check_type.upper()} 检查项受影响"
-        return _OpenEvent(rule_key, title, {key: self._names[key] for key in hit})
+        return _OpenEvent(rule_key, _common_title(kind, check_type, len(hit)), {key: self._names[key] for key in hit})
 
     def _single_due(self, key: str, name: str, kind: str, streak: int) -> _OpenEvent | None:
         rule_key = f"unknown:{key}"
