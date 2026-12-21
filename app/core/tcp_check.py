@@ -1,6 +1,7 @@
 """TCP socket connectivity check."""
 from __future__ import annotations
 
+import errno
 import socket
 import time
 
@@ -35,6 +36,10 @@ def check(address: str) -> dict[str, object]:
     except TimeoutError as error:  # socket.timeout is an alias of TimeoutError
         return make_result(TIMEOUT, error_msg=str(error))
     except PermissionError as error:
+        # EPERM: local netfilter blocks us. EACCES is how an ICMPv6 admin-prohibited
+        # reject from the target's firewall surfaces, which is a target-side refusal.
+        if error.errno == errno.EACCES:
+            return make_result(REFUSED, error_msg=str(error))
         return make_result(PERMISSION, error_msg=str(error))
     except OSError as error:
         return make_result(REFUSED, error_msg=str(error))

@@ -1,3 +1,4 @@
+import errno
 import socket
 import subprocess
 import unittest
@@ -16,10 +17,6 @@ def rc(code, text):
     return SimpleNamespace(returncode=code, stdout=text, stderr="")
 
 
-class _Resolve(Exception):
-    pass
-
-
 PING_CASES = [
     (FileNotFoundError, "tool_missing"), (PermissionError, "permission"),
     (subprocess.TimeoutExpired(["ping"], 5), "internal"),
@@ -31,7 +28,8 @@ PING_CASES = [
 ]
 TCP_CASES = [
     (socket.gaierror(-2, "x"), "dns_fail"), (ConnectionRefusedError(), "refused"),
-    (TimeoutError(), "timeout"), (PermissionError(), "permission"),
+    (TimeoutError(), "timeout"), (PermissionError(errno.EPERM, "denied"), "permission"),
+    (PermissionError(errno.EACCES, "admin prohibited"), "refused"),
     (OSError(113, "No route to host"), "refused"), (ValueError("bad port"), "internal"),
 ]
 
@@ -46,7 +44,8 @@ HTTP_CASES = [
     (_dns_error(), "dns_fail"),
     (requests.ConnectionError("NameResolutionError: Failed to resolve 'x'"), "dns_fail"),
     (requests.ConnectTimeout(), "timeout"), (requests.exceptions.SSLError(), "refused"),
-    (requests.ConnectionError("refused"), "refused"), (requests.exceptions.InvalidURL(), "internal"),
+    (requests.ConnectionError("refused"), "refused"), (requests.exceptions.InvalidURL("bad redirect"), "refused"),
+    (requests.exceptions.InvalidSchema("ftp redirect"), "refused"),
 ]
 
 
@@ -66,7 +65,7 @@ def _run_http(effect):
         return http_check.check("http://foo")
 
 
-def _http_response(code, text="hello"):
+def _http_response(code):
     response = MagicMock()
     response.status_code = code
     response.__enter__.return_value = response
@@ -131,6 +130,40 @@ class ResultKindTests(unittest.TestCase):
         source = {"status": "up"}
         self.assertIsNot(ensure_kind(source), source)
         self.assertNotIn("error_kind", source)
+
+
+class OutageNotUnknownTests(unittest.TestCase):
+    def test_ping_process_timeout_covers_one_second_packet_gap(self) -> None:
+        with patch.object(ping_check.subprocess, "run", return_value=rc(0, "64 bytes from x: ttl=64 time=1 ms")) as run:
+            ping_check.check("10.0.0.1", count=10, timeout_ms=100)
+        self.assertGreaterEqual(run.call_args.kwargs["timeout"], 13)
+
+    def test_ping_exit_zero_reply_handling(self) -> None:
+        cases = [
+            ("Reply from 10.0.0.9: Destination host unreachable.\nPackets: Sent = 1, Received = 1, Lost = 0 (0% loss)", "refused"),
+            ("来自 10.0.0.9 的回复: 无法访问目标主机。", "refused"),
+            ("Reply from 10.0.0.1: bytes=32 time=1ms TTL=64\n    Minimum = 1ms, Maximum = 1ms, Average = 1ms", "ok"),
+            ("来自 10.0.0.1 的回复: 字节=32 时间=1ms TTL=64\n平均 = 1ms", "ok"),
+            ("64 bytes from 10.0.0.1: icmp_seq=1 ttl=64 time=0.5 ms", "ok"),
+        ]
+        for text, kind in cases:
+            with self.subTest(text[:30]):
+                result = _run_ping(rc(0, text))
+                self.assertEqual(result["error_kind"], kind)
+                self.assertEqual(result["status"], status_for_kind(kind))
+
+    def test_bad_configured_http_url_is_internal(self) -> None:
+        with patch.object(http_check.requests, "get") as get:
+            result = http_check.check("http://bad host:99999/")
+        get.assert_not_called()
+        self.assertEqual((result["status"], result["error_kind"]), ("unknown", "internal"))
+
+    def test_snmp_generic_exception_is_internal(self) -> None:
+        async def boom(*_a, **_k):
+            raise RuntimeError("boom")
+        with patch.object(snmp_check, "getCmd", boom):
+            result = snmp_check.check("10.0.0.1")
+        self.assertEqual((result["status"], result["error_kind"]), ("unknown", "internal"))
 
 
 class MonitorKindTests(unittest.TestCase):

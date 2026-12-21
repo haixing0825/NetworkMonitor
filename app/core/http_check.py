@@ -163,6 +163,10 @@ def check(
     url = address if address.startswith(("http://", "https://")) else f"http://{address}"
     timeout = _timeout_seconds(timeout_seconds)
     marker = expected_text.strip()
+    try:
+        requests.Request("GET", url).prepare()
+    except (requests.exceptions.RequestException, ValueError) as error:
+        return make_result(INTERNAL, error_msg=str(error))
     check_tls = _as_bool(verify_tls)
     try:
         start = time.perf_counter()
@@ -202,7 +206,4 @@ def check(
             return make_result(DNS_FAIL, error_msg=str(error))
         if isinstance(error, requests.Timeout):
             return make_result(TIMEOUT, error_msg=str(error))
-        if isinstance(error, (requests.exceptions.InvalidURL, requests.exceptions.MissingSchema,
-                              requests.exceptions.InvalidSchema, requests.exceptions.InvalidHeader)):
-            return make_result(INTERNAL, error_msg=str(error))
         return make_result(REFUSED, error_msg=str(error))

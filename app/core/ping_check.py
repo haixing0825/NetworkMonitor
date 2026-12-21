@@ -7,7 +7,7 @@ import subprocess
 import time
 
 from app.core.result_kinds import (
-    DNS_FAIL, INTERNAL, OK, PERMISSION, TIMEOUT, TOOL_MISSING, make_result,
+    DNS_FAIL, INTERNAL, OK, PERMISSION, REFUSED, TIMEOUT, TOOL_MISSING, make_result,
 )
 from app.utils.proc_env import clean_subprocess_env
 
@@ -32,6 +32,7 @@ _DNS_FAIL_PATTERN = re.compile(
     r"unknown host|name or service not known|temporary failure in name resolution|could not find host|找不到主机|nodename nor servname",
     re.IGNORECASE,
 )
+_UNREACHABLE_PATTERN = re.compile(r"unreachable|无法访问目标主机", re.IGNORECASE)
 _PERMISSION_PATTERN = re.compile(r"operation not permitted|permission denied|must be root", re.IGNORECASE)
 
 
@@ -53,8 +54,8 @@ def check(address: str, *, count: int = 1, timeout_ms: int = 2000) -> dict[str, 
         command = ["ping", "-n", str(count), "-w", str(timeout_ms), address]
     else:
         command = ["ping", "-c", str(count), "-W", str(max(1, round(timeout_ms / 1000))), address]
-    # Worst case every packet times out back-to-back; add a fixed buffer for process startup/teardown.
-    process_timeout = (count * timeout_ms / 1000) + 3
+    # Worst case every packet times out back-to-back (ping spaces packets >= 1 s apart); add a fixed buffer for process startup/teardown.
+    process_timeout = count * max(1.0, timeout_ms / 1000) + 3
     start = time.perf_counter()
     try:
         # errors="replace": on a codepage/encoding mismatch (e.g. the OS console
@@ -82,6 +83,11 @@ def check(address: str, *, count: int = 1, timeout_ms: int = 2000) -> dict[str, 
         if _PERMISSION_PATTERN.search(output):
             return make_result(PERMISSION, error_msg=message)
         return make_result(TIMEOUT, error_msg=message)
+
+    # Windows ping exits 0 for "Reply from X: Destination host unreachable";
+    # a genuine reply always carries a TTL field.
+    if "ttl=" not in output.lower() or _UNREACHABLE_PATTERN.search(output):
+        return make_result(REFUSED, error_msg=output.strip()[-300:] or "Ping 失败")
 
     latency = _extract_latency(output, start)
     detail = _extract_loss_detail(output, count) if count > 1 else ""
