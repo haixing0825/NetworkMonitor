@@ -223,6 +223,8 @@ def create_verified_backup(root: Path, plan: UpgradePlan, *, app_version: str) -
     """Copy config JSON and the database (SQLite backup API) into a verified pre-upgrade directory."""
     root = Path(root)
     backups = root / "data" / "backups"
+    for stale in backups.glob(f"{_BACKUP_PREFIX}*.partial"):  # left behind by a crashed run
+        shutil.rmtree(stale, ignore_errors=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     name = f"{_BACKUP_PREFIX}{app_version}-{stamp}"
     partial: Path | None = None
@@ -280,5 +282,103 @@ def list_verified_backups(root: Path) -> list[dict]:
             continue
         if isinstance(manifest, dict):
             found.append({**manifest, "path": directory})
-    found.sort(key=lambda item: str(item.get("created_at", "")), reverse=True)
+    found.sort(key=lambda item: (str(item.get("created_at", "")), item["path"].name), reverse=True)
     return found
+
+
+def _restore_blocked(detail: str) -> UpgradeBlocked:
+    return UpgradeBlocked(f"备份校验失败：{detail}", "请换一份备份，或重新从升级前的备份副本中复制。当前数据未做任何修改。")
+
+
+def _verified_backup_files(backup_dir: Path) -> dict[str, Path]:
+    """Relative name -> path of every manifest file, after checking presence and sha256."""
+    try:
+        manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _restore_blocked(f"无法读取 {backup_dir / 'manifest.json'}（{exc}）") from exc
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, dict):
+        raise _restore_blocked("manifest.json 格式不正确")
+    verified: dict[str, Path] = {}
+    for rel, info in files.items():
+        parts = Path(rel).parts
+        allowed = rel == "monitor.db" or (len(parts) == 2 and parts[0] == "config" and rel.endswith(".json"))
+        if not allowed or not isinstance(info, dict):
+            raise _restore_blocked(f"清单中包含不认识的文件 {rel}")
+        path = backup_dir / rel
+        try:
+            ok = path.is_file() and _sha256(path) == info.get("sha256")
+        except OSError as exc:
+            raise _restore_blocked(f"无法读取 {rel}（{exc}）") from exc
+        if not ok:
+            raise _restore_blocked(f"{rel} 缺失或内容与清单不一致")
+        verified[rel] = path
+    return verified
+
+
+def restore_backup(root: Path, backup_dir: Path) -> None:
+    """Put a verified pre-upgrade backup back in place of the current config and database.
+
+    The caller must hold the single-instance guard. Everything is verified and staged
+    before the first live file is replaced; config files absent from the backup are kept.
+    """
+    root = Path(root)
+    backup_dir = Path(backup_dir)
+    files = _verified_backup_files(backup_dir)
+    targets = {rel: root / "data" / rel if rel == "monitor.db" else root / rel for rel in files}
+    staged: dict[str, Path] = {}
+    try:
+        try:
+            for rel, source in files.items():
+                target = targets[rel]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temp = target.with_name(target.name + ".restoring")
+                shutil.copyfile(source, temp)
+                staged[rel] = temp
+            db_target = targets.get("monitor.db")  # in data/, unlike config/*.json
+            for rel, temp in staged.items():
+                if targets[rel] == db_target:
+                    for suffix in ("-wal", "-shm"):
+                        db_target.with_name(db_target.name + suffix).unlink(missing_ok=True)
+                os.replace(temp, targets[rel])
+        except OSError as exc:
+            raise UpgradeBlocked(f"恢复失败：{exc}", "请检查磁盘与目录权限后重试；备份目录未被改动。") from exc
+    finally:
+        for temp in staged.values():
+            temp.unlink(missing_ok=True)
+
+
+def _pick_backup(root: Path, directory: str | None) -> Path | None:
+    if directory:
+        return Path(directory).resolve()
+    backups = list_verified_backups(root)
+    for item in backups:
+        schema = item.get("schema_version")
+        if isinstance(schema, int) and schema < SCHEMA_VERSION:
+            return item["path"]
+    return backups[0]["path"] if backups else None
+
+
+def run_restore_command(root: Path, directory: str | None) -> int:
+    """CLI body of ``--restore-pre-upgrade``; the caller already holds the single-instance guard."""
+    import sys
+
+    root = Path(root)
+    try:
+        backup = _pick_backup(root, directory)
+        if backup is None:
+            print(f"未找到升级前备份（{root}/data/backups）。", file=sys.stderr)
+            return 1
+        restore_backup(root, backup)
+        previous = DEFAULT_PREVIOUS_APP_VERSION
+        try:
+            previous = str(json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+                           .get("previous_app_version") or previous)
+        except (OSError, ValueError, AttributeError):
+            pass
+    except UpgradeBlocked as exc:
+        print(f"{exc.reason}\n{exc.hint}", file=sys.stderr)
+        return 3
+    print(f"已恢复到升级前的数据（{backup}）。\n"
+          f"请安装 v{previous} 后再启动；若直接启动当前版本，会重新执行升级。")
+    return 0

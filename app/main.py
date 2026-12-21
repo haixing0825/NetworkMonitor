@@ -28,6 +28,22 @@ def _run_web_desktop(launch_flags: dict[str, bool]) -> int:
     return run_web_desktop(launch_flags, runtime_dir=default_runtime_dir())
 
 
+def _run_restore(args: list[str]) -> int:
+    from app.utils.config import application_root
+    from app.utils.upgrade_guard import run_restore_command
+
+    index = args.index("--restore-pre-upgrade")
+    directory = args[index + 1] if index + 1 < len(args) and not args[index + 1].startswith("--") else None
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        print("网哨正在运行，请先退出网哨（包括系统托盘中的图标）后再执行恢复。", file=sys.stderr)
+        return 1
+    try:
+        return run_restore_command(application_root(), directory)
+    finally:
+        guard.release()
+
+
 def run(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--ui-window" in args:
@@ -36,6 +52,9 @@ def run(argv: list[str] | None = None) -> int:
         from app.window_gate import run_window_gate
 
         return run_window_gate(browser_mode="--browser" in args)
+
+    if "--restore-pre-upgrade" in args:
+        return _run_restore(args)
 
     launch_flags = parse_launch_args(args)
     guard = SingleInstanceGuard()

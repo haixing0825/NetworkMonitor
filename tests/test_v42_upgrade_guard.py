@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -20,6 +20,7 @@ from app.utils.upgrade_guard import (
     ensure_upgrade_safe,
     inspect_upgrade,
     list_verified_backups,
+    restore_backup,
 )
 from tests._v3_database import create_v3_database
 
@@ -347,6 +348,187 @@ class VerifiedBackupTests(unittest.TestCase):
         items = list_verified_backups(self.root)
         self.assertEqual([i["path"] for i in items], [d])
         self.assertIn("files", items[0])
+
+    def test_create_backup_sweeps_stale_partial_directories(self):
+        create_v3_database(self.db, history_rows=1)
+        backups = self.root / "data" / "backups"
+        stale = backups / "pre-upgrade-4.2.0-20200101-000000.partial"
+        stale.mkdir(parents=True)
+        (stale / "monitor.db").write_bytes(b"half written")
+        other = backups / "keep-me"
+        other.mkdir()
+        d = ensure_upgrade_safe(self.root)
+        self.assertFalse(stale.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue((d / "manifest.json").is_file())
+
+    def test_list_verified_backups_orders_same_second_by_name(self):
+        backups = self.root / "data" / "backups"
+        for name in ("pre-upgrade-4.2.0-a", "pre-upgrade-4.2.0-c", "pre-upgrade-4.2.0-b"):
+            (backups / name).mkdir(parents=True)
+            (backups / name / "manifest.json").write_text(
+                json.dumps({"created_at": "2026-12-21T10:00:00", "files": {}}), encoding="utf-8")
+        names = [i["path"].name for i in list_verified_backups(self.root)]
+        self.assertEqual(names, ["pre-upgrade-4.2.0-c", "pre-upgrade-4.2.0-b", "pre-upgrade-4.2.0-a"])
+
+
+def _tree_hashes(root: Path) -> dict[str, str]:
+    import hashlib
+    out = {}
+    for sub in ("config", "data"):
+        for f in sorted((root / sub).glob("*")):
+            if f.is_file():
+                out[f"{sub}/{f.name}"] = hashlib.sha256(f.read_bytes()).hexdigest()
+    return out
+
+
+class RestoreBackupTests(unittest.TestCase):
+    def setUp(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, base, True)
+        self.root = Path(base) / "数据 目录"
+        (self.root / "config").mkdir(parents=True)
+        (self.root / "config" / "settings.json").write_text(
+            json.dumps({"config_version": CONFIG_VERSION - 1, "k": "旧"}), encoding="utf-8")
+        (self.root / "config" / "targets.json").write_text("[]", encoding="utf-8")
+        self.db = self.root / "data" / "monitor.db"
+        create_v3_database(self.db, history_rows=20)
+        # a live-style WAL db is checkpointed on close; hash the files as v4.1.1 left them
+        self.before = _tree_hashes(self.root)
+        self.before_dump = self._dump()
+
+    def _dump(self) -> tuple[int, list[str]]:
+        con = sqlite3.connect(self.db)
+        try:
+            return int(con.execute("PRAGMA user_version").fetchone()[0]), list(con.iterdump())
+        finally:
+            con.close()
+
+    def _upgrade_and_write_new_data(self) -> Path:
+        backup = ensure_upgrade_safe(self.root)
+        (self.root / "config" / "settings.json").write_text('{"config_version": 99}', encoding="utf-8")
+        (self.root / "config" / "user_extra.json").write_text("{}", encoding="utf-8")
+        con = sqlite3.connect(self.db)
+        try:
+            con.execute("INSERT INTO check_history (target_name, target_addr, check_type, status, check_time) "
+                        "VALUES ('new', 'x', 'ping', 'up', '2026-12-22T00:00:00')")
+            con.commit()
+        finally:
+            con.close()
+        return backup
+
+    def test_upgrade_then_restore_is_byte_identical(self):
+        backup = self._upgrade_and_write_new_data()
+        data = self.root / "data"
+        (data / "monitor.db-wal").write_bytes(b"stale wal")
+        (data / "monitor.db-shm").write_bytes(b"stale shm")
+        restore_backup(self.root, backup)
+        after = _tree_hashes(self.root)
+        for key, digest in self.before.items():
+            if key != "data/monitor.db":  # the SQLite backup API rewrites pages: compare content instead
+                self.assertEqual(after[key], digest, key)
+        manifest = json.loads((backup / "manifest.json").read_text("utf-8"))
+        self.assertEqual(after["data/monitor.db"], manifest["files"]["monitor.db"]["sha256"])
+        self.assertEqual(self._dump(), self.before_dump)
+        self.assertEqual(sorted(p.name for p in data.glob("monitor.db*")), ["monitor.db"])
+        self.assertTrue((self.root / "config" / "user_extra.json").exists())  # not in the backup: left alone
+        self.assertTrue(backup.is_dir())
+
+    def test_restore_rejects_tampered_backup(self):
+        backup = self._upgrade_and_write_new_data()
+        settings = backup / "config" / "settings.json"
+        raw = bytearray(settings.read_bytes())
+        raw[-3] ^= 0x01
+        settings.write_bytes(bytes(raw))
+        current = _tree_hashes(self.root)
+        with self.assertRaises(UpgradeBlocked) as cm:
+            restore_backup(self.root, backup)
+        self.assertIn("备份校验失败", cm.exception.reason)
+        self.assertEqual(_tree_hashes(self.root), current)
+
+    def test_restore_rejects_missing_manifest(self):
+        empty = self.root / "data" / "backups" / "pre-upgrade-empty"
+        empty.mkdir(parents=True)
+        with self.assertRaises(UpgradeBlocked) as cm:
+            restore_backup(self.root, empty)
+        self.assertTrue(cm.exception.reason.startswith("备份校验失败"))
+
+
+class RestoreCliTests(unittest.TestCase):
+    def setUp(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, base, True)
+        self.root = Path(base) / "数据 目录"
+        (self.root / "config").mkdir(parents=True)
+        (self.root / "config" / "settings.json").write_text(
+            json.dumps({"config_version": CONFIG_VERSION - 1}), encoding="utf-8")
+        self.db = self.root / "data" / "monitor.db"
+        create_v3_database(self.db, history_rows=5)
+        patcher = mock.patch("app.utils.config.application_root", return_value=self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _run(self, argv, acquired=True):
+        from app import main
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("app.main.SingleInstanceGuard") as guard_cls, \
+                mock.patch("app.main._run_web_desktop") as web, \
+                redirect_stdout(out), redirect_stderr(err):
+            guard = guard_cls.return_value
+            guard.acquire.return_value = acquired
+            code = main.run(argv)
+        web.assert_not_called()
+        return code, out.getvalue(), err.getvalue(), guard
+
+    def test_restore_refuses_while_instance_running(self):
+        code, _, err, guard = self._run(["--restore-pre-upgrade"], acquired=False)
+        self.assertEqual(code, 1)
+        self.assertIn("请先退出网哨", err)
+        guard.release.assert_not_called()
+
+    def test_restore_cli_reports_next_step(self):
+        backup = ensure_upgrade_safe(self.root)
+        code, out, _, guard = self._run(["--restore-pre-upgrade"])
+        self.assertEqual(code, 0)
+        self.assertIn("已恢复到升级前的数据", out)
+        self.assertIn(str(backup), out)
+        self.assertIn("请安装 v4.1.1", out)
+        guard.release.assert_called_once()
+
+    def test_restore_cli_without_backups_returns_1(self):
+        code, _, err, guard = self._run(["--restore-pre-upgrade"])
+        self.assertEqual(code, 1)
+        self.assertIn(f"未找到升级前备份（{self.root}/data/backups）。", err)
+        guard.release.assert_called_once()
+
+    def test_default_prefers_true_pre_upgrade_backup_over_newer_v4_backup(self):
+        old = ensure_upgrade_safe(self.root)
+        # a crash after the DB swap leaves a newer backup that already holds the v4 database
+        newer = self.root / "data" / "backups" / "pre-upgrade-4.2.0-29991231-235959"
+        newer.mkdir()
+        manifest = {"app_version": "4.2.0", "previous_app_version": "4.2.0", "created_at": "2999-12-31T23:59:59",
+                    "config_version": CONFIG_VERSION, "schema_version": SCHEMA_VERSION, "files": {}}
+        (newer / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        code, out, _, _ = self._run(["--restore-pre-upgrade"])
+        self.assertEqual(code, 0)
+        self.assertIn(str(old), out)
+
+    def test_explicit_relative_directory(self):
+        backup = ensure_upgrade_safe(self.root)
+        cwd = os.getcwd()
+        os.chdir(backup.parent)
+        try:
+            code, out, _, _ = self._run(["--restore-pre-upgrade", backup.name])
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(code, 0)
+        self.assertIn("已恢复到升级前的数据", out)
+
+    def test_bad_explicit_directory_returns_3(self):
+        code, _, err, guard = self._run(["--restore-pre-upgrade", str(self.root / "nope")])
+        self.assertEqual(code, 3)
+        self.assertIn("备份校验失败", err)
+        guard.release.assert_called_once()
 
 
 if __name__ == "__main__":
