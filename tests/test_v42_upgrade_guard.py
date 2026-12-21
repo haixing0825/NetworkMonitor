@@ -20,7 +20,8 @@ class FatalNoticeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d) / "logs"
             err = io.StringIO()
-            with mock.patch("app.utils.fatal_notice.shutil.which", return_value=None), redirect_stderr(err):
+            with mock.patch("app.utils.fatal_notice.sys.platform", "linux"), \
+                    mock.patch("app.utils.fatal_notice.shutil.which", return_value=None), redirect_stderr(err):
                 show_fatal_notice("网哨无法启动", "原因\n\n建议", log_dir=tmp)
             self.assertIn("原因", (tmp / "startup-error.txt").read_text(encoding="utf-8"))
             self.assertIn("原因", err.getvalue())
