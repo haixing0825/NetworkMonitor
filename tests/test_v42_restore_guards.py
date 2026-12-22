@@ -203,6 +203,27 @@ class InterruptedRestoreTests(_Guarded):
         self.settings.write_text(json.dumps(edited), encoding="utf-8")
         self._assert_refused("settings.json")
 
+    def test_other_database_put_in_after_a_cut_restore_is_kept(self) -> None:
+        for cut in ({"replaces": 1}, {"replaces": 3}, {"writes": 2}):
+            with self.subTest(cut=cut):
+                self._reset()
+                backup = self._restoring()
+                self._cut(backup, **cut)
+                self._v4_db(rows=33)
+                con = sqlite3.connect(self.db)
+                con.execute("UPDATE check_history SET target_name = 'other'")
+                con.commit()
+                con.close()
+                self.assertIn("另存", self._assert_refused("不是由那份数据升级而来"))
+                self.assertEqual(self._restore(str(backup))[0], 0)  # named: the operator's decision
+
+    def test_interrupted_upgrade_is_not_told_to_start_again(self) -> None:
+        self._v3_db()
+        self._old_config("A")
+        self._kill_at("db_swapped")
+        self._v4_db(rows=33)
+        self.assertNotIn("重新启动当前版本再次升级", self._assert_refused("上次升级没有完成"))
+
     def _assert_blocked(self, backup: Path) -> None:
         before = self._files()
         with self.assertRaises(UpgradeBlocked) as cm:

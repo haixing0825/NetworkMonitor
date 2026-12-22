@@ -229,6 +229,20 @@ def overwrite_problem(root: Path, backup: Path, manifest: dict[str, Any], origin
     return _config_problem(root, backup, held, manifest, origin)
 
 
+def _history_problem(db: Path, backup: Path) -> str | None:
+    """Why ``db`` is not what became of the backed-up database; None if it is, or is too damaged to tell."""
+    try:
+        if _goes_on(db, backup / "monitor.db"):
+            return None
+    except _BackupUnreadable as exc:
+        return f"备份 {backup} 中的数据库无法读取（{exc}），这份备份可能已损坏"
+    except (sqlite3.OperationalError, OSError) as exc:
+        return f"无法读取当前数据库 {db}（{exc}）"
+    except sqlite3.DatabaseError:
+        return None  # damaged
+    return "当前数据库中没有升级前备份里最近的检测记录，不是由那份数据升级而来"
+
+
 def _database_problem(root: Path, backup: Path, info: dict, manifest: dict, origin: Origin) -> str | None:
     db = Path(root) / "data" / "monitor.db"
     try:
@@ -242,21 +256,13 @@ def _database_problem(root: Path, backup: Path, info: dict, manifest: dict, orig
     if origin.finished:
         if origin.schema_to is not None and live != origin.schema_to:
             return f"当前数据库是 {_fmt_ver(live)}，而上次升级的结果是 {_fmt_ver(origin.schema_to)}，可能被手动替换过"
-        try:
-            goes_on = _goes_on(db, backup / "monitor.db")
-        except _BackupUnreadable as exc:
-            return f"备份 {backup} 中的数据库无法读取（{exc}），这份备份可能已损坏"
-        except (sqlite3.OperationalError, OSError) as exc:
-            return f"无法读取当前数据库 {db}（{exc}）"
-        except sqlite3.DatabaseError:
-            return None  # damaged
-        if not goes_on:
-            return "当前数据库中没有升级前备份里最近的检测记录，不是由那份数据升级而来"
-        return None
+        return _history_problem(db, backup)
     try:
         if origin.restoring:
-            if _is_exactly(db, info) or live > (manifest.get("schema_version") or 0):
+            if _is_exactly(db, info):
                 return None
+            if live > (manifest.get("schema_version") or 0):  # not replaced yet
+                return _history_problem(db, backup)
             return f"当前数据库（{_fmt_ver(live)}）在上次恢复之后又有新的写入，或被替换过、已损坏"
         journal = origin.journal or {}
         if _is_exactly(db, info) or _is_exactly(db, journal.get("migrated_db")):

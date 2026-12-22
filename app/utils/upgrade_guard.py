@@ -1185,13 +1185,16 @@ def _judged(root: Path, choice: RestoreChoice, origin: Origin) -> RestoreChoice:
     problem = overwrite_problem(root, choice.path, choice.manifest, origin)
     if problem is None:
         return choice
+    if origin.restoring:
+        advice = "上次恢复没有完成，在重新恢复之前网哨不会启动；如果这些数据要保留，请先另存 data 和 config 目录。"
+    elif not origin.finished:
+        advice = "上次升级没有完成；如果这些数据要保留，请先另存 data 和 config 目录。"
+    else:
+        advice = ("如果这些数据要保留，请不要恢复；如果是放回了旧版本的数据，可以直接使用对应的旧版本，"
+                  "或重新启动当前版本再次升级。")
     return replace(choice, blocked=UpgradeBlocked(
         f"{problem}，恢复可能覆盖不属于上次升级的数据",
-        ("当前数据未做任何修改。上次恢复没有完成，在重新恢复之前网哨不会启动；如果这些数据要保留，请先另存 data 和 config 目录。"
-         if origin.restoring else
-         "当前数据未做任何修改。如果这些数据要保留，请不要恢复；如果是放回了旧版本的数据，可以直接使用对应的旧版本，"
-         "或重新启动当前版本再次升级。")
-        + f"\n如仍要恢复到备份时的数据（会覆盖当前数据），请明确指定目录：--restore-pre-upgrade \"{choice.path}\""))
+        f"当前数据未做任何修改。{advice}\n如仍要恢复到备份时的数据（会覆盖当前数据），请明确指定目录：--restore-pre-upgrade \"{choice.path}\""))
 
 
 def _unfinished_choice(root: Path) -> RestoreChoice:
