@@ -352,6 +352,134 @@ class InterruptedRestoreTests(_Guarded):
         self._assert_recovers(backup)
 
 
+class ReviewedGuardTests(_Guarded):
+    def _undeletable_marker(self) -> mock._patch:
+        real = Path.unlink
+
+        def unlink(path: Path, *args, **kwargs):
+            if path.name == "restore-in-progress.json":
+                raise PermissionError(13, "sharing violation")
+            return real(path, *args, **kwargs)
+
+        return mock.patch.object(Path, "unlink", unlink)
+
+    def test_finished_restore_is_never_forgotten_by_an_upgrade(self) -> None:
+        self._upgrade()
+        with self._undeletable_marker(), mock.patch("app.utils.fs_retry.time.sleep"):
+            self.assertEqual(self._restore()[0], 0)
+            before = self._files()
+            with self.assertRaises(UpgradeBlocked) as cm:
+                ensure_upgrade_safe(self.root)
+            self.assertEqual(self._files(), before)
+        self.assertIn("restore-in-progress.json", cm.exception.reason)
+        self.assertNotIn("--restore-pre-upgrade", cm.exception.hint)
+        ensure_upgrade_safe(self.root)  # the other program has let go
+        self._write_row()
+        ensure_upgrade_safe(self.root)
+        self.assertEqual(self._db_state()[1:], (SCHEMA_VERSION, 21))
+
+    def test_partly_damaged_database_can_be_restored(self) -> None:
+        for point in ("completed", "db_swapped"):
+            self._reset()
+            self._v3_db(rows=4000)
+            self._old_config("A")
+            if point == "completed":
+                ensure_upgrade_safe(self.root)
+            else:
+                self._kill_at(point)
+            con = sqlite3.connect(self.db)
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.close()
+            whole = self.db.read_bytes()
+            for part in range(2, 20):
+                with self.subTest(point=point, part=part):
+                    start = len(whole) * part // 20 // 4096 * 4096
+                    end = start + len(whole) // 20 // 4096 * 4096
+                    self.db.write_bytes(whole[:start] + b"\0" * (end - start) + whole[end:])
+                    choice = upgrade_guard.default_restore(self.root, thorough=True)
+                    self.assertIsNone(choice.blocked, choice.blocked)
+
+    def test_config_that_cannot_be_read_is_not_taken_for_damaged(self) -> None:
+        self._upgrade()
+        self._old_config("B")
+        before, real = self._files(), Path.read_bytes
+
+        def denied(path: Path):
+            if path == self.settings:
+                raise PermissionError(13, "denied")
+            return real(path)
+
+        with mock.patch.object(Path, "read_bytes", denied):
+            self.assertEqual(self._restore()[0], 3)
+        self.assertEqual(self._files(), before)
+
+    def test_result_from_a_clock_that_was_ahead_does_not_prevent_the_rollback(self) -> None:
+        self._v3_db()
+        self._old_config("A")
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE check_history SET check_time = '2099-01-01T00:00:00' WHERE id = 5")
+        con.commit()
+        con.close()
+        ensure_upgrade_safe(self.root)
+        self._write_row()
+        con = sqlite3.connect(self.db)
+        con.execute("DELETE FROM check_history WHERE id <= 20 AND id <> 5")
+        con.commit()
+        con.close()
+        self.assertEqual(self._restore()[0], 0)
+
+    def test_damaged_backup_is_not_blamed_on_the_live_database(self) -> None:
+        backup = self._upgrade()
+        size = (backup / "monitor.db").stat().st_size
+        (backup / "monitor.db").write_bytes(b"\0" * size)
+        text = self._assert_refused(str(backup))
+        self.assertNotIn("不是由那份数据升级而来", text)
+
+    def test_side_file_that_is_locked_for_a_moment_does_not_cut_the_restore(self) -> None:
+        self._upgrade()
+        wal, real, left = self.db.with_name("monitor.db-wal"), Path.unlink, [2]
+        wal.touch()
+
+        def unlink(path: Path, *args, **kwargs):
+            if path == wal and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, "sharing violation")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", unlink), mock.patch("app.utils.fs_retry.time.sleep"):
+            self.assertEqual(self._restore()[0], 0)
+        self.assertEqual(left, [0])
+
+    def test_config_edited_after_a_cut_restore_is_kept(self) -> None:
+        backup = self._upgrade()
+        with mock.patch("app.utils.upgrade_guard._sha256", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            restore_backup(self.root, backup)  # every file is back, not yet verified
+        self._old_config("B")
+        self._assert_refused("settings.json")
+
+    def test_damaged_config_does_not_prevent_undoing_an_interrupted_upgrade(self) -> None:
+        self._v3_db()
+        self._old_config("A")
+        self._kill_at("db_swapped")
+        self.settings.write_text("{", encoding="utf-8")
+        self.assertEqual(self._restore()[0], 0)
+        self.assertEqual(json.loads(self.settings.read_text("utf-8"))["k"], "A")
+
+    def test_backup_that_changes_while_it_is_staged_replaces_nothing(self) -> None:
+        backup = self._upgrade()
+        real, before = upgrade_guard._copy_with_sha256, (self._db_state(), self.settings.read_bytes())
+
+        def changed(source, target, **kwargs):
+            size, sha = real(source, target, **kwargs)
+            return size, "0" * 64 if Path(target).name == "monitor.db.restoring" else sha
+
+        with mock.patch("app.utils.upgrade_guard._copy_with_sha256", changed), self.assertRaises(UpgradeBlocked):
+            restore_backup(self.root, backup)
+        self.assertEqual((self._db_state(), self.settings.read_bytes()), before)
+        self.assertFalse((self.root / "data" / "restore-in-progress.json").exists())
+
+
 class BoundBackupTests(_Guarded):
     """P2-01: the backup directory still holds what the recorded upgrade put there."""
 
@@ -448,9 +576,23 @@ class BoundBackupTests(_Guarded):
             read.append(path.name)
             return real(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "open", spy):
+        statements, connect = [], sqlite3.connect
+
+        def traced(*args, **kwargs):
+            con = connect(*args, **kwargs)
+            con.set_trace_callback(statements.append)
+            return con
+
+        with mock.patch.object(Path, "open", spy), mock.patch("app.utils.upgrade_identity.sqlite3.connect", traced):
             self.assertTrue(self._health()["restorable"])
         self.assertNotIn("monitor.db", read)
+        con = sqlite3.connect(self.db)
+        self.addCleanup(con.close)
+        history = [sql for sql in statements if "FROM check_history" in sql]
+        self.assertTrue(history)
+        for sql in history:
+            plan = " ".join(row[3] for row in con.execute(f"EXPLAIN QUERY PLAN {sql}"))
+            self.assertTrue("SEARCH" in plan or "LIMIT 1" in sql, f"{sql}: {plan}")
 
 
 if __name__ == "__main__":
