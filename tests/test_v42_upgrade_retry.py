@@ -232,10 +232,11 @@ class TransientLockRetryTests(unittest.TestCase):
 
     def _flaky_replace(self, failures: int, error: OSError):
         real = os.replace
-        state = {"left": failures, "calls": 0}
+        state = {"left": failures, "calls": 0, "targets": []}
 
         def fake(src, dst):
             state["calls"] += 1
+            state["targets"].append(Path(dst).name)
             if state["left"] > 0:
                 state["left"] -= 1
                 raise error
@@ -249,7 +250,10 @@ class TransientLockRetryTests(unittest.TestCase):
             backup = ensure_upgrade_safe(self.root)  # backup rename fails twice, then the swap
         self.assertTrue((backup / "manifest.json").is_file())
         self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
-        self.assertEqual(state["calls"], 4)
+        # backup rename: two failures then success; the database swap once (journal and
+        # settings.json renames are counted separately)
+        self.assertEqual(state["targets"].count(backup.name), 3)
+        self.assertEqual(state["targets"].count("monitor.db"), 1)
 
     def test_swap_retries_a_sharing_violation_then_succeeds(self):
         from app.utils.db_migration import migrate_database_via_copy

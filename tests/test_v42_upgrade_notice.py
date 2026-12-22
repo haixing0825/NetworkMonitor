@@ -104,11 +104,6 @@ class _Root(unittest.TestCase):
         create_v3_database(self.db, history_rows=20)
         self.marker = self.root / "data" / "upgrade-in-progress"
 
-    def _config_current(self):
-        # Config migration runs later (ConfigManager.load_settings); simulate it.
-        (self.root / "config" / "settings.json").write_text(
-            json.dumps({"config_version": CONFIG_VERSION}), encoding="utf-8")
-
 
 class UpgradeVisibilityTests(_Root):
     def test_notice_shown_only_while_an_upgrade_runs(self):
@@ -117,7 +112,6 @@ class UpgradeVisibilityTests(_Root):
             show.assert_called_once_with("网哨数据升级", NOTICE_TEXT)
             show.return_value.close.assert_called_once()
             show.reset_mock()
-            self._config_current()
             self.assertIsNone(ensure_upgrade_safe(self.root, show_notice=True))  # nothing left to upgrade
             show.assert_not_called()
 
@@ -160,7 +154,6 @@ class UpgradeVisibilityTests(_Root):
 
     def test_stale_marker_from_a_killed_run_is_cleared(self):
         ensure_upgrade_safe(self.root)
-        self._config_current()
         self.marker.write_text('{"pid": 1}', encoding="utf-8")
         self.assertIsNone(ensure_upgrade_safe(self.root))
         self.assertFalse(self.marker.exists())

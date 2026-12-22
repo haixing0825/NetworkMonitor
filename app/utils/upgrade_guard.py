@@ -205,6 +205,9 @@ def _find_leftovers(data_dir: Path) -> list[tuple[Path, int]]:
     name is gone), and a ``.partial`` backup directory never carries a final name.
     """
     found: list[tuple[Path, int]] = []
+    journal_temp = data_dir / (JOURNAL_NAME + ".tmp")  # a journal write that never reached its rename
+    if journal_temp.is_file():
+        found.append((journal_temp, _size(journal_temp)))
     copy = data_dir / ("monitor.db" + MIGRATING_SUFFIX)
     for suffix in ("", "-journal", "-wal", "-shm"):
         path = copy.with_name(copy.name + suffix)
@@ -490,46 +493,258 @@ def _remove_marker(root: Path) -> None:
         _logger.warning("无法删除升级进行中标记：%s", exc)
 
 
-def ensure_upgrade_safe(root: Path, *, show_notice: bool = False) -> Path | None:
-    """Inspect the install and, when an upgrade is needed, take a verified backup first.
+# Upgrade journal: names the verified backup and the phase reached, so an upgrade
+# killed at any point resumes instead of needing a second backup (and its room).
+JOURNAL_NAME = "upgrade-state.json"
+PHASE_BACKED_UP = "backed_up"  # the backup exists and verifies; nothing live has changed yet
+PHASE_DB_SWAPPED = "db_swapped"  # the database step is done (or was not needed)
+PHASE_CONFIG_MIGRATED = "config_migrated"  # every step is done; the journal is removed next
+_PHASES = (PHASE_BACKED_UP, PHASE_DB_SWAPPED, PHASE_CONFIG_MIGRATED)
 
-    Leftovers of a killed run are removed first, and a verified backup of exactly the
-    current data is reused instead of taking another. An older database is then
-    migrated on a verified copy; config migration happens later in
-    ``ConfigManager.load_settings``. The caller must hold the single-instance guard.
+
+def upgrade_journal_path(root: Path) -> Path:
+    """Present from the verified backup until every upgrade step has completed."""
+    return Path(root) / "data" / JOURNAL_NAME
+
+
+def _write_journal(root: Path, journal: dict) -> None:
+    """Atomic: a reader sees the previous journal or this one, never a torn file."""
+    path = upgrade_journal_path(root)
+    temp = path.with_name(path.name + ".tmp")
+    with temp.open("w", encoding="utf-8") as file:
+        json.dump(journal, file, ensure_ascii=False, indent=2)
+        file.flush()
+        os.fsync(file.fileno())
+    replace_with_retry(temp, path)
+
+
+def _remove_journal(root: Path) -> None:
+    path = upgrade_journal_path(root)
+    path.unlink(missing_ok=True)
+    path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+
+
+def _restore_advice(root: Path, backup: Path | None) -> str:
+    if backup is not None:
+        advice = (f"升级前备份：{backup}\n如需回到升级前的数据，请完全退出网哨后以 --restore-pre-upgrade \"{backup}\" "
+                  "参数运行网哨（详见回退指南）。")
+    else:
+        found = [str(path) for path, _ in _backup_dirs(Path(root) / "data")]
+        advice = ("如需回到升级前的数据，请完全退出网哨后以 --restore-pre-upgrade <备份目录> 参数运行网哨（详见回退指南）。"
+                  + ("\n现有的升级前备份：\n" + "\n".join(f"  {p}" for p in found) if found else ""))
+    return advice + "\n请勿删除 monitor.db、config 目录和上述备份。"
+
+
+def _journal_blocked(root: Path, detail: str, backup: Path | None) -> UpgradeBlocked:
+    return UpgradeBlocked(f"上次升级没有完成，无法继续：{detail}", _restore_advice(root, backup))
+
+
+def _read_journal(root: Path) -> dict:
+    """The journal of an interrupted upgrade; UpgradeBlocked when it cannot be trusted."""
+    path = upgrade_journal_path(root)
+    try:
+        journal = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _journal_blocked(root, f"升级记录 {path} 无法读取（{exc}）", None) from exc
+
+    def is_version(value: object) -> bool:
+        return value is None or (isinstance(value, int) and not isinstance(value, bool))
+
+    name = journal.get("backup") if isinstance(journal, dict) else None
+    name_ok = isinstance(name, str) and name.startswith(_BACKUP_PREFIX) and Path(name).name == name \
+        and not name.endswith(".partial")
+    valid = (
+        name_ok and journal.get("phase") in _PHASES
+        and all(is_version(journal.get(key)) for key in ("schema_from", "config_from"))
+        and isinstance(journal.get("source"), dict)
+        and (journal.get("migrated_db") is None or isinstance(journal.get("migrated_db"), dict))
+    )
+    if not valid:
+        backup = Path(root) / "data" / "backups" / name if name_ok else None
+        raise _journal_blocked(root, f"升级记录 {path} 内容不完整或格式不正确", backup)
+    return journal
+
+
+def _verify_journal_backup(backup: Path, journal: dict) -> None:
+    """The journal's backup still holds exactly the pre-upgrade data it was taken from."""
+    if not backup.is_dir():
+        raise _restore_blocked(f"备份目录不存在：{backup}")
+    _verified_backup_files(backup)
+    try:
+        manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("source") != journal["source"]:
+            raise _restore_blocked("备份清单与升级记录中的原库指纹不一致")
+        if "monitor.db" in journal["source"]:
+            _light_check_backup_db(backup / "monitor.db", journal["schema_from"])
+    except (OSError, ValueError, AttributeError, sqlite3.Error) as exc:
+        raise _restore_blocked(str(exc)) from exc
+
+
+def _is_migrated_db(db: Path, fingerprint: dict | None) -> bool:
+    """True when ``db`` is byte for byte the copy this upgrade verified and swapped in."""
+    if not fingerprint or _size(db.with_name(db.name + "-wal")) > 0:
+        return False
+    return _size(db) == fingerprint.get("bytes") and _sha256(db) == fingerprint.get("sha256")
+
+
+def _config_bytes(root: Path) -> int:
+    config_dir = root / "config"
+    return sum(_size(f) for f in config_dir.glob("*.json")) if config_dir.is_dir() else 0
+
+
+def _resume_plan(root: Path, journal: dict) -> tuple[Path, UpgradePlan] | None:
+    """What is left of an interrupted upgrade, or None when nothing live had changed yet.
+
+    None means the old data is still in place exactly as the upgrade found it (the
+    database swap had not committed and the config is only written after it): the
+    caller starts over, reusing the journal's backup when the data still matches it.
+    """
+    data_dir = root / "data"
+    db = data_dir / "monitor.db"
+    backup = data_dir / "backups" / journal["backup"]
+    config_from, db_from, _ = _read_versions(root)
+    schema_from = journal["schema_from"]
+    db_step = schema_from is not None and schema_from < SCHEMA_VERSION
+    if journal["phase"] == PHASE_BACKED_UP:
+        if db_step and db_from == SCHEMA_VERSION and _is_migrated_db(db, journal.get("migrated_db")):
+            journal["phase"] = PHASE_DB_SWAPPED  # killed between the swap and the journal update
+            _logger.info("上次升级已切换到新数据库（与升级记录中的指纹一致），从配置升级继续")
+        elif not db_step or db_from == schema_from:
+            return None
+        else:
+            raise _journal_blocked(
+                root, f"当前数据库（{_fmt_ver(db_from)}）既不是升级前的原库，也不是本次升级生成的新库", backup)
+    try:
+        _verify_journal_backup(backup, journal)
+    except UpgradeBlocked as exc:
+        raise _journal_blocked(root, f"升级前备份 {backup} 校验未通过（{exc.reason}）", backup) from exc
+    if db_step and db_from != SCHEMA_VERSION:
+        raise _journal_blocked(root, f"升级记录显示数据库已升级，但当前数据库为 {_fmt_ver(db_from)}", backup)
+    if config_from not in (journal["config_from"], CONFIG_VERSION):
+        raise _journal_blocked(
+            root, f"当前配置版本 {_fmt_ver(config_from)} 与升级记录（{_fmt_ver(journal['config_from'])}）不一致", backup)
+    config_left = journal["phase"] == PHASE_DB_SWAPPED and config_from is not None and config_from < CONFIG_VERSION
+    # Only the config step can be left: a temporary copy of settings.json plus its .bak.
+    config_bytes = _config_bytes(root)
+    required = math.ceil(SPACE_FACTOR * config_bytes) if config_left else 0
+    free = shutil.disk_usage(data_dir).free
+    plan = UpgradePlan(config_from, db_from, True, required, free, tuple(_find_leftovers(data_dir)), backup,
+                       config_bytes)
+    if free + plan.reclaimable_bytes < required:
+        raise _space_blocked(plan, data_dir)
+    return backup, plan
+
+
+def _run_upgrade_steps(root: Path, journal: dict, backup: Path) -> None:
+    """Run every step after the journal's phase, recording each one as it completes."""
+    from app.utils import db_migration
+    from app.utils.config import ConfigManager
+
+    def advance(phase: str) -> None:
+        journal["phase"] = phase
+        try:
+            _write_journal(root, journal)
+        except OSError as exc:
+            raise UpgradeBlocked(f"无法更新升级记录：{exc}", "请检查磁盘与权限后重新启动，升级会从中断处继续。") from exc
+        db_migration._fault(phase)
+
+    if journal["phase"] == PHASE_BACKED_UP:
+        schema_from = journal["schema_from"]
+        if schema_from is not None and schema_from < SCHEMA_VERSION:
+            def record(fingerprint: dict) -> None:
+                journal["migrated_db"] = fingerprint
+                _write_journal(root, journal)  # before the swap: a retry can recognise the new database
+
+            db_migration.migrate_database_via_copy(root / "data" / "monitor.db", before_swap=record)
+        advance(PHASE_DB_SWAPPED)
+    if journal["phase"] == PHASE_DB_SWAPPED:
+        started = time.monotonic()
+        try:
+            migrated = ConfigManager(root).migrate_settings_file(pre_upgrade_backup=backup)
+        except OSError as exc:
+            raise UpgradeBlocked(f"配置升级失败：{exc}", "请检查磁盘与权限后重新启动，升级会从中断处继续。") from exc
+        if migrated:
+            _logger.info("配置升级完成：→ v%d，耗时 %.2f 秒", CONFIG_VERSION, time.monotonic() - started)
+        db_migration._fault("config_written")
+        advance(PHASE_CONFIG_MIGRATED)
+    _remove_journal(root)
+
+
+def _start_upgrade(root: Path, started: float) -> Path:
+    from app.utils import db_migration
+
+    plan = inspect_upgrade(root)
+    _logger.info(
+        "升级前检查：配置 %s → v%d，数据库 %s → v%d；数据 %s，需要 %s，可用 %s，可清理残留 %s；%s；耗时 %.2f 秒",
+        _fmt_ver(plan.config_from), CONFIG_VERSION, _fmt_ver(plan.db_from), SCHEMA_VERSION,
+        _fmt_mb(plan.data_bytes), _fmt_mb(plan.required_bytes), _fmt_mb(plan.free_bytes),
+        _fmt_mb(plan.reclaimable_bytes),
+        f"复用已校验的备份 {plan.reusable_backup}" if plan.reusable_backup else "需要新建备份",
+        time.monotonic() - started,
+    )
+    _remove_leftovers(plan)
+    if plan.reusable_backup is not None:
+        backup = plan.reusable_backup
+    else:
+        phase = time.monotonic()
+        _logger.info("开始升级前备份：数据 %s", _fmt_mb(plan.data_bytes))
+        backup = create_verified_backup(root, plan, app_version=APP_VERSION)
+        _logger.info("升级前备份完成：%s，耗时 %.2f 秒", backup, time.monotonic() - phase)
+    try:
+        source = json.loads((backup / "manifest.json").read_text(encoding="utf-8")).get("source") or {}
+        journal = {
+            "backup": backup.name, "phase": PHASE_BACKED_UP, "source": source,
+            "schema_from": plan.db_from, "schema_to": SCHEMA_VERSION,
+            "config_from": plan.config_from, "config_to": CONFIG_VERSION,
+            "migrated_db": None, "started_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        _write_journal(root, journal)
+    except (OSError, ValueError, AttributeError) as exc:
+        raise UpgradeBlocked(f"无法写入升级记录：{exc}", _BACKUP_HINT) from exc
+    db_migration._fault("backed_up")
+    _run_upgrade_steps(root, journal, backup)
+    return backup
+
+
+def ensure_upgrade_safe(root: Path, *, show_notice: bool = False) -> Path | None:
+    """Inspect the install and, when an upgrade is needed, run it behind a verified backup.
+
+    The upgrade journal (``data/upgrade-state.json``) is written once the backup has
+    verified and before anything live changes; each step records its phase there. A
+    start that finds a journal resumes from that phase without another backup, or
+    blocks with restore advice when the journal or its backup can no longer be trusted.
+    The database is migrated on a verified copy and swapped in; settings.json is then
+    migrated here as well. The caller must hold the single-instance guard.
     ``show_notice`` shows a non-blocking native notice while an upgrade actually runs.
     """
-    # Imported here: db_migration imports UpgradeBlocked from this module.
-    from app.utils import db_migration, fatal_notice
+    from app.utils import fatal_notice
 
     root = Path(root)
     _remove_marker(root)  # the guard is held: a marker here is left by a killed run
-    if not _read_versions(root)[2]:
+    resuming = upgrade_journal_path(root).exists()
+    if not resuming and not _read_versions(root)[2]:
         return None
     started = time.monotonic()
     notice = fatal_notice.show_progress_notice(UPGRADE_NOTICE_TITLE, UPGRADE_NOTICE_TEXT) if show_notice else None
     _write_marker(root)
     try:
-        plan = inspect_upgrade(root)
-        _logger.info(
-            "升级前检查：配置 %s → v%d，数据库 %s → v%d；数据 %s，需要 %s，可用 %s，可清理残留 %s；%s；耗时 %.2f 秒",
-            _fmt_ver(plan.config_from), CONFIG_VERSION, _fmt_ver(plan.db_from), SCHEMA_VERSION,
-            _fmt_mb(plan.data_bytes), _fmt_mb(plan.required_bytes), _fmt_mb(plan.free_bytes),
-            _fmt_mb(plan.reclaimable_bytes),
-            f"复用已校验的备份 {plan.reusable_backup}" if plan.reusable_backup else "需要新建备份",
-            time.monotonic() - started,
-        )
-        _remove_leftovers(plan)
-        if plan.reusable_backup is not None:
-            backup = plan.reusable_backup
-        else:
-            phase = time.monotonic()
-            _logger.info("开始升级前备份：数据 %s", _fmt_mb(plan.data_bytes))
-            backup = create_verified_backup(root, plan, app_version=APP_VERSION)
-            _logger.info("升级前备份完成：%s，耗时 %.2f 秒", backup, time.monotonic() - phase)
-        db_migration._fault("backed_up")
-        if plan.db_from is not None and plan.db_from < SCHEMA_VERSION:
-            db_migration.migrate_database_via_copy(root / "data" / "monitor.db")
+        if resuming:
+            journal = _read_journal(root)
+            resumed = _resume_plan(root, journal)
+            if resumed is None:
+                _logger.info("上次升级在改动任何数据之前中断（升级前备份 %s），按当前数据重新开始", journal["backup"])
+                _remove_journal(root)
+                if not _read_versions(root)[2]:
+                    return None
+            else:
+                backup, plan = resumed
+                _logger.info("继续上次中断的升级：阶段 %s，升级前备份 %s；剩余步骤需要 %s，可用 %s",
+                             journal["phase"], backup, _fmt_mb(plan.required_bytes), _fmt_mb(plan.free_bytes))
+                _remove_leftovers(plan)
+                _run_upgrade_steps(root, journal, backup)
+                _logger.info("数据升级完成，总耗时 %.2f 秒", time.monotonic() - started)
+                return backup
+        backup = _start_upgrade(root, started)
         _logger.info("数据升级完成，总耗时 %.2f 秒", time.monotonic() - started)
         return backup
     finally:
@@ -627,6 +842,14 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
     finally:
         for temp in staged.values():
             temp.unlink(missing_ok=True)
+    try:
+        # The pre-upgrade state is back: an interrupted upgrade's journal no longer applies.
+        _remove_journal(root)
+    except OSError as exc:
+        raise UpgradeBlocked(
+            f"数据已恢复，但无法删除升级记录 {upgrade_journal_path(root)}：{exc}",
+            "请手动删除该文件后再启动网哨。",
+        ) from exc
 
 
 def pick_restore_backup(root: Path) -> dict | None:

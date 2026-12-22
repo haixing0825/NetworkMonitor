@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -253,6 +254,28 @@ class ConfigManager:
             self._backup_before_migration(old_ver, CONFIG_VERSION)
             self._write_json(self.settings_path, settings)
         return settings
+
+    def migrate_settings_file(self, *, pre_upgrade_backup: Path) -> bool:
+        """The config step of the guarded upgrade: rewrite settings.json at CONFIG_VERSION.
+
+        The verified pre-upgrade backup already holds these exact files, so no
+        config/backups snapshot is taken here (it would only need more room). Returns
+        True when the file was migrated.
+        """
+        if not self.settings_path.is_file():
+            return False
+        try:
+            saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except ValueError:
+            return False  # unreadable JSON: load_settings keeps a .broken copy and starts from defaults
+        if not isinstance(saved, dict):
+            return False
+        settings, migrated = migrate_settings_dict(saved)
+        if migrated:
+            self._write_json(self.settings_path, settings)
+            logging.getLogger("network_monitor.upgrade").info(
+                "配置文件已升级到 v%d（原文件保存在升级前备份 %s）", CONFIG_VERSION, pre_upgrade_backup)
+        return migrated
 
     def save_settings(self, settings: dict[str, Any]) -> None:
         merged = deepcopy(DEFAULT_SETTINGS)

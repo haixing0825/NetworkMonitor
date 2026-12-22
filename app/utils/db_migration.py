@@ -19,9 +19,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app.utils.database import SCHEMA_VERSION, apply_schema, schema_state
-from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked, replace_with_retry
+from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked, _sha256, replace_with_retry
 
-# Tests only: called with "backed_up" (by upgrade_guard), "copied", "migrated", "verified" and "swapped".
+# Tests only: called with "copied", "migrated", "verified" and "swapped" here, and by
+# upgrade_guard with "backed_up", "db_swapped", "config_written" and "config_migrated".
 FAULT_HOOK: Callable[[str], None] | None = None
 
 MMAP_BYTES = 256 * 1024 * 1024
@@ -86,8 +87,15 @@ def _remove_drained_side_files(db_path: Path) -> None:
     db_path.with_name(db_path.name + "-shm").unlink(missing_ok=True)
 
 
-def migrate_database_via_copy(db_path: Path) -> None:
-    """Upgrade ``db_path`` to SCHEMA_VERSION; a no-op when it is already current."""
+def migrate_database_via_copy(
+    db_path: Path, *, before_swap: Callable[[dict[str, int | str]], None] | None = None,
+) -> None:
+    """Upgrade ``db_path`` to SCHEMA_VERSION; a no-op when it is already current.
+
+    ``before_swap`` receives the verified copy's fingerprint (bytes, sha256,
+    user_version) just before the swap, so a run killed right after it can tell
+    that the new database is this upgrade's own result.
+    """
     db_path = Path(db_path)
     copy_path = db_path.with_name(db_path.name + MIGRATING_SUFFIX)
     started = time.monotonic()
@@ -138,6 +146,9 @@ def migrate_database_via_copy(db_path: Path) -> None:
         copy.close()
         copy = None
         phase = time.monotonic()
+        if before_swap is not None:
+            before_swap({"bytes": copy_path.stat().st_size, "sha256": _sha256(copy_path),
+                         "user_version": SCHEMA_VERSION})
         _remove_drained_side_files(db_path)
         replace_with_retry(copy_path, db_path)
         _logger.info("已切换到升级后的数据库，耗时 %.2f 秒", time.monotonic() - phase)
