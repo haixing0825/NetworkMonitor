@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter
 
 from app.core.result_kinds import KIND_LABELS
-from app.utils.upgrade_guard import pick_restore_backup
+from app.utils.upgrade_guard import is_config_only, pick_restore_backup
 
 RECENT_EVENT_LIMIT = 20
 UNKNOWN_CHECK_LIMIT = 100
@@ -32,6 +32,7 @@ def _latest_backup(runtime: Any) -> dict[str, Any] | None:
         return None
     return {
         "path": str(latest["path"]), "created_at": latest.get("created_at"), "app_version": latest.get("app_version"),
+        "config_only": is_config_only(latest),  # restores the config files only
     }
 
 

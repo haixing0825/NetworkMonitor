@@ -73,6 +73,20 @@ describe("health view", () => {
     expect(wrapper.text()).toContain("暂无可用备份");
   });
 
+  it("marks a config-only backup, which restores the config files only", async () => {
+    const backup = { path: "/b/2", created_at: "2026-12-21 03:00:00", app_version: "4.2.0" };
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(health({ latest_backup: { ...backup, config_only: true } })));
+    const wrapper = mount(HealthView);
+    await flushPromises();
+    expect(wrapper.text()).toContain("2026-12-21 03:00:00 · 仅配置");
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(health({ latest_backup: { ...backup, config_only: false } })));
+    const full = mount(HealthView);
+    await flushPromises();
+    expect(full.text()).toContain("2026-12-21 03:00:00");
+    expect(full.text()).not.toContain("仅配置");
+  });
+
   it("lists unknown checks with label and hint", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(health()));
     const wrapper = mount(HealthView);

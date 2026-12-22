@@ -25,6 +25,9 @@ SPACE_FACTOR = 2.2
 REUSE_SPACE_FACTOR = 1.2
 MIGRATING_SUFFIX = ".migrating"
 _BACKUP_PREFIX = "pre-upgrade-"
+# What a backup holds, as declared in its manifest's "components".
+COMPONENT_CONFIG = "config"
+COMPONENT_DATABASE = "database"
 _logger = logging.getLogger("network_monitor.upgrade")
 
 
@@ -121,6 +124,11 @@ def _read_db_version(db: Path) -> int | None:
         con.close()
 
 
+def _db_needs_migration(db_from: int | None) -> bool:
+    """Only an older database is migrated (and backed up); a current one is never touched."""
+    return db_from is not None and db_from < SCHEMA_VERSION
+
+
 def _size(path: Path) -> int:
     try:
         return path.stat().st_size
@@ -172,7 +180,8 @@ def inspect_upgrade(root: Path) -> UpgradePlan:
     config_from, db_from, needs_upgrade = _read_versions(root)
 
     wal_bytes = _size(db.with_name(db.name + "-wal"))
-    total = _size(db) + wal_bytes
+    # A database that is already current is neither copied nor migrated: it needs no room.
+    total = _size(db) + wal_bytes if _db_needs_migration(db_from) else 0
     if config_dir.is_dir():
         total += sum(_size(f) for f in config_dir.glob("*.json"))
     if not needs_upgrade:
@@ -274,7 +283,8 @@ def _find_reusable_backup(root: Path, config_from: int | None, db_from: int | No
     database's sha256 (backups are byte copies of the checkpointed source). A non-empty
     WAL may hold changes the main file lacks, so it never matches.
     """
-    if db_from is not None and wal_bytes > 0:
+    db_step = _db_needs_migration(db_from)
+    if db_step and wal_bytes > 0:
         return None
     db = root / "data" / "monitor.db"
     config_dir = root / "config"
@@ -296,7 +306,7 @@ def _find_reusable_backup(root: Path, config_from: int | None, db_from: int | No
                    for rel, sha in config_shas.items()):
                 continue
             info = source.get("monitor.db")
-            if db_from is None:
+            if not db_step:
                 if info is not None or "monitor.db" in files:
                     continue
             else:
@@ -309,7 +319,7 @@ def _find_reusable_backup(root: Path, config_from: int | None, db_from: int | No
                         or db_file.get("sha256") != source_sha:
                     continue
             _verified_backup_files(item["path"])
-            if db_from is not None:
+            if db_step:
                 _light_check_backup_db(item["path"] / "monitor.db", db_from)
         except (OSError, sqlite3.Error, UpgradeBlocked) as exc:
             _logger.warning("升级前备份 %s 无法复用：%s", item["path"], exc)
@@ -393,8 +403,9 @@ def _write_backup(root: Path, plan: UpgradePlan, partial: Path, app_version: str
                 raise ValueError(f"备份文件 config/{path.name} 与原文件不一致")
             files[f"config/{path.name}"] = {"bytes": dest.stat().st_size, "sha256": actual}
 
+    components = [COMPONENT_CONFIG] if config_src.is_dir() else []
     previous = DEFAULT_PREVIOUS_APP_VERSION
-    if plan.db_from is not None and db_src.is_file():
+    if _db_needs_migration(plan.db_from) and db_src.is_file():
         started = time.monotonic()
         _checkpoint_source(db_src)
         dest = partial / "monitor.db"
@@ -408,6 +419,7 @@ def _write_backup(root: Path, plan: UpgradePlan, partial: Path, app_version: str
         _logger.info("备份校验通过（sha256 回读与只读打开），耗时 %.2f 秒", time.monotonic() - started)
         previous = _read_previous_app_version(dest)
         files["monitor.db"] = source["monitor.db"] = {"bytes": copied, "sha256": source_sha}
+        components.append(COMPONENT_DATABASE)
 
     manifest = {
         "app_version": app_version,
@@ -415,6 +427,8 @@ def _write_backup(root: Path, plan: UpgradePlan, partial: Path, app_version: str
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "config_version": plan.config_from,
         "schema_version": plan.db_from,
+        # The scope of this backup; a config-only backup leaves the live database alone on restore.
+        "components": components,
         "files": dict(sorted(files.items())),
         # The source the backup was taken from; a retry reuses the backup only on a match.
         "source": source,
@@ -604,7 +618,7 @@ def _resume_plan(root: Path, journal: dict) -> tuple[Path, UpgradePlan] | None:
     backup = data_dir / "backups" / journal["backup"]
     config_from, db_from, _ = _read_versions(root)
     schema_from = journal["schema_from"]
-    db_step = schema_from is not None and schema_from < SCHEMA_VERSION
+    db_step = _db_needs_migration(schema_from)
     if journal["phase"] == PHASE_BACKED_UP:
         if db_step and db_from == SCHEMA_VERSION and _is_migrated_db(db, journal.get("migrated_db")):
             journal["phase"] = PHASE_DB_SWAPPED  # killed between the swap and the journal update
@@ -649,8 +663,7 @@ def _run_upgrade_steps(root: Path, journal: dict, backup: Path) -> None:
         db_migration._fault(phase)
 
     if journal["phase"] == PHASE_BACKED_UP:
-        schema_from = journal["schema_from"]
-        if schema_from is not None and schema_from < SCHEMA_VERSION:
+        if _db_needs_migration(journal["schema_from"]):
             def record(fingerprint: dict) -> None:
                 journal["migrated_db"] = fingerprint
                 _write_journal(root, journal)  # before the swap: a retry can recognise the new database
@@ -808,19 +821,50 @@ def _verified_backup_files(backup_dir: Path) -> dict[str, Path]:
     return verified
 
 
+def backup_components(manifest: dict) -> list[str] | None:
+    """The declared scope of a backup manifest, or None when it declares none (older manifests)."""
+    components = manifest.get("components")
+    return list(components) if isinstance(components, list) else None
+
+
+def is_config_only(manifest: dict) -> bool:
+    return backup_components(manifest) == [COMPONENT_CONFIG]
+
+
+def _check_scope(root: Path, backup_dir: Path, files: dict[str, Path]) -> None:
+    """The files must be exactly what the manifest declares it holds."""
+    try:
+        manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _restore_blocked(f"无法读取 {backup_dir / 'manifest.json'}（{exc}）") from exc
+    components = backup_components(manifest)
+    if components is None:
+        if manifest.get("components") is not None:
+            raise _restore_blocked("清单中的 components 格式不正确")
+        # No declared scope: a backup without the database cannot replace a live one.
+        if "monitor.db" not in files and (root / "data" / "monitor.db").exists():
+            raise _restore_blocked("清单中没有 monitor.db，无法替换当前数据库")
+        return
+    if not components or not set(components) <= {COMPONENT_CONFIG, COMPONENT_DATABASE}:
+        raise _restore_blocked(f"清单中的 components 包含不认识的内容：{components}")
+    if (COMPONENT_DATABASE in components) != ("monitor.db" in files):
+        raise _restore_blocked("清单声明的备份范围与其中的文件不一致")
+
+
 def restore_backup(root: Path, backup_dir: Path) -> None:
     """Put a verified pre-upgrade backup back in place of the current config and database.
 
     The caller must hold the single-instance guard. Everything is verified and staged
     before the first live file is replaced; config files absent from the backup are kept.
+    A config-only backup (``"components": ["config"]``) restores the config files and
+    leaves the live database as it is.
     """
     root = Path(root)
     backup_dir = Path(backup_dir)
     files = _verified_backup_files(backup_dir)
     if not files:
         raise _restore_blocked("清单中没有任何文件")
-    if "monitor.db" not in files and (root / "data" / "monitor.db").exists():
-        raise _restore_blocked("清单中没有 monitor.db，无法替换当前数据库")
+    _check_scope(root, backup_dir, files)
     targets = {rel: root / "data" / rel if rel == "monitor.db" else root / rel for rel in files}
     staged: dict[str, Path] = {}
     try:
@@ -855,13 +899,20 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
 def pick_restore_backup(root: Path) -> dict | None:
     """The backup ``--restore-pre-upgrade`` uses by default, as a manifest item.
 
-    The newest backup whose database predates SCHEMA_VERSION; failing that, the newest one.
-    The health page names the same backup as 最近可用备份.
+    In order: the newest backup whose database predates SCHEMA_VERSION (it returns to
+    the previous version); else the newest config-only backup whose config predates
+    CONFIG_VERSION (its schema_version is null or current: the database was not part of
+    that upgrade); else the newest one. The health page names the same backup.
     """
+    def older(value: object, current: int) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value < current
+
     backups = list_verified_backups(root)
     for item in backups:
-        schema = item.get("schema_version")
-        if isinstance(schema, int) and not isinstance(schema, bool) and schema < SCHEMA_VERSION:
+        if older(item.get("schema_version"), SCHEMA_VERSION):
+            return item
+    for item in backups:
+        if is_config_only(item) and older(item.get("config_version"), CONFIG_VERSION):
             return item
     return backups[0] if backups else None
 
@@ -900,14 +951,20 @@ def run_restore_command(root: Path, directory: str | None) -> int:
             return 1
         restore_backup(root, backup)
         previous = DEFAULT_PREVIOUS_APP_VERSION
+        config_only = False
         try:
-            previous = str(json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
-                           .get("previous_app_version") or previous)
+            manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+            previous = str(manifest.get("previous_app_version") or previous)
+            config_only = is_config_only(manifest)
         except (OSError, ValueError, AttributeError):
             pass
     except UpgradeBlocked as exc:
         report_restore(f"{exc.reason}\n{exc.hint}", error=True)
         return 3
+    if config_only:
+        report_restore(f"已恢复升级前的配置（{backup}），数据库保持不变。\n"
+                       "若直接启动当前版本，会重新执行配置升级。", error=False)
+        return 0
     report_restore(f"已恢复到升级前的数据（{backup}）。\n"
                    f"请安装 v{previous} 后再启动；若直接启动当前版本，会重新执行升级。", error=False)
     return 0

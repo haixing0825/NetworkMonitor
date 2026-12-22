@@ -29,7 +29,7 @@
 
 Windows 版本没有控制台窗口，命令行不会等待它结束，结果会以对话框弹出（成功为提示框，失败为错误框）；Linux 版同时输出到终端。
 
-不带目录时，会选用最近一份真正的“升级前”备份（备份里的数据库版本低于当前版本）。要指定某一份备份，把备份目录写在后面，可以是绝对路径或相对路径，例如 Windows 便携版：
+不带目录时，会选用最近一份真正的“升级前”备份（备份里的数据库版本低于当前版本）；没有这样的备份时，选用最近一份配置版本低于当前版本的“仅配置”备份；仍然没有时，选用最近的一份。要指定某一份备份，把备份目录写在后面，可以是绝对路径或相对路径，例如 Windows 便携版：
 
 ```
 NetworkMonitor-portable.exe --restore-pre-upgrade data\backups\pre-upgrade-4.2.0-20261221-093000
@@ -43,7 +43,7 @@ network-monitor --restore-pre-upgrade ~/.local/share/NetworkMonitor/data/backups
 
 命令会先核对备份清单中每个文件的 sha256，任何一个对不上就停止，当前数据保持原样。校验通过后：
 
-- 配置文件（`config/*.json`）和数据库（`data/monitor.db`）被备份中的版本覆盖；
+- 配置文件（`config/*.json`）和数据库（`data/monitor.db`）被备份中的版本覆盖；“仅配置”备份只覆盖配置文件，当前数据库保持不变；
 - 升级后遗留的 `monitor.db-wal`、`monitor.db-shm` 被清除；
 - 备份里没有的配置文件不会被删除；
 - 备份目录本身保留不动；
@@ -56,7 +56,7 @@ network-monitor --restore-pre-upgrade ~/.local/share/NetworkMonitor/data/backups
 请安装 v4.1.1 后再启动；若直接启动当前版本，会重新执行升级。
 ```
 
-其中版本号取自备份清单里记录的升级前版本。
+其中版本号取自备份清单里记录的升级前版本。恢复的是“仅配置”备份时，提示为“已恢复升级前的配置（<备份目录>），数据库保持不变。”，直接启动当前版本会重新执行配置升级。
 
 退出码：0 表示成功；1 表示网哨仍在运行或没有找到备份；3 表示备份校验失败或恢复失败（原因和建议会输出到终端或对话框）。恢复中途因磁盘或权限出错时，部分文件可能已经恢复，直接重新执行恢复命令即可。
 
@@ -76,10 +76,12 @@ network-monitor --restore-pre-upgrade ~/.local/share/NetworkMonitor/data/backups
 
 ```
 data/backups/pre-upgrade-<升级后版本>-<时间>/
-├── manifest.json     # 版本、创建时间、每个文件的大小与 sha256
-├── monitor.db        # 升级前的数据库
+├── manifest.json     # 版本、创建时间、备份范围（components）、每个文件的大小与 sha256
+├── monitor.db        # 升级前的数据库（“仅配置”备份没有此文件）
 └── config/*.json     # 升级前的配置
 ```
+
+升级时数据库已经是当前版本、只有配置需要升级的，备份只包含配置，清单中记为 `"components": ["config"]`（同时备份配置与数据库的记为 `["config", "database"]`），健康页的“最近可用备份”会标注“仅配置”。清单没有声明备份范围、又不含 `monitor.db` 的备份，在当前已有数据库时仍会被拒绝恢复。
 
 数据目录就是网哨程序所在目录（Windows 安装版为安装目录，便携版为 `NetworkMonitor-portable.exe` 所在目录）；Linux 下如果程序目录不可写（例如 .deb 安装在 `/opt/network-monitor`），则为 `~/.local/share/NetworkMonitor`（设置了 `XDG_DATA_HOME` 时为 `$XDG_DATA_HOME/NetworkMonitor`）。目录名以 `.partial` 结尾的是未完成的备份，会在下次升级开始前自动清理，不能用于恢复。
 

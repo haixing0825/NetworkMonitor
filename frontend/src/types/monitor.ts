@@ -82,7 +82,8 @@ export interface PlatformHealth {
   last_success_at: string | null;
   storage_errors: { count: number; last: { time: string; target: string; error: string } | null };
   disk: { path: string; free_bytes: number | null; total_bytes: number | null };
-  latest_backup: { path: string; created_at: string | null; app_version: string | null } | null;
+  // config_only: the backup holds the config files only; restoring it leaves the database alone.
+  latest_backup: { path: string; created_at: string | null; app_version: string | null; config_only?: boolean } | null;
   notifications: { count_24h: number; last: { time: string; channel: string; error: string } | null };
   collection: {
     by_kind: Record<string, number>;

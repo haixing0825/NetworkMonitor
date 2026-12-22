@@ -142,6 +142,20 @@ class PlatformHealthApiTests(unittest.TestCase):
         self.assertEqual(body["latest_backup"]["app_version"], "20260101-000000")
         self.assertEqual(Path(body["latest_backup"]["path"]), upgrade_guard._pick_backup(self.root, None))
 
+    def test_latest_backup_says_when_it_holds_the_config_only(self) -> None:
+        from app.utils import upgrade_guard
+        from app.utils.config import CONFIG_VERSION
+        from app.utils.database import SCHEMA_VERSION
+        self._login()
+        directory = self.root / "data" / "backups" / f"{upgrade_guard._BACKUP_PREFIX}20260101-000000"
+        directory.mkdir(parents=True)
+        (directory / "manifest.json").write_text(json.dumps(
+            {"app_version": "4.2.0", "created_at": "20260101-000000", "schema_version": SCHEMA_VERSION,
+             "config_version": CONFIG_VERSION - 1, "components": ["config"], "files": {}}), encoding="utf-8")
+        latest = self.client.get("/api/local/platform-health").json()["latest_backup"]
+        self.assertEqual(Path(latest["path"]), directory)
+        self.assertIs(latest["config_only"], True)
+
     def test_unreadable_backups_directory_does_not_break_the_page(self) -> None:
         self._login()
         (self.root / "data" / "backups").mkdir(parents=True, exist_ok=True)
