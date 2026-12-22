@@ -135,7 +135,8 @@ class InspectUpgradeTests(unittest.TestCase):
         path.write_text("{not json", encoding="utf-8")
         self.assertIsNone(inspect_upgrade(self.root).config_from)
         path.write_text(json.dumps({"config_version": "abc"}), encoding="utf-8")
-        self.assertEqual(inspect_upgrade(self.root).config_from, 1)
+        with self.assertRaises(UpgradeBlocked):  # unreadable, not silently "old" (test_v42_config_version)
+            inspect_upgrade(self.root)
         path.write_text(json.dumps({}), encoding="utf-8")
         self.assertEqual(inspect_upgrade(self.root).config_from, 1)
 

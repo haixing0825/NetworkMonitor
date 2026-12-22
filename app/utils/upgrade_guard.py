@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from app.utils.config import CONFIG_VERSION
+from app.utils.config import CONFIG_VERSION, CONFIG_VERSION_HINT, ConfigVersionError, parse_config_version
 from app.utils.database import SCHEMA_VERSION
 from app.version import APP_VERSION
 
@@ -98,9 +98,10 @@ def _read_config_version(settings: Path) -> int | None:
         return None
     if not isinstance(data, dict):
         return None
-    version = data.get("config_version", 1)
-    # bool is an int subclass; treat it as unparseable like any non-integer
-    return version if isinstance(version, int) and not isinstance(version, bool) else 1
+    try:
+        return parse_config_version(data.get("config_version"))  # exactly as ConfigManager reads it
+    except ConfigVersionError as exc:
+        raise UpgradeBlocked(f"配置文件 {settings} 的 {exc}", CONFIG_VERSION_HINT) from exc
 
 
 def _read_db_version(db: Path) -> int | None:
