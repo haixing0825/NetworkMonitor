@@ -66,6 +66,17 @@ class _Interrupted(_Install):
 
 
 class DatabaseIdentityTests(_Interrupted):
+    def test_original_whose_backed_up_history_has_expired_is_backed_up_again(self) -> None:
+        self._kill_at("backed_up")
+        con = sqlite3.connect(self.db)  # the old version ran on for longer than the history is kept
+        con.execute("INSERT INTO check_history (target_name, target_addr, check_type, status, check_time) "
+                    "VALUES ('n', '1', 'ping', 'up', '2099-01-01 00:00:00')")
+        con.execute("DELETE FROM check_history WHERE check_time < '2098'")
+        con.commit()
+        con.close()
+        ensure_upgrade_safe(self.root)
+        self.assertEqual((self._db_state()[1:], len(self._backups())), ((SCHEMA_VERSION, 1), 2))
+
     def test_other_v4_database_after_the_swap_is_refused(self) -> None:
         for point in ("swapped", "db_swapped", "config_written"):
             with self.subTest(point=point):

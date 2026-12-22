@@ -370,11 +370,12 @@ def _checkpoint_source(db: Path) -> None:
         raise ValueError("原库的 -wal 文件在检查点后仍有内容，可能有其他程序正在使用数据库")
 
 
-def _copy_with_sha256(source: Path, dest: Path) -> tuple[int, str]:
+def _copy_with_sha256(source: Path, dest: Path, *, private: bool = False) -> tuple[int, str]:
     """Sequential byte copy; returns (bytes, sha256 of the stream read from ``source``)."""
     digest = hashlib.sha256()
     copied = 0
-    with source.open("rb") as fin, dest.open("xb") as fout:
+    opener = (lambda path, flags: os.open(path, flags, 0o600)) if private else None
+    with source.open("rb") as fin, open(dest, "xb", opener=opener) as fout:
         for chunk in iter(lambda: fin.read(4 * 1024 * 1024), b""):
             digest.update(chunk)
             fout.write(chunk)
@@ -398,7 +399,8 @@ def _write_backup(root: Path, plan: UpgradePlan, partial: Path, app_version: str
             expected = _sha256(path)
             shutil.copy2(path, dest)
             fsync_file(dest)
-            json.loads(dest.read_text(encoding="utf-8"))
+            # Its content is not judged: a corrupt file the app has set aside
+            # (*.broken-*.json) must neither block the upgrade nor get lost.
             actual = _sha256(dest)
             if actual != expected:
                 raise ValueError(f"备份文件 config/{path.name} 与原文件不一致")
@@ -624,16 +626,20 @@ def _is_exactly(db: Path, fingerprint: dict | None) -> bool:
 def _continues(db: Path, backup_db: Path) -> bool:
     """``db`` is the backed-up database with more history, as after going back to the old version.
 
-    Its newest backed-up check result must still be there unchanged. A backup without any
-    result cannot tell, and has nothing to lose either.
+    Its newest backed-up check result must still be there unchanged, or have expired: the
+    ids went on from it and everything left is later. A backup without any result cannot
+    tell, and has nothing to lose either. (The caller takes a fresh backup in any case.)
     """
     row = "SELECT id, target_name, target_addr, check_type, status, latency, check_time FROM check_history "
     found = []
+    oldest = None
     try:
         for path, where in ((backup_db, "ORDER BY id DESC LIMIT 1"), (db, "WHERE id = ?")):
             wal = path.with_name(path.name + "-wal").exists()
             con = sqlite3.connect(path.resolve().as_uri() + ("?mode=ro" if wal else "?immutable=1"), uri=True)
             try:
+                if found:
+                    oldest = con.execute("SELECT MIN(id), MIN(check_time) FROM check_history").fetchone()
                 found.append(con.execute(row + where, (found[0][0],) if found else ()).fetchone())
             finally:
                 con.close()
@@ -641,6 +647,8 @@ def _continues(db: Path, backup_db: Path) -> bool:
                 return True
     except (OSError, sqlite3.Error):
         return False
+    if found[1] is None and oldest is not None and None not in oldest:
+        return oldest[0] > found[0][0] and str(oldest[1]) > str(found[0][-1])
     return found[0] == found[1]
 
 
@@ -859,6 +867,22 @@ def _start_upgrade(root: Path, started: float) -> Path:
     return backup
 
 
+def _last_resort(root: Path, backup: Path) -> str:
+    """For a half-done restore whose backup is lost."""
+    return (_candidates_text(root, backup)
+            + f"\n如果该备份已经找不回来、也没有其他可用的备份：删除 {record_path(root)} 后，网哨会直接使用现有的数据启动。"
+              "现有数据可能不完整，删除前请先把 data 和 config 目录另存一份。")
+
+
+def _remove_staged_restore(root: Path) -> None:
+    """Copies a restore had staged when it was killed, before it replaced anything."""
+    for path in (root / "data" / "monitor.db.restoring", *(root / "config").glob("*.json.restoring")):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            _logger.warning("无法删除残留文件 %s：%s", path, exc)
+
+
 def _settle_last_restore(root: Path) -> None:
     """Before anything else at startup: a half-done restore blocks, an undone upgrade's journal goes."""
     try:
@@ -874,7 +898,9 @@ def _settle_last_restore(root: Path) -> None:
         raise UpgradeBlocked(
             f"上次恢复没有完成，数据可能一部分是恢复后的、一部分是恢复前的（备份 {backup}）",
             f"请完全退出网哨后重新执行一次恢复：--restore-pre-upgrade \"{backup}\"\n"
-            "恢复完成后即可正常启动。请勿删除 monitor.db、config 目录和上述备份。")
+            "恢复完成后即可正常启动。请勿删除 monitor.db、config 目录和上述备份。"
+            + ("" if backup.is_dir() else _last_resort(root, backup)))
+    _remove_staged_restore(root)
     if record["state"] == RESTORED and record.get("voids") and upgrade_journal_path(root).exists():
         try:
             undone = _transaction_id(read_state(upgrade_journal_path(root))) == record["voids"]
@@ -1049,6 +1075,10 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
     if not files:
         raise _restore_blocked("清单中没有任何文件")
     _check_scope(root, backup_dir, files)
+    if "monitor.db" not in files and _database_half_restored(root):
+        raise UpgradeBlocked(
+            "上次恢复没有完成，数据库可能不完整，而这份备份只包含配置",
+            "请重新执行上次的恢复，或指定一份包含数据库的备份。当前数据未做任何修改。")
     targets = {rel: root / "data" / rel if rel == "monitor.db" else root / rel for rel in files}
     record = _restore_record(root, backup_dir)
     staged: dict[str, Path] = {}
@@ -1060,7 +1090,8 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
                 temp = target.with_name(target.name + ".restoring")
                 temp.unlink(missing_ok=True)
                 staged[rel] = temp
-                _copy_with_sha256(source, temp)
+                # Config files hold secrets; the app itself writes them for the owner only.
+                _copy_with_sha256(source, temp, private=rel != "monitor.db")
             # From here to the "restored" record a cut leaves a mix: startup refuses it until
             # the restore has been run again.
             record_path(root).parent.mkdir(parents=True, exist_ok=True)
@@ -1089,6 +1120,14 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
             f"数据已恢复，但无法删除升级记录 {upgrade_journal_path(root)}：{exc}",
             "请手动删除该文件后再启动网哨。",
         ) from exc
+
+
+def _database_half_restored(root: Path) -> bool:
+    try:
+        record = read_record(root)
+    except StateFileError:
+        return False
+    return record is not None and record["state"] == RESTORING and record.get("components") != [COMPONENT_CONFIG]
 
 
 def _restore_record(root: Path, backup_dir: Path) -> dict:
@@ -1234,7 +1273,11 @@ def default_restore(root: Path) -> RestoreChoice:
     else:
         unreadable = None
     if record is not None and record["state"] == RESTORING:
-        return _backup_for(root, record_backup_path(root, record), record["source"])
+        choice = _backup_for(root, record_backup_path(root, record), record["source"])
+        if choice.blocked is not None and choice.path is not None:
+            return RestoreChoice(choice.path, choice.manifest, UpgradeBlocked(
+                choice.blocked.reason, "上次恢复没有完成。" + _last_resort(root, choice.path)))
+        return choice
     if upgrade_journal_path(root).exists():
         undone = False
         if record is not None and record["state"] == RESTORED and record.get("voids"):
@@ -1250,7 +1293,28 @@ def default_restore(root: Path) -> RestoreChoice:
         return _choice_without_record(root)
     if record["state"] == RESTORED:
         return RestoreChoice(record_backup_path(root, record), done=True)
-    return _backup_for(root, record_backup_path(root, record), record["source"])
+    choice = _backup_for(root, record_backup_path(root, record), record["source"])
+    if choice.blocked is None and _older_than_recorded(root, record, choice.manifest or {}):
+        return RestoreChoice(choice.path, choice.manifest, UpgradeBlocked(
+            "当前数据已经不是上次升级后的数据（版本更旧，可能手动放回过旧文件），恢复会丢失之后写入的内容",
+            "当前数据未做任何修改。"
+            f"\n如仍要恢复到备份时的数据，请明确指定目录：--restore-pre-upgrade \"{choice.path}\""))
+    return choice
+
+
+def _older_than_recorded(root: Path, record: dict, manifest: dict) -> bool:
+    """What this restore would replace is older than what the recorded upgrade produced.
+
+    Unreadable data does not count: that is when a restore is needed most.
+    """
+    try:
+        if _holds_database(manifest):
+            live, made = _read_db_version(root / "data" / "monitor.db"), record.get("schema_to")
+        else:
+            live, made = _read_config_version(root / "config" / "settings.json"), record.get("config_to")
+    except (OSError, sqlite3.Error, UpgradeBlocked):
+        return False
+    return isinstance(made, int) and _older(live, made)
 
 
 def pick_restore_backup(root: Path) -> dict | None:

@@ -124,6 +124,93 @@ class _Install(unittest.TestCase):
         return a, b
 
 
+class ReviewedCasesTests(_Install):
+    def test_a_corrupt_json_in_config_does_not_block_the_upgrade(self) -> None:
+        self._v3_db()
+        self._old_config()
+        broken = self.root / "config" / "topology_layout.broken-20261201-000000.json"  # as the app leaves it
+        broken.write_text('{"a": ', encoding="utf-8")
+        backup = ensure_upgrade_safe(self.root)
+        self.assertEqual((backup / "config" / broken.name).read_text("utf-8"), '{"a": ')
+        self.assertEqual(self._db_state()[1], SCHEMA_VERSION)
+        self.assertEqual(self._restore()[0], 0)
+        self.assertEqual(self._db_state()[1], 3)
+
+    def test_data_put_back_by_hand_is_not_overwritten_by_the_old_record(self) -> None:
+        self._v3_db()
+        self._old_config()
+        backup = ensure_upgrade_safe(self.root)
+        self._remove_db()
+        shutil.copyfile(backup / "monitor.db", self.db)
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO app_state (key, value, updated_at) VALUES ('new', '1', 'x')") if con.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'app_state'").fetchone() else con.execute(
+            "DELETE FROM check_history WHERE id = 1")
+        con.commit()
+        con.close()
+        before = self._db_state()
+        code, text = self._restore()
+        self.assertEqual((code, self._db_state()), (3, before))
+        self.assertIn(str(backup), text)
+        self.assertFalse(self._health()["restorable"])
+        self.assertEqual(self._restore(backup)[0], 0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_restored_config_stays_private(self) -> None:
+        self._v3_db()
+        self._old_config()
+        self.settings.chmod(0o600)
+        old = os.umask(0o022)
+        try:
+            ensure_upgrade_safe(self.root)
+            self.assertEqual(self._restore()[0], 0)
+        finally:
+            os.umask(old)
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o600)
+
+    def _half_restored(self) -> Path:
+        self._v3_db()
+        self._old_config()
+        backup = ensure_upgrade_safe(self.root)
+        with mock.patch.object(upgrade_guard, "replace_with_retry", side_effect=OSError("locked")):
+            self.assertEqual(self._restore()[0], 3)
+        self.assertEqual(json.loads(self.record.read_text("utf-8"))["state"], "restoring")
+        return backup
+
+    def test_half_restore_with_a_lost_backup_explains_the_last_resort(self) -> None:
+        shutil.rmtree(self._half_restored())
+        code, text = self._restore()
+        self.assertEqual(code, 3)
+        self.assertIn(str(self.record), text)
+        with self.assertRaises(UpgradeBlocked) as cm:
+            ensure_upgrade_safe(self.root)
+        self.assertIn(str(self.record), cm.exception.hint)
+
+    def test_config_only_backup_cannot_finish_a_half_restored_database(self) -> None:
+        self._half_restored()
+        other = self.root / "data" / "backups" / "pre-upgrade-4.2.0-20261201-000000"
+        (other / "config").mkdir(parents=True)
+        shutil.copyfile(self.settings, other / "config" / "settings.json")
+        info = {"bytes": self.settings.stat().st_size, "sha256": _sha256(self.settings)}
+        (other / "manifest.json").write_text(json.dumps({
+            "components": ["config"], "config_version": CONFIG_VERSION - 1, "schema_version": SCHEMA_VERSION,
+            "files": {"config/settings.json": info}, "source": {}}), encoding="utf-8")
+        self.assertEqual(self._restore(other)[0], 3)
+        self.assertEqual(json.loads(self.record.read_text("utf-8"))["state"], "restoring")
+        self.assertEqual(self._restore()[0], 0)
+        self.assertEqual(self._db_state()[1], 3)
+
+    def test_staged_copies_of_a_killed_restore_are_removed_at_the_next_start(self) -> None:
+        self._v3_db()
+        self._old_config()
+        ensure_upgrade_safe(self.root)
+        staged = [self.db.with_name("monitor.db.restoring"), self.settings.with_name("settings.json.restoring")]
+        for path in staged:
+            path.write_bytes(b"x" * 100)
+        self.assertIsNone(ensure_upgrade_safe(self.root))
+        self.assertEqual([p for p in staged if p.exists()], [])
+
+
 class DefaultRestoreFollowsTheLastUpgradeTests(_Install):
     def test_reused_config_only_backup_is_restored_and_the_database_is_untouched(self) -> None:
         a, _ = self._mixed_history()
