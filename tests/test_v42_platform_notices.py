@@ -762,14 +762,33 @@ class ToldTests(_Notices):
         _Notices.setUp(self)
         self._use(*WEB, *[_target(f"P{i}", "ping", f"10.0.0.{i}") for i in range(8)])
         self._do("dns_fail", *WEB)
-        self._run(170, {t: [(A, "ok"), (B, "ok"), (C, "permission")] for t in range(20, 170, 20)})
+        self._run(110, {t: [(A, "ok"), (B, "ok"), (C, "permission")] for t in range(20, 110, 20)})
+        self.assertIn("common:dns_fail:http", self._rules())
         self._down(True)
-        self._run(200, {180: [(A, "ok"), (B, "ok"), (C, "permission")]})
+        self._run(200, {t: [(A, "ok"), (B, "ok"), (C, "permission")] for t in range(120, 200, 20)})
         self.assertNotIn("common:dns_fail:http", self._rules())
         self._do("ok", C)
         self._down(False)
         self._run(400)
         self.assertIn(["A", "B", "C"], self._recovered())
+
+    def test_baseline_that_cannot_be_collected_as_the_others_return(self) -> None:
+        _Notices.setUp(self)
+        points = [{**_target(name, "ping", f"10.0.1.{i}"), "baseline": True} for i, name in enumerate(("G1", "G2"))]
+        self._use(*points)
+        for point in points:
+            self.engine.process(point, {"status": "down"})
+        self.assertEqual((self._rules(), self._told_in_memory()), (["baseline:all"], []))
+        self._do("permission", points[0])
+        self._do("ok", points[1])
+        self._run(60)
+        self.assertEqual((self._recovered(), self._told()), ([["G2"]], ["G1"]))
+        self._do("ok", points[0])
+        self._run(120)
+        self.assertEqual((self._recovered(), self._told()), ([["G2"], ["G1"]], []))
+
+    def _told_in_memory(self) -> list[str]:
+        return sorted(entry.name for entry in self.engine.platform_events._told.entries.values())
 
     def test_flapping_check_is_not_called_recovered_while_a_common_event_is_open(self) -> None:
         for flaps in (True, False):

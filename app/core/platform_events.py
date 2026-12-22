@@ -399,7 +399,7 @@ class PlatformEventEngine:
                 now_known = {name for key, name in keys.items() if key in self._latest}
                 event = replace(event, remaining=tuple(sorted({*event.remaining} - now_known | {*failing.values()})))
                 self._notices.start(event.event_id, event.rule_key, now)
-                self._claimed[event.event_id] = failing if event.rule_key != BASELINE_RULE else {}, {
+                self._claimed[event.event_id] = failing, {
                     key: entry for key, entry in reported.items() if entry.name not in event.remaining}
                 return Notice("close", replace(event, open_notified=found.heard, in_flight=False), found.stamp, retry)
             self._notices.start(found.serial, found.rule_key, now)
