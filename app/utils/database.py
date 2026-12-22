@@ -245,16 +245,45 @@ class MonitorDatabase:
             return value.isoformat(timespec="seconds")
         return value
 
-    def open_platform_event(self, event: Any, opened_at: str) -> int:
-        """Record a newly opened platform event (an ``app.core.platform_events.PlatformEvent``)."""
+    def open_platform_event(
+        self, event: Any, opened_at: str, *, notified: bool = False, detail: dict[str, Any] | None = None,
+        merges: Any = (),
+    ) -> int:
+        """Record a newly opened platform event (an ``app.core.platform_events.PlatformEvent``).
+
+        ``merges`` are keyword sets for ``close_platform_event``: the events this one takes
+        over, closed in the same transaction. ``detail`` is stored next to the check names.
+        """
         connection = self._connect()
         try:
+            for close in merges:
+                self._close_platform_event(connection, **close)
             cursor = connection.execute(
-                "INSERT INTO platform_events (rule_key, title, detail_json, opened_at) VALUES (?, ?, ?, ?)",
-                (event.rule_key, event.title, json.dumps(list(event.affected), ensure_ascii=False), opened_at),
+                "INSERT INTO platform_events (rule_key, title, detail_json, opened_at, open_notified) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (event.rule_key, event.title, self._event_detail(event.affected, detail), opened_at, int(notified)),
             )
             connection.commit()
             return int(cursor.lastrowid or 0)
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _event_detail(affected: Any, detail: dict[str, Any] | None) -> str:
+        """The plain list of names, or ``{"affected": [...], ...}`` when there is more to keep."""
+        names = list(affected or ())
+        extra = {key: value for key, value in (detail or {}).items() if value}
+        return json.dumps({"affected": names, **extra} if extra else names, ensure_ascii=False)
+
+    def update_platform_event(self, row_id: int, *, title: str, affected: Any, detail: dict[str, Any]) -> None:
+        """Checks have joined an open event."""
+        connection = self._connect()
+        try:
+            connection.execute(
+                "UPDATE platform_events SET title = ?, detail_json = ? WHERE id = ? AND closed_at IS NULL",
+                (title, self._event_detail(affected, detail), int(row_id)),
+            )
+            connection.commit()
         finally:
             connection.close()
 
@@ -269,30 +298,33 @@ class MonitorDatabase:
 
     def close_platform_event(
         self, rule_key: str, closed_at: str, *, title: str | None = None, affected: Any = None,
-        row_id: int | None = None, note: str | None = None,
+        row_id: int | None = None, note: str | None = None, detail: dict[str, Any] | None = None,
     ) -> None:
         """Close the event row ``row_id`` (else the open row(s) of rule_key), optionally recording
-        the final title and affected checks. With ``note``, detail_json becomes
-        ``{"affected": [...], "note": ...}`` instead of the plain list."""
+        the final title, affected checks, a note and what else to keep in detail_json."""
+        connection = self._connect()
+        try:
+            self._close_platform_event(connection, rule_key=rule_key, closed_at=closed_at, title=title,
+                                       affected=affected, row_id=row_id, note=note, detail=detail)
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _close_platform_event(
+        self, connection: sqlite3.Connection, *, rule_key: str, closed_at: str, title: str | None = None,
+        affected: Any = None, row_id: int | None = None, note: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
         sets, params = ["closed_at = ?"], [closed_at]
         if title is not None:
             sets.append("title = ?")
             params.append(title)
-        if affected is not None or note is not None:
-            names = list(affected or ())
-            detail: Any = {"affected": names, "note": note} if note is not None else names
+        if affected is not None or note is not None or detail:
             sets.append("detail_json = ?")
-            params.append(json.dumps(detail, ensure_ascii=False))
-        connection = self._connect()
-        try:
-            where, key = ("id = ?", int(row_id)) if row_id is not None else ("rule_key = ?", rule_key)
-            connection.execute(
-                f"UPDATE platform_events SET {', '.join(sets)} WHERE {where} AND closed_at IS NULL",
-                (*params, key),
-            )
-            connection.commit()
-        finally:
-            connection.close()
+            params.append(self._event_detail(affected, {**(detail or {}), "note": note}))
+        where, key = ("id = ?", int(row_id)) if row_id is not None else ("rule_key = ?", rule_key)
+        connection.execute(
+            f"UPDATE platform_events SET {', '.join(sets)} WHERE {where} AND closed_at IS NULL", (*params, key))
 
     def last_success_time(self, now: datetime | None = None, days: int = 7) -> str | None:
         """Newest check that reached its target (ok, or a clean timeout/refused); None if none in ``days``.
@@ -312,7 +344,8 @@ class MonitorDatabase:
         return str(row[0]) if row else None
 
     def list_platform_events(self, *, open_only: bool = False, closed_only: bool = False, limit: int = 50) -> list[dict[str, Any]]:
-        """Newest first; ``affected`` is the list of check names stored with the event."""
+        """Newest first; ``affected`` is the list of check names stored with the event.
+        With ``open_only`` each row also has ``state``: what else was stored for a restart."""
         where = "WHERE closed_at IS NULL" if open_only else "WHERE closed_at IS NOT NULL" if closed_only else ""
         connection = self._connect()
         try:
@@ -329,16 +362,16 @@ class MonitorDatabase:
                 detail = json.loads(detail_json or "[]")
             except ValueError:
                 detail = []
-            note = None
-            if isinstance(detail, dict):  # {"affected": [...], "note": ...}, written by a silent close
-                note = str(detail["note"]) if detail.get("note") is not None else None
-                detail = detail.get("affected")
-            affected = detail
+            extra = detail if isinstance(detail, dict) else {}  # a plain list holds the names only
+            affected = extra.get("affected") if isinstance(detail, dict) else detail
+            merged = extra.get("merged_from")
             events.append({
                 "id": int(row_id), "rule_key": str(rule_key), "title": str(title),
                 "affected": [str(name) for name in affected] if isinstance(affected, list) else [],
                 "opened_at": opened_at, "closed_at": closed_at, "open_notified": bool(open_notified),
-                "note": note,
+                "note": str(extra["note"]) if extra.get("note") is not None else None,
+                "merged_from": [str(rule) for rule in merged] if isinstance(merged, list) else [],
+                **({"state": extra} if open_only else {}),
             })
         return events
 
