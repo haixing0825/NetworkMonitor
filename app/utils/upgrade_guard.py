@@ -16,7 +16,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from app.utils.config import CONFIG_VERSION, CONFIG_VERSION_HINT, ConfigVersionError, parse_config_version
+from app.utils.config import (
+    CONFIG_VERSION,
+    CONFIG_VERSION_HINT,
+    ConfigVersionError,
+    migrate_settings_dict,
+    parse_config_version,
+)
 from app.utils.database import SCHEMA_VERSION
 from app.utils.fs_retry import fsync_directory, fsync_file, replace_with_retry, unlink_with_retry
 from app.utils.upgrade_record import (
@@ -549,7 +555,14 @@ def _restore_advice(root: Path, backup: Path | None) -> str:
 
 
 def _journal_blocked(root: Path, detail: str, backup: Path | None) -> UpgradeBlocked:
-    return UpgradeBlocked(f"上次升级没有完成，无法继续：{detail}", _restore_advice(root, backup))
+    keep = (f"\n如果确认当前的 monitor.db 和 config 就是要继续使用的数据，可以删除升级记录 {upgrade_journal_path(root)} "
+            "后重新启动，网哨会把当前数据作为新的起点，重新检查、备份并升级；原来的备份仍可用上面的命令恢复。")
+    return UpgradeBlocked(f"上次升级没有完成，无法继续：{detail}", _restore_advice(root, backup) + keep)
+
+
+def _is_fingerprint(value: object) -> bool:
+    return isinstance(value, dict) and isinstance(value.get("bytes"), int) and not isinstance(value["bytes"], bool) \
+        and isinstance(value.get("sha256"), str) and len(value["sha256"]) == 64
 
 
 def _read_journal(root: Path) -> dict:
@@ -560,17 +573,23 @@ def _read_journal(root: Path) -> dict:
     except StateFileError as exc:
         raise _journal_blocked(root, f"升级记录 {path} {exc}", None) from exc
 
-    def is_version(value: object) -> bool:
+    def is_version(key: str) -> bool:
+        value = journal.get(key, "missing")
         return value is None or (isinstance(value, int) and not isinstance(value, bool))
 
     name = journal.get("backup")
     name_ok = is_backup_name(name)
+    phase, source = journal.get("phase"), journal.get("source")
     valid = (
-        name_ok and journal.get("phase") in _PHASES
-        and all(is_version(journal.get(key)) for key in ("schema_from", "config_from"))
-        and isinstance(journal.get("source"), dict)
-        and (journal.get("migrated_db") is None or isinstance(journal.get("migrated_db"), dict))
+        name_ok and isinstance(phase, str) and phase in _PHASES and isinstance(source, dict)
+        and all(is_version(key) for key in ("schema_from", "schema_to", "config_from", "config_to"))
+        and (journal.get("migrated_db") is None or _is_fingerprint(journal["migrated_db"]))
+        and isinstance(journal.get("migrated_config"), (str, type(None)))
     )
+    if valid and _db_needs_migration(journal["schema_from"]):
+        # A database step needs the original's fingerprint, and the new one's once it was swapped in.
+        valid = _is_fingerprint(source.get("monitor.db")) \
+            and (phase == PHASE_BACKED_UP or journal.get("migrated_db") is not None)
     if not valid:
         backup = Path(root) / "data" / "backups" / name if name_ok else None
         raise _journal_blocked(root, f"升级记录 {path} 内容不完整或格式不正确", backup)
@@ -587,16 +606,79 @@ def _verify_journal_backup(backup: Path, journal: dict) -> None:
         if manifest.get("source") != journal["source"]:
             raise _restore_blocked("备份清单与升级记录中的原库指纹不一致")
         if "monitor.db" in journal["source"]:
+            if manifest["files"].get("monitor.db", {}).get("sha256") != journal["source"]["monitor.db"]["sha256"]:
+                raise _restore_blocked("备份清单中没有升级记录所指的数据库")
             _light_check_backup_db(backup / "monitor.db", journal["schema_from"])
     except (OSError, ValueError, AttributeError, sqlite3.Error) as exc:
         raise _restore_blocked(str(exc)) from exc
 
 
-def _is_migrated_db(db: Path, fingerprint: dict | None) -> bool:
-    """True when ``db`` is byte for byte the copy this upgrade verified and swapped in."""
-    if not fingerprint or _size(db.with_name(db.name + "-wal")) > 0:
+def _is_exactly(db: Path, fingerprint: dict | None) -> bool:
+    """``db`` is byte for byte the fingerprinted file. A non-empty WAL holds changes on top of
+    it, so it never matches; an empty WAL and the -shm index carry no data."""
+    if not fingerprint or not db.is_file() or _size(db.with_name(db.name + "-wal")) > 0:
         return False
-    return _size(db) == fingerprint.get("bytes") and _sha256(db) == fingerprint.get("sha256")
+    return _size(db) == fingerprint["bytes"] and _sha256(db) == fingerprint["sha256"]
+
+
+def _continues(db: Path, backup_db: Path) -> bool:
+    """``db`` is the backed-up database with more history, as after going back to the old version.
+
+    Its newest backed-up check result must still be there unchanged. A backup without any
+    result cannot tell, and has nothing to lose either.
+    """
+    row = "SELECT id, target_name, target_addr, check_type, status, latency, check_time FROM check_history "
+    found = []
+    try:
+        for path, where in ((backup_db, "ORDER BY id DESC LIMIT 1"), (db, "WHERE id = ?")):
+            wal = path.with_name(path.name + "-wal").exists()
+            con = sqlite3.connect(path.resolve().as_uri() + ("?mode=ro" if wal else "?immutable=1"), uri=True)
+            try:
+                found.append(con.execute(row + where, (found[0][0],) if found else ()).fetchone())
+            finally:
+                con.close()
+            if found[0] is None:
+                return True
+    except (OSError, sqlite3.Error):
+        return False
+    return found[0] == found[1]
+
+
+def _canonical_sha(content: object) -> str:
+    return hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _migrated_config_sha(settings: Path) -> str | None:
+    """Fingerprint of what the config step makes of ``settings`` (content, not layout); None if nothing."""
+    try:
+        saved = json.loads(settings.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    migrated, changed = migrate_settings_dict(saved)
+    return _canonical_sha(migrated) if changed else None
+
+
+def _changed_configs(root: Path, backup: Path, journal: dict) -> list[str]:
+    """Config files that are neither what the upgrade found nor what it wrote itself."""
+    files = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))["files"]
+    before = {rel: info["sha256"] for rel, info in files.items() if rel.startswith("config/")}
+    config_dir = root / "config"
+    now = {f"config/{p.name}": p for p in config_dir.glob("*.json")} if config_dir.is_dir() else {}
+    changed = sorted(set(before) ^ set(now))
+    for rel in sorted(set(before) & set(now)):
+        if _sha256(now[rel]) == before[rel]:
+            continue
+        if rel == "config/settings.json":
+            ours = {journal.get("migrated_config"), _migrated_config_sha(backup / rel)} - {None}
+            try:
+                if _canonical_sha(json.loads(now[rel].read_text(encoding="utf-8"))) in ours:
+                    continue
+            except (ValueError, RecursionError):
+                pass
+        changed.append(rel)
+    return changed
 
 
 def _config_bytes(root: Path) -> int:
@@ -607,6 +689,15 @@ def _config_bytes(root: Path) -> int:
 def _resume_plan(root: Path, journal: dict) -> tuple[Path, UpgradePlan] | None:
     """What is left of an interrupted upgrade, or None when nothing live had changed yet.
 
+    Allowed per phase (anything else raises and changes nothing):
+
+    * ``backed_up``: the original database, also with newer rows from the old version ->
+      None; or exactly ``migrated_db`` (killed right after the swap) -> as ``db_swapped``;
+    * ``db_swapped``: exactly ``migrated_db`` (an upgrade without a database step does not
+      touch the database: only its version is compared), and every config file as backed
+      up, or settings.json as this upgrade writes it;
+    * ``config_migrated``: finished; the caller handles it without coming here.
+
     None means the old data is still in place exactly as the upgrade found it (the
     database swap had not committed and the config is only written after it): the
     caller starts over, reusing the journal's backup when the data still matches it.
@@ -614,27 +705,48 @@ def _resume_plan(root: Path, journal: dict) -> tuple[Path, UpgradePlan] | None:
     data_dir = root / "data"
     db = data_dir / "monitor.db"
     backup = data_dir / "backups" / journal["backup"]
-    config_from, db_from, _ = _read_versions(root)
+    try:
+        config_from, db_from, _ = _read_versions(root)
+    except UpgradeBlocked as exc:
+        raise _journal_blocked(root, exc.reason, backup) from exc
     schema_from = journal["schema_from"]
     db_step = _db_needs_migration(schema_from)
     if journal["phase"] == PHASE_BACKED_UP:
-        if db_step and db_from == SCHEMA_VERSION and _is_migrated_db(db, journal.get("migrated_db")):
-            journal["phase"] = PHASE_DB_SWAPPED  # killed between the swap and the journal update
-            _logger.info("上次升级已切换到新数据库（与升级记录中的指纹一致），从配置升级继续")
-        elif not db_step or db_from == schema_from:
+        if not db_step:
             return None
-        else:
+        if db_from == schema_from:
+            # Still the original, or the original the old version kept writing to: nothing was
+            # changed by the upgrade, and whatever is there now is backed up before it is.
+            if _continues(db, backup / "monitor.db") or _is_exactly(db, journal["source"]["monitor.db"]):
+                return None
+            raise _journal_blocked(root, "当前数据库不是升级开始时的那一份（其中没有升级前备份里最近的检测记录）", backup)
+        if db_from != SCHEMA_VERSION or not _is_exactly(db, journal.get("migrated_db")):
             raise _journal_blocked(
                 root, f"当前数据库（{_fmt_ver(db_from)}）既不是升级前的原库，也不是本次升级生成的新库", backup)
+        journal["phase"] = PHASE_DB_SWAPPED  # killed between the swap and the journal update
+        _logger.info("上次升级已切换到新数据库（与升级记录中的指纹一致），从配置升级继续")
+    if (journal["schema_to"], journal["config_to"]) != (SCHEMA_VERSION, CONFIG_VERSION):
+        raise _journal_blocked(
+            root, f"它由另一个版本的网哨开始（目标为数据库 {_fmt_ver(journal['schema_to'])} / 配置 "
+                  f"{_fmt_ver(journal['config_to'])}），请改用那个版本继续", backup)
     try:
         _verify_journal_backup(backup, journal)
     except UpgradeBlocked as exc:
         raise _journal_blocked(root, f"升级前备份 {backup} 校验未通过（{exc.reason}）", backup) from exc
-    if db_step and db_from != SCHEMA_VERSION:
-        raise _journal_blocked(root, f"升级记录显示数据库已升级，但当前数据库为 {_fmt_ver(db_from)}", backup)
-    if config_from not in (journal["config_from"], CONFIG_VERSION):
+    # Nothing opens the new database before the upgrade is finished, so it must still be
+    # exactly the file that was swapped in; the version number alone proves nothing.
+    if db_step and not _is_exactly(db, journal["migrated_db"]):
         raise _journal_blocked(
-            root, f"当前配置版本 {_fmt_ver(config_from)} 与升级记录（{_fmt_ver(journal['config_from'])}）不一致", backup)
+            root, f"当前数据库（{_fmt_ver(db_from)}）不是本次升级生成的那一份，或在升级中断后被修改过", backup)
+    if not db_step and db_from != schema_from:
+        raise _journal_blocked(
+            root, f"当前数据库（{_fmt_ver(db_from)}）与升级记录（{_fmt_ver(schema_from)}）不一致", backup)
+    try:
+        changed = _changed_configs(root, backup, journal)
+    except OSError as exc:
+        raise _journal_blocked(root, f"无法读取配置文件（{exc}）", backup) from exc
+    if changed:
+        raise _journal_blocked(root, f"配置文件在升级中断后被修改过：{'、'.join(changed)}", backup)
     config_left = journal["phase"] == PHASE_DB_SWAPPED and config_from is not None and config_from < CONFIG_VERSION
     # Only the config step can be left: a temporary copy of settings.json plus its .bak.
     config_bytes = _config_bytes(root)
@@ -671,6 +783,10 @@ def _run_upgrade_steps(root: Path, journal: dict, backup: Path) -> None:
     if journal["phase"] == PHASE_DB_SWAPPED:
         started = time.monotonic()
         try:
+            expected = _migrated_config_sha(root / "config" / "settings.json")
+            if expected is not None:  # before the write: a retry can recognise the new file
+                journal["migrated_config"] = expected
+                _write_journal(root, journal)
             migrated = ConfigManager(root).migrate_settings_file(pre_upgrade_backup=backup)
         except OSError as exc:
             raise UpgradeBlocked(f"配置升级失败：{exc}", "请检查磁盘与权限后重新启动，升级会从中断处继续。") from exc
@@ -820,6 +936,11 @@ def ensure_upgrade_safe(root: Path, *, show_notice: bool = False) -> Path | None
         backup = _start_upgrade(root, started)
         _logger.info("数据升级完成，总耗时 %.2f 秒", time.monotonic() - started)
         return backup
+    except UpgradeBlocked:
+        raise
+    except Exception as exc:  # never leave without a message: the windowed build has no console
+        _logger.exception("升级时出现意外错误")
+        raise UpgradeBlocked(f"升级时出现意外错误：{type(exc).__name__}: {exc}", _restore_advice(root, None)) from exc
     finally:
         _remove_marker(root)
         if notice is not None:
@@ -1206,6 +1327,10 @@ def run_restore_command(root: Path, directory: str | None) -> int:
             pass
     except UpgradeBlocked as exc:
         report_restore(f"{exc.reason}\n{exc.hint}", error=True)
+        return 3
+    except Exception as exc:  # never leave without a message: the windowed build has no console
+        _logger.exception("恢复时出现意外错误")
+        report_restore(f"恢复时出现意外错误：{type(exc).__name__}: {exc}\n请重新执行一次恢复；备份目录未被改动。", error=True)
         return 3
     if config_only:
         message = (f"已恢复升级前的配置（{backup}），数据库保持不变。\n"
