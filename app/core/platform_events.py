@@ -238,7 +238,7 @@ class PlatformEventEngine:
         self._stamp = stamp
         self._notices = NoticeQueue()
         self._told = Told()
-        # What a notice being sent says: checks called broken, and entries of those called working.
+        # What a notice being sent says: checks not called working, and entries of those that are.
         self._claimed: dict[int, tuple[dict[str, str], dict[str, Any]]] = {}
         self._rest_asked, self._rest_due_at = False, float("-inf")
         self._settled: list[PlatformEvent] = []  # closed events whose recovery is not sent any more
@@ -400,11 +400,11 @@ class PlatformEventEngine:
                 failing = {key: name for key, name in keys.items() if self._latest.get(key)}
                 now_known = {name for key, name in keys.items() if key in self._latest}
                 unseen = {key: name for key, name in keys.items() if self._is_unseen(key)}
-                failing.update({key: name for key, name in unseen.items() if self._named_by_an_open_event(key, name)})
+                failing.update({key: name for key, name in unseen.items() if self._was_failing(key, name)})
                 event = replace(event, remaining=tuple(sorted({*event.remaining} - now_known | {*failing.values()})),
                                 unseen=tuple(sorted(unseen[key] for key in unseen.keys() - failing.keys())))
                 self._notices.start(event.event_id, event.rule_key, now)
-                self._claimed[event.event_id] = failing, {
+                self._claimed[event.event_id] = {**unseen, **failing}, {
                     key: entry for key, entry in reported.items()
                     if entry.name not in event.remaining and key not in unseen}
                 return Notice("close", replace(event, open_notified=found.heard, in_flight=False), found.stamp, retry)
@@ -486,10 +486,14 @@ class PlatformEventEngine:
         if event.rule_key in self._open or any(self._covered(key) for key in failing):
             return "reported"
         if self._clock() < recovery.unseen_until and any(
-                self._is_unseen(key) and not self._named_by_an_open_event(key, name)
+                self._is_unseen(key) and not self._was_failing(key, name)
                 for key, name in self._keys_of(event).items()):
             return "unseen"
         return "failing" if failing else "clear"
+
+    def _was_failing(self, key: str, name: str) -> bool:
+        """For an unseen check: before the restart it failed in an event that is still open."""
+        return any(event.has(key, name) for rule, event in self._open.items() if rule != BASELINE_RULE)
 
     def _is_unseen(self, key: str) -> bool:
         """The check is monitored, but has not reported since the app started."""

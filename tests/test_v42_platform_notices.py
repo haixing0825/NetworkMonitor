@@ -773,12 +773,15 @@ class ToldTests(_Notices):
         self.assertIn(["A", "B", "C"], self._recovered())
 
     def test_check_that_has_not_reported_since_the_restart_is_not_called_recovered(self) -> None:
-        for reported in (True, False):  # C has an event of its own, or only fails for another reason
-            with self.subTest(reported=reported):
+        # C has an event of its own, or only fails for another reason (told of, or merged in silently).
+        for reported, told in ((True, True), (False, True), (False, False)):
+            with self.subTest(reported=reported, told=told):
                 _Notices.setUp(self)
                 self._use(*WEB, *[_target(f"P{i}", "ping", f"10.0.0.{i}") for i in range(8)],
                           unknown_escalate_cycles=5 if reported else 60)
                 self._do("dns_fail", *WEB)
+                if not told:
+                    self.db.save_app_state("platform_told", json.dumps({MonitorDatabase.target_key(A): "A"}))
                 self._run(200, {t: [(A, "dns_fail"), (B, "dns_fail"), (C, "permission")] for t in range(20, 200, 20)})
                 self.assertEqual(f"unknown:{MonitorDatabase.target_key(C)}" in self._rules(), reported)
                 self._start(at=210)
@@ -793,6 +796,25 @@ class ToldTests(_Notices):
                 self._do("ok", C)
                 self._run(1000)
                 self.assertEqual((self._recovered()[-1], self._told()), (["C"], []))
+
+    def test_unreported_check_that_had_left_an_open_event_is_not_called_failing(self) -> None:
+        _Notices.setUp(self)
+        self._use(*FOUR, *[_target(f"P{i}", "ping", f"10.0.0.{i}") for i in range(8)], unknown_escalate_cycles=60)
+        self._do("dns_fail", A, B, C)
+        self._run(400, {t: [(A, "dns_fail"), (B, "ok"), (C, "ok"), (D, "ok")] for t in range(20, 400, 20)})
+        self._do("internal", B, C, D)
+        self._run(600, {t: [(A, "dns_fail"), (B, "ok"), (C, "internal"), (D, "internal")]
+                        for t in range(420, 600, 20)})
+        self.assertEqual(set(self._rules()), {"common:dns_fail:http", "common:internal:http"})
+        self._start(at=610)
+        self._use(*self.targets, unknown_escalate_cycles=60)
+        self._do("dns_fail", A)
+        self._do("ok", C, D)
+        self._run(630)
+        self.assertEqual(self.channel.arrived, [])  # it waits for B
+        self._do("ok", B)
+        self._run(700)
+        self.assertEqual(self._recovered(), [["B", "C", "D"]])
 
     def test_baseline_that_cannot_be_collected_as_the_others_return(self) -> None:
         _Notices.setUp(self)
