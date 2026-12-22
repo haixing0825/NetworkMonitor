@@ -154,10 +154,15 @@ def apply_schema(connection: sqlite3.Connection) -> None:
             title TEXT NOT NULL,
             detail_json TEXT NOT NULL DEFAULT '[]',
             opened_at TEXT NOT NULL,
-            closed_at TEXT
+            closed_at TEXT,
+            open_notified INTEGER NOT NULL DEFAULT 0
         )
         """
     )
+    # Development databases created before the column existed (SCHEMA_VERSION 4 is unreleased).
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(platform_events)")}
+    if "open_notified" not in columns:
+        connection.execute("ALTER TABLE platform_events ADD COLUMN open_notified INTEGER NOT NULL DEFAULT 0")
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_platform_events_open ON platform_events(rule_key, closed_at)"
     )
@@ -253,10 +258,21 @@ class MonitorDatabase:
         finally:
             connection.close()
 
+    def mark_platform_event_notified(self, row_id: int) -> None:
+        """Record that the open notification of this event row reached the operator."""
+        connection = self._connect()
+        try:
+            connection.execute("UPDATE platform_events SET open_notified = 1 WHERE id = ?", (int(row_id),))
+            connection.commit()
+        finally:
+            connection.close()
+
     def close_platform_event(
         self, rule_key: str, closed_at: str, *, title: str | None = None, affected: Any = None,
+        row_id: int | None = None,
     ) -> None:
-        """Close the open row(s) of rule_key, optionally recording the final title and affected checks."""
+        """Close the event row ``row_id`` (else the open row(s) of rule_key), optionally recording
+        the final title and affected checks."""
         sets, params = ["closed_at = ?"], [closed_at]
         if title is not None:
             sets.append("title = ?")
@@ -266,9 +282,10 @@ class MonitorDatabase:
             params.append(json.dumps(list(affected), ensure_ascii=False))
         connection = self._connect()
         try:
+            where, key = ("id = ?", int(row_id)) if row_id is not None else ("rule_key = ?", rule_key)
             connection.execute(
-                f"UPDATE platform_events SET {', '.join(sets)} WHERE rule_key = ? AND closed_at IS NULL",
-                (*params, rule_key),
+                f"UPDATE platform_events SET {', '.join(sets)} WHERE {where} AND closed_at IS NULL",
+                (*params, key),
             )
             connection.commit()
         finally:
@@ -297,14 +314,14 @@ class MonitorDatabase:
         connection = self._connect()
         try:
             rows = connection.execute(
-                f"SELECT id, rule_key, title, detail_json, opened_at, closed_at FROM platform_events {where} "
+                f"SELECT id, rule_key, title, detail_json, opened_at, closed_at, open_notified FROM platform_events {where} "
                 "ORDER BY id DESC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
         finally:
             connection.close()
         events = []
-        for row_id, rule_key, title, detail_json, opened_at, closed_at in rows:
+        for row_id, rule_key, title, detail_json, opened_at, closed_at, open_notified in rows:
             try:
                 affected = json.loads(detail_json or "[]")
             except ValueError:
@@ -312,7 +329,7 @@ class MonitorDatabase:
             events.append({
                 "id": int(row_id), "rule_key": str(rule_key), "title": str(title),
                 "affected": [str(name) for name in affected] if isinstance(affected, list) else [],
-                "opened_at": opened_at, "closed_at": closed_at,
+                "opened_at": opened_at, "closed_at": closed_at, "open_notified": bool(open_notified),
             })
         return events
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import logging
 import queue
 import re
@@ -218,7 +219,8 @@ class AlertEngine:
             self.logger.exception("读取未关闭的平台事件失败")
             return
         self.platform_events.restore(
-            PlatformEvent(str(row["rule_key"]), str(row["title"]), tuple(row.get("affected") or ()))
+            PlatformEvent(str(row["rule_key"]), str(row["title"]), tuple(row.get("affected") or ()),
+                          open_notified=bool(row.get("open_notified")), row_id=row.get("id"))
             for row in reversed(rows)
         )
 
@@ -251,10 +253,12 @@ class AlertEngine:
             if self._state_store is not None:
                 try:
                     if action == "open":
-                        self._state_store.open_platform_event(event, stamp)
+                        row_id = self._state_store.open_platform_event(event, stamp)
+                        self.platform_events.attach_row(event.event_id, row_id)
+                        event = dataclasses.replace(event, row_id=row_id)
                     else:
                         self._state_store.close_platform_event(
-                            event.rule_key, stamp, title=event.title, affected=event.affected,
+                            event.rule_key, stamp, title=event.title, affected=event.affected, row_id=event.row_id,
                         )
                 except Exception:
                     self.logger.exception("保存平台事件失败：%s", event.title)
@@ -271,7 +275,13 @@ class AlertEngine:
         if not delivered:
             self.logger.error("平台事件通知发送失败：%s", event.title)
         elif action == "open":
-            self.platform_events.mark_notified(event.rule_key)
+            marked = self.platform_events.mark_notified(event.event_id)
+            row_id = event.row_id if event.row_id is not None else marked
+            if row_id is not None and self._state_store is not None:
+                try:
+                    self._state_store.mark_platform_event_notified(row_id)
+                except Exception:
+                    self.logger.exception("保存平台事件通知状态失败：%s", event.title)
 
     def _load_states(self) -> dict[str, dict[str, Any]]:
         """Restore failures/cooldowns without restoring a half-sent webhook flag."""

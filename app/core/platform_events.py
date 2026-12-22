@@ -15,6 +15,7 @@ Priority is common > single > global. Check identity is ``MonitorDatabase.target
 from __future__ import annotations
 
 import collections
+import itertools
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -46,6 +47,10 @@ class PlatformEvent:
     affected: tuple[str, ...]  # check names, sorted
     # Whether the open notification reached the operator (meaningful on closed events).
     open_notified: bool = field(default=True, compare=False)
+    # This open episode, unique within the engine: a late delivery result only marks its own episode.
+    event_id: int = field(default=0, compare=False)
+    # The platform_events row that records this episode (None until it is stored).
+    row_id: int | None = field(default=None, compare=False)
 
 
 def _common_title(kind: str, check_type: str, count: int) -> str:
@@ -61,9 +66,11 @@ class _OpenEvent:
     # Loaded from the database after a restart: affected keys are rebuilt by observation.
     restored: bool = False
     restored_names: frozenset[str] = frozenset()
-    # Restored events count as notified: their notification went out before the restart.
+    # Whether the open notification was delivered; restored from the event's row after a restart.
     notified: bool = False
     last_attempt: float = 0.0
+    serial: int = 0
+    row_id: int | None = None
 
     def snapshot(self) -> PlatformEvent:
         names = tuple(sorted(set(self.affected.values()) | self.restored_names))
@@ -71,7 +78,8 @@ class _OpenEvent:
         if self.rule_key.startswith("common:"):
             _, kind, check_type = self.rule_key.split(":", 2)
             title = _common_title(kind, check_type, len(names))
-        return PlatformEvent(self.rule_key, title, names, open_notified=self.notified)
+        return PlatformEvent(self.rule_key, title, names, open_notified=self.notified, event_id=self.serial,
+                             row_id=self.row_id)
 
 
 def _check_type_of_key(key: str) -> str:
@@ -96,6 +104,7 @@ class PlatformEventEngine:
         self._status: dict[str, str] = {}
         self._baselines: dict[str, str] = {}
         self._baselines_known = False
+        self._serials = itertools.count(1)
 
     def _setting(self, name: str) -> int:
         default, low, high = _SETTING_LIMITS[name]
@@ -120,13 +129,20 @@ class PlatformEventEngine:
             self._baselines_known = True
 
     def restore(self, events: Iterable[PlatformEvent]) -> None:
-        """Adopt events still open in the database so the same rule is not reopened."""
+        """Adopt events still open in the database so the same rule is not reopened.
+
+        An event whose open notification was never delivered is retried, the first
+        time a full retry interval after the restart.
+        """
         with self._lock:
+            now = self._clock()
             for event in events:
-                self._open.setdefault(event.rule_key, _OpenEvent(
+                if event.rule_key in self._open:
+                    continue
+                self._open[event.rule_key] = _OpenEvent(
                     event.rule_key, event.title, restored=True, restored_names=frozenset(event.affected),
-                    notified=True,
-                ))
+                    notified=event.open_notified, last_attempt=now, serial=next(self._serials), row_id=event.row_id,
+                )
 
     def due_notifications(self) -> list[PlatformEvent]:
         """Open events whose open notification is still undelivered and due for a retry.
@@ -142,11 +158,28 @@ class PlatformEventEngine:
                     due.append(event.snapshot())
             return due
 
-    def mark_notified(self, rule_key: str) -> None:
+    def _find(self, event_id: int) -> _OpenEvent | None:
+        return next((event for event in self._open.values() if event.serial == event_id), None)
+
+    def attach_row(self, event_id: int, row_id: int) -> None:
+        """Remember the database row of an open episode."""
         with self._lock:
-            event = self._open.get(rule_key)
+            event = self._find(event_id)
             if event is not None:
-                event.notified = True
+                event.row_id = row_id
+
+    def mark_notified(self, event_id: int) -> int | None:
+        """The open notification of episode ``event_id`` got through; returns its row id if known.
+
+        Matched by episode, not by rule: a late result for an episode that has since
+        closed never marks a newer episode of the same rule as delivered.
+        """
+        with self._lock:
+            event = self._find(event_id)
+            if event is None:
+                return None
+            event.notified = True
+            return event.row_id
 
     def open_events(self) -> list[PlatformEvent]:
         with self._lock:
@@ -202,6 +235,7 @@ class PlatformEventEngine:
                     event = rule()
                     if event is not None:
                         event.last_attempt = now
+                        event.serial = next(self._serials)
                         self._open[event.rule_key] = event
                         opened.append(event.snapshot())
             if BASELINE_RULE not in self._open and self._baselines_all_down():
@@ -209,6 +243,7 @@ class PlatformEventEngine:
                     BASELINE_RULE, f"全部内网基准点异常：{len(self._baselines)} 个基准点无响应", dict(self._baselines),
                 )
                 event.last_attempt = now
+                event.serial = next(self._serials)
                 self._open[BASELINE_RULE] = event
                 opened.append(event.snapshot())
             return opened, closed
