@@ -393,9 +393,8 @@ class PlatformEventEngine:
                 event, retry = found.event, found.attempts > 0
                 reported = self._entries_of(event)
                 found.heard |= bool(reported)
-                failing = {key: name for key, name in self._keys_of(event).items() if self._latest.get(key)}
-                if len(failing) < len(self._keys_of(event)):  # else it is news for another event
-                    event = replace(event, remaining=tuple(sorted({*event.remaining, *failing.values()})))
+                failing = {name for key, name in self._keys_of(event).items() if self._latest.get(key)}
+                event = replace(event, remaining=tuple(sorted({*event.remaining, *failing})))
                 self._notices.start(event.event_id, event.rule_key, now)
                 self._claimed[event.event_id] = {
                     key: entry for key, entry in reported.items() if entry.name not in event.remaining}
@@ -423,6 +422,9 @@ class PlatformEventEngine:
             return None
         waiting = [recovery.event for recovery in self._notices.recoveries()]
         spoken_for = {key for event in waiting for key in self._entries_of(event)}
+        # While a shared event is open, a check that only flaps could join it again without a word;
+        # one that has worked for longer than the window could not (``_same_fault``).
+        wait = WINDOW_SECONDS if self._shared_events() else -1.0
         rest: dict[str, str] = {}
         for key, entry in list(self._told.entries.items()):
             if key not in self._fresh or self._latest.get(key) is not None or key in spoken_for or any(
@@ -434,7 +436,7 @@ class PlatformEventEngine:
                 entry.unreported_since = now
             if now - entry.unreported_since >= RECOVERY_KEEP_SECONDS:
                 self._told.take_out({key: entry})
-            else:
+            elif now - entry.unreported_since > wait:
                 rest[key] = entry.name
         if not rest:
             return None
@@ -469,8 +471,9 @@ class PlatformEventEngine:
 
     def _recovery_state(self, recovery: Recovery) -> str:
         event = recovery.event
-        failing = [key for key in event.keys
-                   if (cause := self._cause(key)) is not None and (not event.causes or cause in event.causes)]
+        failing = [key for key in event.keys if self._latest.get(key)]
+        if len(failing) < len(event.keys):  # those that fail for another reason are named as such
+            failing = [key for key in failing if not event.causes or self._cause(key) in event.causes]
         if event.rule_key in self._open or any(self._covered(key) for key in failing):
             return "reported"
         waiting = self._clock() < recovery.unseen_until and any(
@@ -500,7 +503,8 @@ class PlatformEventEngine:
                 again = self._notices.recovery_done(event_id, delivered)
                 return event_id if again else None
             if delivered:
-                self._told.add(said)
+                self._told.add({key: name for key, name in said.items()
+                                if self._enabled is None or key in self._enabled})
             claimed_at = self._notices.finish(event_id, delivered)
             found = self._find(event_id)
             if found is None:

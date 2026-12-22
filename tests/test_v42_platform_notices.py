@@ -695,16 +695,59 @@ class ToldTests(_Notices):
         self.assertEqual(self._told(), ["A", "B"])
 
     def test_rows_from_before_the_list_was_kept(self) -> None:
-        self._down(False)
-        self._run(200)
+        _Notices.setUp(self)
+        self._use(*WEB, *[_target(f"P{i}", "ping", f"10.0.0.{i}") for i in range(8)])
+        self._do("dns_fail", *WEB)
+        self._down(True)
+        self._do("ok", *WEB)
         con = sqlite3.connect(self.db.db_path)
-        con.execute("DELETE FROM app_state WHERE key = 'platform_told'")
+        self.assertEqual(con.execute("DELETE FROM app_state WHERE key = 'platform_told'").rowcount, 1)
         con.commit()
         con.close()
-        self._start(at=210)
+        self._start(at=10)
         self._use(*self.targets)
-        self._run(300, {220: [(A, "ok")]})
-        self.assertEqual(self._recovered(), [["A"]])
+        self._down(True)
+        self._do("ok", B, C)
+        for _ in range(5):
+            self._do("dns_fail", A)
+        self._down(False)
+        self._run(200)
+        self.assertEqual(self._recovered(), [["B", "C"]])
+
+    def test_retried_recovery_of_checks_that_fail_for_another_reason(self) -> None:
+        for some_work in (False, True):
+            with self.subTest(some_work=some_work):
+                _Notices.setUp(self)
+                self._use(*WEB, *[_target(f"P{i}", "ping", f"10.0.0.{i}") for i in range(8)])
+                self._do("dns_fail", *WEB)
+                self._down(True)
+                self._do("ok", *WEB)
+                self._run(10)
+                failing = [A, B] if some_work else WEB
+                self._down(False)
+                self._do("internal", *failing)
+                self._run(300)
+                self.assertEqual(self._recovered(), [["C"]] if some_work else [])
+                self.assertEqual(self._told(), [x["name"] for x in failing])
+                self._do("ok", *failing)
+                self._run(600)
+                self.assertEqual(sorted(name for names in self._recovered() for name in names), ["A", "B", "C"])
+                self.assertEqual(self._told(), [])
+
+    def test_flapping_check_is_not_called_recovered_while_a_common_event_is_open(self) -> None:
+        for flaps in (True, False):
+            with self.subTest(flaps=flaps):
+                super().setUp()
+                others = [_target(name) for name in ("E", "F", "G")]
+                self._use(*WEB, *others)
+                self._run(610, {t: [(x, "dns_fail") for x in WEB] + [(x, "ok") for x in others]
+                                for t in range(0, 610, 60)})
+                self._run(670, {620: [(B, "ok"), *[(x, "dns_fail") for x in (A, C, *others)]]})
+                self.assertEqual(len(self.channel.arrived), 2)  # the event was renewed without B
+                kind = "dns_fail" if flaps else "ok"
+                self._run(1300, {t: [(B, kind), *[(x, "dns_fail") for x in (A, C, *others)]]
+                                 for t in range(680, 1300, 60)})
+                self.assertEqual(self._recovered(), [] if flaps else [["B"]])
 
 
 if __name__ == "__main__":
