@@ -734,6 +734,43 @@ class ToldTests(_Notices):
                 self.assertEqual(sorted(name for names in self._recovered() for name in names), ["A", "B", "C"])
                 self.assertEqual(self._told(), [])
 
+    def test_check_called_still_failing_is_reported_when_it_works(self) -> None:
+        for worked_before_the_retry in (False, True):
+            with self.subTest(worked_before_the_retry=worked_before_the_retry):
+                _Notices.setUp(self)
+                self._use(*WEB, *[_target(f"P{i}", "ping", f"10.0.0.{i}") for i in range(8)])
+                for _ in range(5):
+                    self._do("dns_fail", A)
+                self._do("dns_fail", B, C)  # they join a fault reported for A alone
+                self.assertEqual((self._rules(), self._told()), (["common:dns_fail:http"], ["A"]))
+                self._down(True)
+                self._do("ok", *WEB)
+                self._run(10)
+                self._do("internal", B)
+                if worked_before_the_retry:
+                    self._do("ok", B)
+                self._down(False)
+                self._run(200)
+                self.assertEqual(self._recovered(), [["A", "B", "C"] if worked_before_the_retry else ["A", "C"]])
+                self.assertEqual(self._told(), [] if worked_before_the_retry else ["B"])
+                self._do("ok", B)
+                self._run(300)
+                self.assertEqual((self._recovered()[-1], self._told()), (
+                    ["A", "B", "C"] if worked_before_the_retry else ["B"], []))
+
+    def test_retry_does_not_repeat_an_outdated_still_failing(self) -> None:
+        _Notices.setUp(self)
+        self._use(*WEB, *[_target(f"P{i}", "ping", f"10.0.0.{i}") for i in range(8)])
+        self._do("dns_fail", *WEB)
+        self._run(170, {t: [(A, "ok"), (B, "ok"), (C, "permission")] for t in range(20, 170, 20)})
+        self._down(True)
+        self._run(200, {180: [(A, "ok"), (B, "ok"), (C, "permission")]})
+        self.assertNotIn("common:dns_fail:http", self._rules())
+        self._do("ok", C)
+        self._down(False)
+        self._run(400)
+        self.assertIn(["A", "B", "C"], self._recovered())
+
     def test_flapping_check_is_not_called_recovered_while_a_common_event_is_open(self) -> None:
         for flaps in (True, False):
             with self.subTest(flaps=flaps):
@@ -744,9 +781,11 @@ class ToldTests(_Notices):
                                 for t in range(0, 610, 60)})
                 self._run(670, {620: [(B, "ok"), *[(x, "dns_fail") for x in (A, C, *others)]]})
                 self.assertEqual(len(self.channel.arrived), 2)  # the event was renewed without B
+                self._run(890, {t: [(x, "dns_fail") for x in (A, C, *others)] for t in range(680, 890, 60)})
+                self.assertEqual(self._recovered(), [])  # B, checked less often, has worked once
                 kind = "dns_fail" if flaps else "ok"
                 self._run(1300, {t: [(B, kind), *[(x, "dns_fail") for x in (A, C, *others)]]
-                                 for t in range(680, 1300, 60)})
+                                 for t in range(900, 1300, 60)})
                 self.assertEqual(self._recovered(), [] if flaps else [["B"]])
 
 

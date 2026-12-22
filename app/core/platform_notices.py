@@ -11,7 +11,8 @@ is pending. A recovery is its own notice: it waits for the opening of its episod
 being sent, so the two arrive in order, and it can say that the opening never arrived.
 
 What the operator believes to be broken is kept apart from the events, in one place: ``Told``.
-A delivered opening adds its checks, a delivered recovery takes out those it calls working,
+A delivered opening adds its checks, as does a delivered recovery those it calls still failing;
+it takes out those it calls working,
 and disabling a check takes it out as well. So nothing has to be handed over when an event
 closes, is merged, or loses its recovery to a new failure: whatever is in ``Told``, works, and
 is named by no open event or waiting recovery is reported by a recovery of its own (REST_RULE).

@@ -236,7 +236,8 @@ class PlatformEventEngine:
         self._stamp = stamp
         self._notices = NoticeQueue()
         self._told = Told()
-        self._claimed: dict[int, Any] = {}  # what a notice being sent says about its checks
+        # What a notice being sent says: checks called broken, and entries of those called working.
+        self._claimed: dict[int, tuple[dict[str, str], dict[str, Any]]] = {}
         self._rest_asked, self._rest_due_at = False, float("-inf")
         self._settled: list[PlatformEvent] = []  # closed events whose recovery is not sent any more
         self._stopped = False
@@ -393,15 +394,17 @@ class PlatformEventEngine:
                 event, retry = found.event, found.attempts > 0
                 reported = self._entries_of(event)
                 found.heard |= bool(reported)
-                failing = {name for key, name in self._keys_of(event).items() if self._latest.get(key)}
-                event = replace(event, remaining=tuple(sorted({*event.remaining, *failing})))
+                keys = self._keys_of(event)
+                failing = {key: name for key, name in keys.items() if self._latest.get(key)}
+                now_known = {name for key, name in keys.items() if key in self._latest}
+                event = replace(event, remaining=tuple(sorted({*event.remaining} - now_known | {*failing.values()})))
                 self._notices.start(event.event_id, event.rule_key, now)
-                self._claimed[event.event_id] = {
+                self._claimed[event.event_id] = failing if event.rule_key != BASELINE_RULE else {}, {
                     key: entry for key, entry in reported.items() if entry.name not in event.remaining}
                 return Notice("close", replace(event, open_notified=found.heard, in_flight=False), found.stamp, retry)
             self._notices.start(found.serial, found.rule_key, now)
             retry, found.attempted = found.attempted, True
-            self._claimed[found.serial] = dict(found.affected) if found.rule_key != BASELINE_RULE else {}
+            self._claimed[found.serial] = dict(found.affected) if found.rule_key != BASELINE_RULE else {}, {}
             return Notice("open", self._snapshot(found, now), retry=retry)
 
     @staticmethod
@@ -422,9 +425,6 @@ class PlatformEventEngine:
             return None
         waiting = [recovery.event for recovery in self._notices.recoveries()]
         spoken_for = {key for event in waiting for key in self._entries_of(event)}
-        # While a shared event is open, a check that only flaps could join it again without a word;
-        # one that has worked for longer than the window could not (``_same_fault``).
-        wait = WINDOW_SECONDS if self._shared_events() else -1.0
         rest: dict[str, str] = {}
         for key, entry in list(self._told.entries.items()):
             if key not in self._fresh or self._latest.get(key) is not None or key in spoken_for or any(
@@ -436,7 +436,7 @@ class PlatformEventEngine:
                 entry.unreported_since = now
             if now - entry.unreported_since >= RECOVERY_KEEP_SECONDS:
                 self._told.take_out({key: entry})
-            elif now - entry.unreported_since > wait:
+            elif not self._could_join_silently(key):
                 rest[key] = entry.name
         if not rest:
             return None
@@ -494,17 +494,16 @@ class PlatformEventEngine:
         never changes a newer episode of the same rule.
         """
         with self._lock:
-            said = self._claimed.pop(event_id, {})
+            broken, working = self._claimed.pop(event_id, ({}, {}))
+            if delivered:
+                self._told.take_out(working)
+                self._told.add({key: name for key, name in broken.items()
+                                if self._enabled is None or key in self._enabled})
             if action == "close":
-                if delivered:
-                    self._told.take_out(said)
                 if self._notices.is_sending_rule(REST_RULE, event_id):
                     self._rest_due_at = float("-inf") if delivered else self._clock() + NOTIFY_RETRY_SECONDS
                 again = self._notices.recovery_done(event_id, delivered)
                 return event_id if again else None
-            if delivered:
-                self._told.add({key: name for key, name in said.items()
-                                if self._enabled is None or key in self._enabled})
             claimed_at = self._notices.finish(event_id, delivered)
             found = self._find(event_id)
             if found is None:
@@ -725,6 +724,11 @@ class PlatformEventEngine:
         """None of ``keys`` is known to have been without this failure well after the event's fault began."""
         return all(key not in event.left and self._before.get(key, float("-inf")) <= event.onset + WINDOW_SECONDS
                    for key in keys)
+
+    def _could_join_silently(self, key: str) -> bool:
+        """If this working check failed next, an open event might take it in without a word."""
+        return any(self._seen[key] <= event.onset + WINDOW_SECONDS for event in self._shared_events()
+                   if event.rule_key == GLOBAL_RULE or event.rule_key.endswith(f":{_check_type_of_key(key)}"))
 
     def _hold(self, rule_key: str, now: float, forming: bool) -> bool:
         """True while ``rule_key`` still waits for a common cause; at most WINDOW_SECONDS in a row."""
