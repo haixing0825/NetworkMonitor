@@ -790,11 +790,16 @@ class AlertEngine:
         still = f"> **仍无法采集**：{'、'.join(left[:_PLATFORM_LIST_LIMIT])}" \
                 f"{f' 等 {len(left) - _PLATFORM_LIST_LIMIT} 项' if len(left) > _PLATFORM_LIST_LIMIT else ''}\n" \
             if left else ""
+        unseen = event.unseen if action == "close" else ()
+        silent = f"> **重启后尚无检测结果**：{'、'.join(unseen[:_PLATFORM_LIST_LIMIT])}" \
+                 f"{f' 等 {len(unseen) - _PLATFORM_LIST_LIMIT} 项' if len(unseen) > _PLATFORM_LIST_LIMIT else ''}\n" \
+            if unseen else ""
         return (
             f"{prefix}{event.title}\n"
             f"{missed}"
             f"> **受影响检查项**：{listed or '-'}\n"
             f"{still}"
+            f"{silent}"
             f"> **时间**：{stamp}"
         )
 

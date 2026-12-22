@@ -123,6 +123,8 @@ class PlatformEvent:
     dropped: bool = field(default=False, compare=False)
     # Set on a close: affected checks that still cannot be collected (for another reason, or too few).
     remaining: tuple[str, ...] = field(default=(), compare=False)
+    # Set on a recovery that is sent: checks that have not reported since the app started.
+    unseen: tuple[str, ...] = field(default=(), compare=False)
 
 
 def _common_title(kind: str, check_type: str, count: int) -> str:
@@ -397,10 +399,15 @@ class PlatformEventEngine:
                 keys = self._keys_of(event)
                 failing = {key: name for key, name in keys.items() if self._latest.get(key)}
                 now_known = {name for key, name in keys.items() if key in self._latest}
-                event = replace(event, remaining=tuple(sorted({*event.remaining} - now_known | {*failing.values()})))
+                unseen = {key: name for key, name in keys.items()
+                          if key not in self._latest and (self._enabled is None or key in self._enabled)}
+                failing.update({key: name for key, name in unseen.items() if self._named_by_an_open_event(key, name)})
+                event = replace(event, remaining=tuple(sorted({*event.remaining} - now_known | {*failing.values()})),
+                                unseen=tuple(sorted(unseen[key] for key in unseen.keys() - failing.keys())))
                 self._notices.start(event.event_id, event.rule_key, now)
                 self._claimed[event.event_id] = failing, {
-                    key: entry for key, entry in reported.items() if entry.name not in event.remaining}
+                    key: entry for key, entry in reported.items()
+                    if entry.name not in event.remaining and key not in unseen}
                 return Notice("close", replace(event, open_notified=found.heard, in_flight=False), found.stamp, retry)
             self._notices.start(found.serial, found.rule_key, now)
             retry, found.attempted = found.attempted, True
@@ -419,6 +426,10 @@ class PlatformEventEngine:
         names = set(event.affected) - set(keys.values())  # from a row without their keys
         return {key: entry for key, entry in self._told.entries.items() if key in keys or entry.name in names}
 
+    def _named_by_an_open_event(self, key: str, name: str) -> bool:
+        return any(key in event.affected or name in event.restored_names | event.former_names
+                   for rule, event in self._open.items() if rule != BASELINE_RULE)
+
     def _rest(self, now: float) -> Recovery | None:
         """The recovery of checks that work, were reported as broken, and that nothing else will report."""
         if now < self._rest_due_at or self._notices.is_sending_rule(REST_RULE):
@@ -427,9 +438,8 @@ class PlatformEventEngine:
         spoken_for = {key for event in waiting for key in self._entries_of(event)}
         rest: dict[str, str] = {}
         for key, entry in list(self._told.entries.items()):
-            if key not in self._fresh or self._latest.get(key) is not None or key in spoken_for or any(
-                    key in event.affected or entry.name in event.restored_names | event.former_names
-                    for rule, event in self._open.items() if rule != BASELINE_RULE):
+            if key not in self._fresh or self._latest.get(key) is not None or key in spoken_for \
+                    or self._named_by_an_open_event(key, entry.name):
                 entry.unreported_since = None
                 continue
             if entry.unreported_since is None:
