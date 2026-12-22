@@ -17,6 +17,7 @@ from pathlib import Path
 
 from app.utils.config import CONFIG_VERSION, CONFIG_VERSION_HINT, ConfigVersionError, parse_config_version
 from app.utils.database import SCHEMA_VERSION
+from app.utils.fs_retry import replace_with_retry, unlink_with_retry
 from app.version import APP_VERSION
 
 SPACE_FACTOR = 2.2
@@ -59,29 +60,6 @@ class UpgradePlan:
     @property
     def reclaimable_bytes(self) -> int:
         return sum(size for _, size in self.leftovers)
-
-
-# Waits between attempts of a commit rename (about 4.5 s in total).
-_REPLACE_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0)
-
-
-def _transient_lock(exc: OSError) -> bool:
-    # Windows: ERROR_ACCESS_DENIED (5) / ERROR_SHARING_VIOLATION (32) while antivirus or
-    # the indexer briefly holds a freshly written file open.
-    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
-
-
-def replace_with_retry(source: Path, target: Path) -> None:
-    """``os.replace`` that rides out a short-lived lock on Windows before giving up."""
-    for delay in (*_REPLACE_DELAYS, None):
-        try:
-            os.replace(source, target)
-            return
-        except OSError as exc:
-            if delay is None or not _transient_lock(exc):
-                raise
-            _logger.warning("文件被占用，%.1f 秒后重试重命名 %s：%s", delay, source, exc)
-            time.sleep(delay)
 
 
 def _fmt_ver(v: int | None) -> str:
@@ -534,8 +512,17 @@ def _write_journal(root: Path, journal: dict) -> None:
 
 def _remove_journal(root: Path) -> None:
     path = upgrade_journal_path(root)
-    path.unlink(missing_ok=True)
-    path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+    unlink_with_retry(path)
+    unlink_with_retry(path.with_name(path.name + ".tmp"))
+
+
+def _drop_journal(root: Path, situation: str) -> None:
+    """Remove a journal that no longer has work to describe; a lock that outlasts the retries is
+    only logged, since the next start finds nothing to do for it and removes it then."""
+    try:
+        _remove_journal(root)
+    except OSError as exc:
+        _logger.warning("%s，但无法删除升级记录 %s（%s）；下次启动时会再次删除", situation, upgrade_journal_path(root), exc)
 
 
 def _restore_advice(root: Path, backup: Path | None) -> str:
@@ -680,7 +667,7 @@ def _run_upgrade_steps(root: Path, journal: dict, backup: Path) -> None:
             _logger.info("配置升级完成：→ v%d，耗时 %.2f 秒", CONFIG_VERSION, time.monotonic() - started)
         db_migration._fault("config_written")
         advance(PHASE_CONFIG_MIGRATED)
-    _remove_journal(root)
+    _drop_journal(root, "升级已完成")
 
 
 def _start_upgrade(root: Path, started: float) -> Path:
@@ -746,7 +733,7 @@ def ensure_upgrade_safe(root: Path, *, show_notice: bool = False) -> Path | None
             resumed = _resume_plan(root, journal)
             if resumed is None:
                 _logger.info("上次升级在改动任何数据之前中断（升级前备份 %s），按当前数据重新开始", journal["backup"])
-                _remove_journal(root)
+                _drop_journal(root, "上次升级没有改动任何数据")
                 if not _read_versions(root)[2]:
                     return None
             else:

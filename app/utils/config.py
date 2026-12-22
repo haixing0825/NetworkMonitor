@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from app.utils.fs_retry import replace_with_retry
+
 
 CONFIG_VERSION = 3
 CONFIG_VERSION_HINT = (
@@ -336,7 +338,7 @@ class ConfigManager:
                 os.fsync(file.fileno())
             if path.exists():
                 shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
-            os.replace(temporary_path, path)
+            replace_with_retry(temporary_path, path)  # rides out a brief antivirus/indexer lock
             temporary_path = None
         finally:
             if temporary_path is not None:

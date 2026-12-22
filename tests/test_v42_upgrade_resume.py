@@ -73,7 +73,7 @@ def _history_rows(path: Path) -> int:
         con.close()
 
 
-class ResumeFromJournalTests(unittest.TestCase):
+class _ResumeBase(unittest.TestCase):
     ROWS = 3000
 
     def setUp(self):
@@ -101,7 +101,7 @@ class ResumeFromJournalTests(unittest.TestCase):
         budget = _used_bytes(self.root) + free
         return mock.patch(
             "app.utils.upgrade_guard.shutil.disk_usage",
-            side_effect=lambda _path: mock.Mock(free=budget - _used_bytes(self.root)),
+            side_effect=lambda _path: mock.Mock(free=max(0, budget - _used_bytes(self.root))),  # never negative
         )
 
     def _kill_at(self, point: str) -> None:
@@ -140,6 +140,8 @@ class ResumeFromJournalTests(unittest.TestCase):
         for name, body in self.original_config.items():
             self.assertEqual((self.root / "config" / name).read_bytes(), body, name)
 
+
+class ResumeFromJournalTests(_ResumeBase):
     def test_journal_records_the_backup_before_anything_is_modified(self):
         self._kill_at("backed_up")
         journal = self._journal()
@@ -269,6 +271,80 @@ class ResumeFromJournalTests(unittest.TestCase):
         self.assertFalse(upgrade_journal_path(self.root).exists())
         self.assertEqual(_sha256(self.db), self.original_db)
         backup = ensure_upgrade_safe(self.root)
+        self._assert_finished(backup, first)
+
+
+class TransientLockTests(_ResumeBase):
+    """Windows: antivirus or the indexer briefly holds the journal or settings.json open."""
+
+    ROWS = 300
+
+    def setUp(self):
+        super().setUp()
+        sleep = mock.patch("app.utils.upgrade_guard.time.sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def _locked(self, name: str, op: str, failures: int):
+        """Patch os.unlink / os.replace so ``failures`` attempts on ``name`` hit a sharing violation."""
+        real = getattr(os, op)
+        state = {"left": failures, "hits": 0}
+
+        def fake(*args, **kwargs):
+            target = Path(args[-1] if op == "replace" else args[0])
+            if target.name == name:
+                state["hits"] += 1
+                if state["left"] > 0:
+                    state["left"] -= 1
+                    error = PermissionError(13, "The process cannot access the file")
+                    error.winerror = 32
+                    raise error
+            return real(*args, **kwargs)
+
+        return mock.patch(f"app.utils.upgrade_guard.os.{op}", side_effect=fake), state
+
+    def test_leftover_journal_at_config_migrated_is_simply_removed(self):
+        self._kill_at("config_migrated")
+        first = self._backups()[0]
+        self.assertEqual(self._journal()["phase"], "config_migrated")
+        with self._disk(0):  # nothing is left to do, so no room is needed
+            backup = ensure_upgrade_safe(self.root)
+        self._assert_finished(backup, first)
+
+    def test_journal_removal_rides_out_a_transient_lock(self):
+        patcher, state = self._locked("upgrade-state.json", "unlink", 2)
+        with patcher:
+            backup = ensure_upgrade_safe(self.root)
+        self.assertEqual(state["hits"], 3)
+        self.assertFalse(upgrade_journal_path(self.root).exists())
+        self.assertEqual(self._backups(), [backup])
+
+    def test_journal_that_stays_locked_is_logged_and_startup_goes_on(self):
+        patcher, _ = self._locked("upgrade-state.json", "unlink", 1000)
+        with patcher, self.assertLogs("network_monitor.upgrade", "WARNING") as logs:
+            backup = ensure_upgrade_safe(self.root)  # no traceback: the upgrade itself is complete
+        self.assertIn("升级记录", "\n".join(logs.output))
+        self.assertEqual(self._journal()["phase"], "config_migrated")
+        self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
+        self.assertEqual(self._settings_version(), CONFIG_VERSION)
+        with self._disk(0):  # the next start removes it
+            self.assertEqual(ensure_upgrade_safe(self.root), backup)
+        self._assert_finished(backup, backup)
+
+    def test_settings_write_rides_out_a_sharing_violation(self):
+        patcher, state = self._locked("settings.json", "replace", 2)
+        with patcher:
+            ConfigManager(self.root)._write_json(self.root / "config" / "settings.json", {"config_version": 1})
+        self.assertEqual(state["hits"], 3)
+        self.assertEqual(self._settings_version(), 1)
+
+    def test_guarded_config_step_rides_out_a_sharing_violation(self):
+        self._kill_at("db_swapped")
+        first = self._backups()[0]
+        patcher, state = self._locked("settings.json", "replace", 2)
+        with patcher, self._disk(math.ceil(2.2 * self.config_bytes) + SLACK):
+            backup = ensure_upgrade_safe(self.root)
+        self.assertEqual(state["hits"], 3)
         self._assert_finished(backup, first)
 
 

@@ -19,7 +19,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app.utils.database import SCHEMA_VERSION, apply_schema, schema_state
-from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked, _sha256, replace_with_retry
+from app.utils.fs_retry import replace_with_retry
+from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked, _sha256
 
 # Tests only: called with "copied", "migrated", "verified" and "swapped" here, and by
 # upgrade_guard with "backed_up", "db_swapped", "config_written" and "config_migrated".
