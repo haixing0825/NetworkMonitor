@@ -234,6 +234,29 @@ class InterruptedRestoreTests(_Guarded):
                     for needle in ("restore-in-progress.json", str(self.record), "另存一份"):
                         self.assertIn(needle, text)
 
+    def test_mistyped_directory_after_a_cut_restore_names_the_right_one(self) -> None:
+        backup = self._half_restored()
+        code, text = self._restore(str(backup) + "x")
+        self.assertEqual(code, 3)
+        self.assertIn(f'--restore-pre-upgrade "{backup}"', text)
+        self.assertLess(text.index(f'--restore-pre-upgrade "{backup}"'), text.index("另存一份"))
+
+    def test_way_out_works_in_one_step(self) -> None:
+        self._v3_db()
+        self._old_config("A")
+        self._kill_at("db_swapped")
+        backup = next((self.root / "data" / "backups").iterdir())
+        self._cut(backup, replaces=3)
+        stored = backup / "monitor.db"
+        stored.write_bytes(b"\0" * stored.stat().st_size)
+        text = self._restore()[1]
+        files = [self.root / "data" / name for name in ("restore-in-progress.json", "upgrade-state.json")]
+        for path in (*files, self.record):
+            if path.exists():
+                self.assertIn(str(path), text)
+                path.unlink()
+        ensure_upgrade_safe(self.root)
+
     def test_interrupted_upgrade_is_not_told_to_start_again(self) -> None:
         self._v3_db()
         self._old_config("A")

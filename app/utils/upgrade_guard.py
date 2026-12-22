@@ -756,9 +756,17 @@ def _start_upgrade(root: Path, started: float) -> Path:
 
 
 def _last_resort(root: Path, backup: Path | None) -> str:
-    """For a half-done restore whose backup is lost."""
-    return (_candidates_text(root, backup)
-            + f"\n如果该备份已经找不回来、也没有其他可用的备份：删除 {restore_marker_path(root)} 和 {record_path(root)} 后，"
+    """For a half-done restore whose backup is lost, or was not the one named now."""
+    unfinished = _unfinished_restore(root)
+    own = unfinished.backup(root) if unfinished is not None else None
+    first = ""
+    if own is not None and backup is not None and own.is_dir() and own.resolve() != backup.resolve():
+        first = f"\n上次中断的恢复使用的备份还在：{own}\n请先用它重新恢复：--restore-pre-upgrade \"{own}\""
+    records = [restore_marker_path(root), record_path(root)]
+    if is_present(upgrade_journal_path(root)):
+        records.append(upgrade_journal_path(root))
+    return (first + _candidates_text(root, backup)
+            + f"\n如果该备份已经找不回来、也没有其他可用的备份：删除 {'、'.join(map(str, records))} 后，"
               "网哨会直接使用现有的数据启动。现有数据可能不完整，删除前请先把 data 和 config 目录另存一份。")
 
 
