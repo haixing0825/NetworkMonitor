@@ -399,8 +399,14 @@ def _write_backup(root: Path, plan: UpgradePlan, partial: Path, app_version: str
             expected = _sha256(path)
             shutil.copy2(path, dest)
             fsync_file(dest)
-            # Its content is not judged: a corrupt file the app has set aside
-            # (*.broken-*.json) must neither block the upgrade nor get lost.
+            # A corrupt file the app has set aside must neither block the upgrade nor get lost;
+            # a corrupt live one is the user's to decide about, before anything is upgraded.
+            if ".broken-" not in path.name:
+                try:
+                    json.loads(dest.read_text(encoding="utf-8"))
+                except ValueError as exc:
+                    raise ValueError(f"配置文件 {path} 已损坏（{exc}）。请修正它，或把它移到别处后重新启动，"
+                                     "网哨会使用该项的默认配置") from exc
             actual = _sha256(dest)
             if actual != expected:
                 raise ValueError(f"备份文件 config/{path.name} 与原文件不一致")

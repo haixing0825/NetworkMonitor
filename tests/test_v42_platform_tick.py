@@ -295,6 +295,7 @@ class SchedulerTests(unittest.TestCase):
             monitor._tick_platform_if_due(float(now))
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(monitor.alert_engine.tick_platform_events.call_count, 1)
+        self.assertEqual(monitor._platform_executor._work_queue.qsize(), 0)
         self.assertEqual(monitor._executor._work_queue.qsize(), 0)  # the check pool is not involved
         leave.set()
         monitor._platform_executor.shutdown(wait=True)

@@ -49,7 +49,8 @@ class _Merge(_Timeline):
 class SingleThenCommonTests(_Merge):
     def test_common_takes_over_the_single_and_its_notification(self) -> None:
         self._single_first()
-        opened_at = self.db.list_platform_events()[0]["opened_at"]
+        opened_at = "2026-12-01T00:00:00"  # not the second in which the test runs
+        self.engine.platform_events._open[_single(A)].opened_at = opened_at
         self._at(45, (B, "dns_fail"))
         self._at(46, (C, "dns_fail"))
         self.assertEqual(self._rules(), [COMMON])
@@ -384,20 +385,43 @@ class DeliveryTests(_Merge):
         self.assertTrue(all(r["closed_at"] for r in self.db.list_platform_events()))
 
     def test_merge_is_one_transaction(self) -> None:
+        for step in ("UPDATE OF closed_at", "INSERT"):
+            with self.subTest(step=step):
+                self._start()
+                self._single_first()
+                con = sqlite3.connect(self.db.db_path)
+                con.execute(f"CREATE TRIGGER cut BEFORE {step} ON platform_events "
+                            "BEGIN SELECT RAISE(ABORT, 'cut'); END")
+                con.commit()
+                self._at(45, (B, "dns_fail"), (C, "dns_fail"))
+                self.assertEqual([r["rule_key"] for r in self.db.list_platform_events(open_only=True)], [_single(A)])
+                con.execute("DROP TRIGGER cut")
+                con.commit()
+                con.close()
+                self.engine.tick_platform_events()
+                rows = self.db.list_platform_events(open_only=True)
+                self.assertEqual([(r["rule_key"], r["open_notified"]) for r in rows], [(COMMON, True)])
+                self.assertEqual(len(self._opens()), 1)
+                self._at(60, *[(x, "ok") for x in WEB])
+                self.assertEqual(self.db.list_platform_events(open_only=True), [])
+
+    def test_a_check_that_joins_is_stored(self) -> None:
+        self._use(*WEB, D)
+        self._at(0, *[(x, "dns_fail") for x in WEB])
+        self._at(20, (D, "dns_fail"))
+        row = self.db.list_platform_events(open_only=True)[0]
+        self.assertEqual((row["rule_key"], sorted(row["affected"])), (COMMON, ["A", "B", "C", "D"]))
+
+    def test_single_joins_an_open_common_event_silently(self) -> None:
+        self._use(*WEB, D, P1, P2)
         self._single_first()
-        con = sqlite3.connect(self.db.db_path)
-        con.execute("CREATE TRIGGER no_close BEFORE UPDATE OF closed_at ON platform_events "
-                    "BEGIN SELECT RAISE(ABORT, 'cut'); END")
-        con.commit()
-        self._at(45, (B, "dns_fail"), (C, "dns_fail"))
-        self.assertEqual([r["rule_key"] for r in self.db.list_platform_events(open_only=True)], [_single(A)])
-        con.execute("DROP TRIGGER no_close")
-        con.commit()
-        con.close()
-        self.engine.tick_platform_events()
-        rows = self.db.list_platform_events(open_only=True)
-        self.assertEqual([(r["rule_key"], r["open_notified"]) for r in rows], [(COMMON, True)])
-        self.assertEqual(len(self._opens()), 1)
+        self._at(42, (A, "permission"))  # not part of the common cause when that forms
+        self._at(45, *[(x, "dns_fail") for x in (B, C, D)])
+        self.assertEqual(set(self._rules()), {COMMON, _single(A)})
+        self._at(50, (A, "dns_fail"))
+        self.assertEqual((self._rules(), self._closes()), ([COMMON], []))
+        row = self.db.list_platform_events(open_only=True)[0]
+        self.assertEqual((row["merged_from"], sorted(row["affected"])), ([_single(A)], ["A", "B", "C", "D"]))
 
     def test_many_threads_never_send_twice(self) -> None:
         for _ in range(10):

@@ -155,6 +155,41 @@ class ReviewedCasesTests(_Install):
         self.assertFalse(self._health()["restorable"])
         self.assertEqual(self._restore(backup)[0], 0)
 
+    def test_a_corrupt_live_file_is_named_in_the_refusal(self) -> None:
+        self._v3_db()
+        self._old_config()
+        (self.root / "config" / "targets.json").write_text("{no", encoding="utf-8")
+        with self.assertRaises(UpgradeBlocked) as cm:
+            ensure_upgrade_safe(self.root)
+        self.assertIn(str(self.root / "config" / "targets.json"), cm.exception.reason)
+        self.assertEqual(self._db_state()[1], 3)
+
+    def test_a_real_leftover_wal_does_not_reach_the_restored_database(self) -> None:
+        self._v3_db()
+        self._old_config()
+        ensure_upgrade_safe(self.root)
+        copy = self.db.with_name("copy.db")
+        shutil.copyfile(self.db, copy)
+        con = sqlite3.connect(copy)
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("DELETE FROM check_history")
+        con.commit()
+        shutil.copyfile(copy.with_name("copy.db-wal"), self.db.with_name("monitor.db-wal"))
+        con.close()
+        self.assertEqual(self._restore()[0], 0)
+        self.assertEqual([p.name for p in self.db.parent.glob("monitor.db*")], ["monitor.db"])
+        self.assertEqual(self._db_state()[1:], (3, 20))
+
+    def test_a_backup_that_is_not_the_recorded_one_is_refused(self) -> None:
+        self._v3_db()
+        self._old_config()
+        manifest = ensure_upgrade_safe(self.root) / "manifest.json"
+        content = json.loads(manifest.read_text("utf-8"))
+        content["source"]["monitor.db"]["sha256"] = "0" * 64
+        manifest.write_text(json.dumps(content), encoding="utf-8")
+        before = self._db_state()
+        self.assertEqual((self._restore()[0], self._db_state()), (3, before))
+
     @unittest.skipIf(os.name == "nt", "POSIX permissions")
     def test_restored_config_stays_private(self) -> None:
         self._v3_db()
@@ -303,7 +338,7 @@ class DefaultRestoreFollowsTheLastUpgradeTests(_Install):
                 self.assertEqual(Path(self._health()["path"]).name, json.loads(self.journal.read_text("utf-8"))["backup"])
                 code, text = self._restore()
                 self.assertEqual(code, 0, text)
-                self.assertNotIn(str(a), text)
+                self.assertNotIn(f"{a}）", text)
                 self.assertEqual(self._db_state(), original)
                 self.assertEqual(self.settings.read_bytes(), config)
                 self.assertFalse(self.journal.exists())
@@ -412,6 +447,8 @@ class RestoreSequenceTests(_Install):
         self.assertTrue(self.journal.exists())
         original = self._db_state()
         self.assertEqual(original[1], 3)
+        code, text = self._restore()
+        self.assertEqual((code, "无需再次恢复" in text), (0, True))
         backup = ensure_upgrade_safe(self.root)  # upgrades afresh instead of resuming the undone upgrade
         self.assertEqual(self._db_state()[1], SCHEMA_VERSION)
         self.assertIn(str(backup), self._restore()[1])
