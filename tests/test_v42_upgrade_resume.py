@@ -130,7 +130,10 @@ class _ResumeBase(unittest.TestCase):
         self.assertEqual(self._settings_version(), CONFIG_VERSION)
         data = self.root / "data"
         self.assertFalse(upgrade_journal_path(self.root).exists())
-        self.assertEqual(sorted(p.name for p in data.iterdir()), ["backups", "monitor.db"])
+        # upgrade-last.json: which backup the finished upgrade used (what a default restore follows)
+        self.assertEqual(sorted(p.name for p in data.iterdir()), ["backups", "monitor.db", "upgrade-last.json"])
+        record = json.loads((data / "upgrade-last.json").read_text(encoding="utf-8"))
+        self.assertEqual((record["state"], record["backup"]), ("completed", first.name))
         self.assertEqual([p.name for p in (data / "backups").iterdir()], [first.name])
         self.assertFalse((self.root / "config" / "backups").exists())  # the pre-upgrade backup covers it
 

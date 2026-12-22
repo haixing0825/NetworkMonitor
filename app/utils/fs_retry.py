@@ -42,3 +42,28 @@ def replace_with_retry(source: Path, target: Path) -> None:
 def unlink_with_retry(path: Path) -> None:
     """``unlink(missing_ok=True)`` that rides out a short-lived lock on Windows before giving up."""
     _with_retry(lambda: Path(path).unlink(missing_ok=True), f"删除 {path}")
+
+
+def fsync_file(path: Path) -> None:
+    """Flush a finished file to disk; a read-only file (Windows needs a writable handle) is left to the OS."""
+    try:
+        with open(path, "r+b") as file:
+            os.fsync(file.fileno())
+    except PermissionError:
+        pass
+
+
+def fsync_directory(directory: Path) -> None:
+    """Make a rename in ``directory`` survive a power cut (POSIX; Windows has no equivalent, NTFS journals renames)."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass  # some file systems refuse it; the rename itself is still atomic
+    finally:
+        os.close(fd)

@@ -87,6 +87,16 @@ describe("health view", () => {
     expect(full.text()).not.toContain("仅配置");
   });
 
+  it("does not offer a backup the default restore would refuse", async () => {
+    const latest = { path: "/b/2", created_at: "2026-12-21 03:00:00", app_version: "4.2.0", restorable: false, problem: "上次升级使用的备份不存在" };
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(health({ latest_backup: latest })));
+    const wrapper = mount(HealthView);
+    await flushPromises();
+    expect(wrapper.text()).toContain("默认恢复不可用");
+    expect(wrapper.text()).toContain("上次升级使用的备份不存在");
+    expect(wrapper.text()).not.toContain("2026-12-21 03:00:00");
+  });
+
   it("lists unknown checks with label and hint", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(health()));
     const wrapper = mount(HealthView);

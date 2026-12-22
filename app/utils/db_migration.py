@@ -19,7 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app.utils.database import SCHEMA_VERSION, apply_schema, schema_state
-from app.utils.fs_retry import replace_with_retry
+from app.utils.fs_retry import fsync_directory, replace_with_retry
 from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked, _sha256
 
 # Tests only: called with "copied", "migrated", "verified" and "swapped" here, and by
@@ -152,6 +152,7 @@ def migrate_database_via_copy(
                          "user_version": SCHEMA_VERSION})
         _remove_drained_side_files(db_path)
         replace_with_retry(copy_path, db_path)
+        fsync_directory(db_path.parent)  # before the journal says so
         _logger.info("已切换到升级后的数据库，耗时 %.2f 秒", time.monotonic() - phase)
         _fault("swapped")
     except (OSError, sqlite3.Error, ValueError) as exc:

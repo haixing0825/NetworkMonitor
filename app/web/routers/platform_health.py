@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter
 
 from app.core.result_kinds import KIND_LABELS
-from app.utils.upgrade_guard import is_config_only, pick_restore_backup
+from app.utils.upgrade_guard import default_restore, is_config_only
 
 RECENT_EVENT_LIMIT = 20
 UNKNOWN_CHECK_LIMIT = 100
@@ -27,12 +27,17 @@ def _disk(runtime: Any) -> dict[str, Any]:
 
 
 def _latest_backup(runtime: Any) -> dict[str, Any] | None:
-    latest = pick_restore_backup(runtime.config.root)  # the same backup a restore would use
-    if latest is None:
+    """What a default ``--restore-pre-upgrade`` would do right now, by the same decision."""
+    choice = default_restore(runtime.config.root)
+    if choice.path is None and choice.blocked is None:
         return None
+    manifest = choice.manifest or {}
+    problem = choice.blocked.reason if choice.blocked else "上次升级已经恢复过，之后没有新的升级" if choice.done else ""
     return {
-        "path": str(latest["path"]), "created_at": latest.get("created_at"), "app_version": latest.get("app_version"),
-        "config_only": is_config_only(latest),  # restores the config files only
+        "path": str(choice.path or ""), "created_at": manifest.get("created_at"),
+        "app_version": manifest.get("app_version"),
+        "config_only": is_config_only(manifest),  # restores the config files only
+        "restorable": not problem, "problem": problem,
     }
 
 

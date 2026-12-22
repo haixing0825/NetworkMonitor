@@ -86,8 +86,9 @@ const kindRows = computed(() => Object.keys(KIND_LABELS).map((kind) => ({
         <NmSettingsRow title="磁盘余量" :description="health.disk.path">
           <span class="num">{{ gb(health.disk.free_bytes) }} / {{ gb(health.disk.total_bytes) }}</span>
         </NmSettingsRow>
-        <NmSettingsRow title="最近可用备份" :description="health.latest_backup?.path ?? ''">
-          <span v-if="health.latest_backup" class="num">{{ health.latest_backup.created_at ?? "-" }}{{ health.latest_backup.config_only ? " · 仅配置" : "" }}</span>
+        <NmSettingsRow title="最近可用备份" :description="health.latest_backup?.problem || (health.latest_backup?.path ?? '')">
+          <span v-if="health.latest_backup?.restorable === false">默认恢复不可用</span>
+          <span v-else-if="health.latest_backup" class="num">{{ health.latest_backup.created_at ?? "-" }}{{ health.latest_backup.config_only ? " · 仅配置" : "" }}</span>
           <span v-else>暂无可用备份</span>
         </NmSettingsRow>
         <NmSettingsRow title="通知失败" :description="health.notifications.last ? `${health.notifications.last.time} ${health.notifications.last.channel}：${health.notifications.last.error}` : '近 24 小时'">
