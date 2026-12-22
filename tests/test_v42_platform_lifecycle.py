@@ -404,13 +404,19 @@ class CauseTests(_Walls):
         self.assertEqual((len(self._opens()), self._rules()), (2, [COMMON]))
 
     def test_causes_in_turns_are_one_event_each(self) -> None:
-        self._use(A, B, C)
-        for n in range(30):
-            self._at(n * 60, *[(x, ("dns_fail", "internal")[n % 2]) for x in WEB])
-        self.assertEqual((len(self._opens()), self._closes()), (2, []))
-        self.assertEqual(set(self._rules()), {COMMON, "common:internal:http"})
-        self._at(1800, *[(x, "ok") for x in WEB])
-        self.assertEqual((self._rules(), len(self._closes())), ([], 2))
+        for interval in (60, 115, 120, 300, 600):
+            with self.subTest(interval=interval):
+                self.setUp()
+                self._use(A, B, C)
+                for n in range(20):
+                    if n == 10:
+                        self.clock.now += 700
+                        self.engine.restart_platform_wait()
+                    self._at(n * interval + 700 * (n >= 10), *[(x, ("dns_fail", "internal")[n % 2]) for x in WEB])
+                self.assertEqual((len(self._opens()), self._closes()), (2, []))
+                self.assertEqual(set(self._rules()), {COMMON, "common:internal:http"})
+                self._at(20 * interval + 700, *[(x, "ok") for x in WEB])
+                self.assertEqual((self._rules(), len(self._closes())), ([], 2))
 
     def test_lasting_change_of_the_cause_ends_the_first_event(self) -> None:
         self._use(A, B, C)
@@ -419,6 +425,15 @@ class CauseTests(_Walls):
             self._at(t, *[(x, "internal") for x in WEB])
         self.assertEqual((len(self._opens()), self._rules()), (2, ["common:internal:http"]))
         self.assertIn("仍无法采集**：A、B、C", self._closes()[0])
+
+    def test_pause_does_not_end_an_event_whose_cause_changed(self) -> None:
+        self._use(A, B, C)
+        self._at(0, *[(x, "dns_fail") for x in WEB])
+        self._at(60, *[(x, "permission") for x in WEB])
+        self.clock.now += 600
+        self.engine.restart_platform_wait()
+        self.engine.tick_platform_events()
+        self.assertEqual(self._closes(), [])
 
     def _names_only(self) -> None:
         con = sqlite3.connect(self.db.db_path)

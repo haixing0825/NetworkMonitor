@@ -269,7 +269,8 @@ class AlertEngine:
             str(row["rule_key"]), str(row["title"]), tuple(row.get("affected") or ()),
             open_notified=bool(row.get("open_notified")), row_id=row.get("id"), opened_at=row.get("opened_at"),
             merged_from=tuple(merged or ()), age_seconds=age,
-            keys=_names_by_key(state.get("keys")), left=_names_by_key(state.get("left")), owes=bool(state.get("owes")),
+            keys=_names_by_key(state.get("keys")), left=_names_by_key(state.get("left")), 
+            owes=tuple(str(name) for name in state["owes"]) if isinstance(state.get("owes"), list) else (),
             recovering={str(key): _number(seconds) for key, seconds in recovering.items()}
             if isinstance(recovering, dict) else {},
             unkeyed=tuple(str(name) for name in unkeyed) if isinstance(unkeyed, list) else (),
@@ -403,7 +404,7 @@ class AlertEngine:
                 "since": since.isoformat(timespec="seconds"), "age": round(event.age_seconds),
                 "left": dict(event.left), "unkeyed": list(event.unkeyed) if event.keys or event.left else [],
                 "recovering": {key: round(seconds, 1) for key, seconds in event.recovering.items()},
-                "owes": event.owes, "merged_from": list(event.merged_from)}
+                "owes": list(event.owes), "merged_from": list(event.merged_from)}
 
     def _update_platform_row(self, event: PlatformEvent) -> None:
         row_id = self._platform_row(event)
@@ -417,13 +418,14 @@ class AlertEngine:
             "row_id": self._platform_row(event), "note": self._silent_note(event),
             "detail": {"merged_from": list(event.merged_from), **({
                 "recovery_pending": True, "keys": dict(event.keys), "causes": [list(cause) for cause in event.causes],
+                "owes": list(event.owes),
             } if self._recovery_matters(event) else {})},
         }
 
     @classmethod
     def _recovery_matters(cls, event: PlatformEvent) -> bool:
         """The operator was, or may have been, told of the opening: the recovery has to arrive."""
-        return cls._silent_note(event) is None and (event.open_notified or event.in_flight or event.owes)
+        return cls._silent_note(event) is None and (event.open_notified or event.in_flight or bool(event.owes))
 
     @staticmethod
     def _silent_note(event: PlatformEvent) -> str | None:
@@ -767,11 +769,17 @@ class AlertEngine:
         still = f"> **仍无法采集**：{'、'.join(left[:_PLATFORM_LIST_LIMIT])}" \
                 f"{f' 等 {len(left) - _PLATFORM_LIST_LIMIT} 项' if len(left) > _PLATFORM_LIST_LIMIT else ''}\n" \
             if left else ""
+        # Reported by an earlier event whose recovery did not get through.
+        owed = [name for name in event.owes if name not in names and name not in left] if action == "close" else []
+        also = f"> **其他已恢复的检查项**：{'、'.join(owed[:_PLATFORM_LIST_LIMIT])}" \
+               f"{f' 等 {len(owed) - _PLATFORM_LIST_LIMIT} 项' if len(owed) > _PLATFORM_LIST_LIMIT else ''}\n" \
+            if owed else ""
         return (
             f"{prefix}{event.title}\n"
             f"{missed}"
             f"> **受影响检查项**：{listed or '-'}\n"
             f"{still}"
+            f"{also}"
             f"> **时间**：{stamp}"
         )
 

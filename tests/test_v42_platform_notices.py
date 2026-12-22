@@ -414,9 +414,58 @@ class OwedRecoveryTests(_Notices):
         self.engine.set_platform_dispatch(lambda: True)
         self._many("dns_fail", 1, *WEB)
         self._many("ok", 1, *WEB)
+        self.channel.fail = lambda content: content.startswith(CLOSE)  # the recovery fails at first
         leave.set()
         self._done(ticker)
-        self.assertEqual([m[:6] for m in self.channel.arrived[-2:]], [OPEN, CLOSE])
+        self.assertEqual(self.channel.arrived[-1][:6], OPEN)
+        self._channel(True)
+        self._run(1000)
+        self.assertEqual(self.channel.arrived[-1][:6], CLOSE)
+
+    def test_global_opening_that_arrives_after_common_events_took_over(self) -> None:
+        web = [_target(f"W{i}") for i in range(6)]
+        dns, denied = web[:3], web[3:]
+        self._many("ok", 1, A)
+        self._use(*web, unknown_escalate_percent=60)
+        entered, leave = self.channel.hold("的检查项无法采集")
+
+        def fail() -> None:
+            for _ in range(2):
+                self._many("dns_fail", 1, *dns[:2])
+                self._many("permission", 1, *denied[:2])
+                self._many("ok", 1, dns[2], denied[2])
+            self._run(200)
+
+        opening = self._in_thread(fail)
+        self.assertTrue(entered.wait(10))
+        self.engine.set_platform_dispatch(lambda: True)
+        self._many("dns_fail", 1, *dns)
+        self._many("permission", 1, *denied)
+        self.assertEqual(set(self._rules()), {"common:dns_fail:http", "common:permission:http"})
+        self._many("ok", 1, *web)
+        self.channel.fail = lambda content: "的检查项无法采集" not in content
+        leave.set()
+        self._done(opening)
+        self._run(300)
+        self._channel(True)
+        self._run(1500)
+        said = "".join(m for m in self.channel.arrived if m.startswith(CLOSE))
+        for name in ("W0", "W1", "W3", "W4"):
+            self.assertIn(name, said)
+
+    def test_member_working_before_the_event_was_renewed_is_reported(self) -> None:
+        others = [_target(name) for name in ("E", "F", "G")]
+        self._many("ok", 1, A)
+        self._use(*WEB, *others)
+        self._run(10, {0: [(x, "dns_fail") for x in WEB] + [(x, "ok") for x in others]})
+        self._run(700, {t: [(A, "ok"), (B, "dns_fail"), (C, "dns_fail"), *[(x, "ok") for x in others]]
+                        for t in range(60, 700, 60)})
+        self._run(800, {t: [(A, "ok"), *[(x, "dns_fail") for x in (B, C, *others)]] for t in range(720, 800, 60)})
+        self._run(900, {840: [(x, "ok") for x in (*WEB, *others)]})
+        self.assertEqual(self._rules(), [])
+        said = "".join(m for m in self.channel.arrived if m.startswith(CLOSE))
+        for target in (*WEB, *others):
+            self.assertIn(target["name"], said.split("> **受影响检查项**", 2)[-1])
 
     def test_queued_recovery_then_a_flap_then_a_restart(self) -> None:
         self.engine.set_platform_dispatch(lambda: True)  # the worker does not get to it
@@ -460,15 +509,16 @@ class OwedRecoveryTests(_Notices):
         self.assertEqual([m[:6] for m in self.channel.arrived], [OPEN, OPEN, CLOSE])
 
     def test_recoveries_are_bounded_in_number_and_time(self) -> None:
+        self._many("permission", 5, B)
+        self.assertEqual(self.channel.about("B 已连续"), ["open"])
         with mock.patch("app.core.platform_notices.RECOVERY_LIMIT", 1):
             self._channel(False)
-            self._many("dns_fail", 5, B)
             self._many("ok", 1, A, B)
             self.assertEqual(len(self.engine.platform_events._notices._recoveries), 1)
         self.clock.now += 25 * 3600
         self._channel(True)
         self.engine.tick_platform_events()
-        self.assertEqual(self.channel.arrived[1:], [])
+        self.assertEqual([m for m in self.channel.arrived if m.startswith(CLOSE)], [])
 
     def test_failing_channel_is_left_alone_until_the_timed_check(self) -> None:
         tried: list[str] = []
@@ -489,6 +539,53 @@ class OwedRecoveryTests(_Notices):
         wanted.clear()
         self._many("permission", 1, *pings)
         self.assertEqual(wanted, [])
+
+    def test_everyone_the_operator_was_told_about_is_reported_working(self) -> None:
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.setUp()
+                self._many("ok", 1, A)
+                self._many("dns_fail", 1, *WEB)
+                self._channel(False)
+                self._many("ok", 1, *WEB)
+                self._run(10)
+                self._many("dns_fail", 5, A)
+                self._run(20)
+                if restart:
+                    self._start(at=30)
+                    self._use(*self.targets)
+                self._channel(True)
+                self._run(200, {100: [(x, "ok") for x in WEB]})
+                self._run(300)
+                self.assertEqual(self.channel.arrived[-1][:6], CLOSE)
+                self.assertIn("其他已恢复的检查项**：B、C", self.channel.arrived[-1])
+
+    def test_global_event_split_between_two_common_ones(self) -> None:
+        web = [_target(f"W{i}") for i in range(6)]
+        dns, denied = web[:3], web[3:]
+        self._many("ok", 1, A)
+        self._use(*web, unknown_escalate_percent=60)
+        for _ in range(2):
+            self._many("dns_fail", 1, *dns[:2])
+            self._many("permission", 1, *denied[:2])
+            self._many("ok", 1, dns[2], denied[2])
+        self._run(200)
+        self.assertEqual(self._rules(), ["unknown:global"])
+        self.assertIn("W0、W1、W3、W4", self.channel.arrived[-1])
+        self._channel(False)
+        self._many("dns_fail", 1, *dns)
+        self._many("permission", 1, *denied)
+        self.assertEqual(set(self._rules()), {"common:dns_fail:http", "common:permission:http"})
+        self._start(at=400)
+        self._use(*web, unknown_escalate_percent=60)
+        self._channel(False)
+        self._many("ok", 1, *web)
+        self._run(500)
+        self._channel(True)
+        self._run(1500)
+        said = "".join(m for m in self.channel.arrived if m.startswith(CLOSE))
+        for name in ("W0", "W1", "W3", "W4"):
+            self.assertIn(name, said)
 
 
 if __name__ == "__main__":
