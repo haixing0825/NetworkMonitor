@@ -56,6 +56,8 @@ class PlatformEvent:
     event_id: int = field(default=0, compare=False)
     # The platform_events row that records this episode (None until it is stored).
     row_id: int | None = field(default=None, compare=False)
+    # The open notification was still being sent when this snapshot was taken.
+    in_flight: bool = field(default=False, compare=False)
     # Set on a close: the common-cause rule that took this event over (closed without a message).
     superseded_by: str | None = field(default=None, compare=False)
 
@@ -76,6 +78,8 @@ class _OpenEvent:
     # Whether the open notification was delivered; restored from the event's row after a restart.
     notified: bool = False
     last_attempt: float = 0.0
+    # A thread is sending the open notification right now; nobody else may.
+    sending: bool = False
     serial: int = 0
     row_id: int | None = None
 
@@ -86,7 +90,7 @@ class _OpenEvent:
             _, kind, check_type = self.rule_key.split(":", 2)
             title = _common_title(kind, check_type, len(names))
         return PlatformEvent(self.rule_key, title, names, open_notified=self.notified, event_id=self.serial,
-                             row_id=self.row_id)
+                             row_id=self.row_id, in_flight=self.sending)
 
 
 def _check_type_of_key(key: str) -> str:
@@ -94,7 +98,13 @@ def _check_type_of_key(key: str) -> str:
 
 
 class PlatformEventEngine:
-    """Thread-safe: ``observe`` runs on every monitor worker thread."""
+    """Thread-safe: ``observe`` runs on every monitor worker thread, ``tick`` on a timer.
+
+    ``observe`` records one result and judges the rules; ``tick`` only judges them, so
+    whatever depends on time alone (the end of a wait, a notification retry) happens on
+    time even when no result arrives. Each open notification is claimed by one caller at
+    a time (``sending``) until ``mark_notified`` or ``release_notification``.
+    """
 
     def __init__(self, settings: dict[str, Any], *, clock: Callable[[], float] = time.monotonic) -> None:
         self.settings = settings
@@ -115,6 +125,7 @@ class PlatformEventEngine:
         # When each check last reported anything, and since when the global rule has been waiting.
         self._seen: dict[str, float] = {}
         self._global_waiting_since: float | None = None
+        self._fresh_since = float("-inf")
 
     def _setting(self, name: str) -> int:
         default, low, high = _SETTING_LIMITS[name]
@@ -157,14 +168,15 @@ class PlatformEventEngine:
     def due_notifications(self) -> list[PlatformEvent]:
         """Open events whose open notification is still undelivered and due for a retry.
 
-        Each returned event counts as attempted now; report the outcome with ``mark_notified``.
+        Each returned event counts as attempted now and is the caller's to send: report
+        the outcome with ``mark_notified`` or ``release_notification``.
         """
         with self._lock:
             now = self._clock()
             due = []
             for event in self._open.values():
-                if not event.notified and now - event.last_attempt >= NOTIFY_RETRY_SECONDS:
-                    event.last_attempt = now
+                if not event.notified and not event.sending and now - event.last_attempt >= NOTIFY_RETRY_SECONDS:
+                    event.last_attempt, event.sending = now, True
                     due.append(event.snapshot())
             return due
 
@@ -188,8 +200,38 @@ class PlatformEventEngine:
             event = self._find(event_id)
             if event is None:
                 return None
-            event.notified = True
+            event.notified, event.sending = True, False
             return event.row_id
+
+    def release_notification(self, event_id: int) -> None:
+        """The open notification of episode ``event_id`` did not get through; it may be retried."""
+        with self._lock:
+            event = self._find(event_id)
+            if event is not None:
+                event.sending = False
+
+    def restart_wait(self) -> None:
+        """Monitoring stood still (sleep, pause): that time is no waiting, and results from
+        before it no longer count towards the global rule until the check has reported again."""
+        with self._lock:
+            self._global_waiting_since = None
+            self._fresh_since = self._clock()
+
+    def tick(self) -> tuple[list[PlatformEvent], list[PlatformEvent]]:
+        """Judge the rules without a new result; return (events opened now, events closed now)."""
+        with self._lock:
+            now = self._clock()
+            self._forget_old_records(now)
+            return self._judge(now, [])
+
+    def _forget_old_records(self, now: float) -> None:
+        while self._window and now - self._window[0][0] > WINDOW_SECONDS:
+            self._window.popleft()
+
+    def is_notified(self, event_id: int) -> bool:
+        with self._lock:
+            event = self._find(event_id)
+            return event is not None and event.notified
 
     def open_events(self) -> list[PlatformEvent]:
         with self._lock:
@@ -223,8 +265,7 @@ class PlatformEventEngine:
             self._latest[key] = kind
             streak = self._streaks.get(key, 0) + 1 if kind else 0
             self._streaks[key] = streak
-            while self._window and now - self._window[0][0] > WINDOW_SECONDS:
-                self._window.popleft()
+            self._forget_old_records(now)
             if kind:
                 self._window.append((now, kind, check_type, key))
                 common = self._open.get(f"common:{kind}:{check_type}")
@@ -233,36 +274,40 @@ class PlatformEventEngine:
                 overall = self._open.get(GLOBAL_RULE)
                 if overall is not None and streak >= GLOBAL_MIN_STREAK:
                     overall.affected[key] = name
-
-            closed = [self._open.pop(rule).snapshot() for rule in list(self._open) if self._is_over(self._open[rule])]
-            opened: list[PlatformEvent] = []
-            # In priority order; each rule sees the events opened before it. The global rule
-            # also runs on other results: a wait for a common cause can end on any of them.
-            rules: list[Callable[[], _OpenEvent | None]] = [lambda: self._global_due(now)]
-            if kind:
-                rules[:0] = [lambda: self._common_due(kind, check_type),
-                             lambda: self._single_due(key, name, kind, streak)]
-            for rule in rules:
-                event = rule()
-                if event is not None:
-                    event.last_attempt = now
-                    event.serial = next(self._serials)
-                    self._open[event.rule_key] = event
-                    opened.append(event.snapshot())
-            superseded = self._superseded_global()
-            if superseded is not None:
-                closed.append(superseded)
-            if BASELINE_RULE not in self._open and self._baselines_all_down():
-                event = _OpenEvent(
-                    BASELINE_RULE, f"全部内网基准点异常：{len(self._baselines)} 个基准点无响应", dict(self._baselines),
-                )
-                event.last_attempt = now
-                event.serial = next(self._serials)
-                self._open[BASELINE_RULE] = event
-                opened.append(event.snapshot())
-            return opened, closed
+            # In priority order; each rule sees the events opened before it.
+            return self._judge(now, [lambda: self._common_due(kind, check_type),
+                                     lambda: self._single_due(key, name, kind, streak)] if kind else [])
 
     # ------------------------------------------------------------------ rules (called with the lock held)
+    def _judge(
+        self, now: float, rules: list[Callable[[], _OpenEvent | None]],
+    ) -> tuple[list[PlatformEvent], list[PlatformEvent]]:
+        """Close what is over, then open what is due: ``rules`` of the new result, then those of time and state."""
+        closed = [self._open.pop(rule).snapshot() for rule in list(self._open) if self._is_over(self._open[rule])]
+        opened: list[PlatformEvent] = []
+
+        def run(rule: Callable[[], _OpenEvent | None]) -> None:
+            event = rule()
+            if event is not None:
+                event.last_attempt, event.sending = now, True  # the caller sends it
+                event.serial = next(self._serials)
+                self._open[event.rule_key] = event
+                opened.append(event.snapshot())
+
+        for rule in (*rules, lambda: self._global_due(now)):
+            run(rule)
+        superseded = self._superseded_global()
+        if superseded is not None:
+            closed.append(superseded)
+        run(self._baseline_due)
+        return opened, closed
+
+    def _baseline_due(self) -> _OpenEvent | None:
+        if BASELINE_RULE in self._open or not self._baselines_all_down():
+            return None
+        return _OpenEvent(
+            BASELINE_RULE, f"全部内网基准点异常：{len(self._baselines)} 个基准点无响应", dict(self._baselines))
+
     def _common_due(self, kind: str, check_type: str) -> _OpenEvent | None:
         rule_key = f"common:{kind}:{check_type}"
         if rule_key in self._open:
@@ -288,7 +333,8 @@ class PlatformEventEngine:
         enabled = self._enabled or frozenset()
         if GLOBAL_RULE in self._open or not enabled:
             return None
-        counted = [key for key in enabled if self._streaks.get(key, 0) >= GLOBAL_MIN_STREAK]
+        counted = [key for key in enabled if self._streaks.get(key, 0) >= GLOBAL_MIN_STREAK
+                   and self._seen.get(key, float("-inf")) >= self._fresh_since]
         if any(rule.startswith("common:") for rule in self._open) or \
                 len(counted) * 100 < self._setting("unknown_escalate_percent") * len(enabled):
             self._global_waiting_since = None

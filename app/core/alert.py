@@ -173,8 +173,13 @@ class AlertEngine:
         self.logger = logger
         self._state_store = state_store
         self._event_queue = event_queue
-        # Keeps each platform event's database write and queue push in order.
+        # Keeps judging platform events, their database writes and queue pushes in one order.
+        # Never held while a notification is being sent.
         self._platform_io_lock = threading.Lock()
+        # Left over from a failed database write, retried by the next step: open events
+        # (event id -> event, opened_at) and rows whose delivery is not recorded yet.
+        self._unsaved_events: dict[int, tuple[PlatformEvent, str]] = {}
+        self._unsaved_delivered: set[int] = set()
         self._restore_platform_events()
         self._states = self._load_states()
         self._warning_cooldowns: dict[str, datetime] = {}
@@ -225,60 +230,107 @@ class AlertEngine:
         )
 
     def _observe_platform(self, target: dict[str, Any], result: dict[str, Any]) -> None:
-        """Feed every result to the platform event rules; persist, queue and notify outside any lock."""
-        try:
-            opened, closed = self.platform_events.observe(target, result)
-        except Exception:
-            self.logger.exception("平台事件判定失败：%s", target.get("name", "未知"))
-            return
+        """Feed every result to the platform event rules."""
+        self._platform_step(lambda: self.platform_events.observe(target, result))
+
+    def tick_platform_events(self, *, evaluate: bool = True) -> None:
+        """The scheduler's timed check: end waits and retry notifications without a new result.
+
+        With ``evaluate`` off (monitoring paused) nothing is judged, since the last results
+        say nothing about now; only what was already found is still delivered.
+        """
+        if not evaluate:
+            self.platform_events.restart_wait()
+        self._platform_step(self.platform_events.tick if evaluate else lambda: ([], []))
+
+    def restart_platform_wait(self) -> None:
+        self.platform_events.restart_wait()
+
+    def _platform_step(self, judge: Callable[[], tuple[list[PlatformEvent], list[PlatformEvent]]]) -> None:
+        """Judge, record the outcome in the same order, then notify outside every lock."""
+        outbox: list[tuple[str, PlatformEvent, str]] = []
+        with self._platform_io_lock:
+            # Judging and recording are one step: otherwise a second thread could record the
+            # close of an event before the first one has recorded its opening.
+            try:
+                opened, closed = judge()
+            except Exception:
+                self.logger.exception("平台事件判定失败")
+                return
+            self._save_pending_platform_state()
+            for action, events in (("close", closed), ("open", opened)):
+                for event in events:
+                    self._record_platform_event(action, event, outbox)
         if any(event.rule_key == BASELINE_RULE for event in (*opened, *closed)):
             with self._lock:
                 self._baseline_hold_logged.clear()  # a new hold episode logs again
-        for action, events in (("close", closed), ("open", opened)):
-            for event in events:
-                self._publish_platform_event(action, event)
+        for item in outbox:
+            self._notify_platform_event(*item)
         # Retry open notifications that did not get through (e.g. the webhook host
         # needs the same broken DNS); at most once per minute per event.
-        try:
-            due = self.platform_events.due_notifications()
-        except Exception:
-            self.logger.exception("平台事件通知重试失败")
-            return
-        for event in due:
+        for event in self.platform_events.due_notifications():
             self._notify_platform_event("open", event, datetime.now().isoformat(timespec="seconds"))
 
-    def _publish_platform_event(self, action: str, event: PlatformEvent) -> None:
+    def _save_pending_platform_state(self) -> None:
+        """Write what an earlier database error left unsaved, so a restart neither forgets nor repeats it."""
+        if self._state_store is None or not (self._unsaved_events or self._unsaved_delivered):
+            return
+        try:
+            for event_id, (event, stamp) in list(self._unsaved_events.items()):
+                row_id = self._state_store.open_platform_event(event, stamp)
+                self.platform_events.attach_row(event_id, row_id)
+                del self._unsaved_events[event_id]
+                if self.platform_events.is_notified(event_id):
+                    self._unsaved_delivered.add(row_id)
+            for row_id in list(self._unsaved_delivered):
+                self._state_store.mark_platform_event_notified(row_id)
+                self._unsaved_delivered.discard(row_id)
+        except Exception as exc:
+            self.logger.warning("平台事件状态仍无法保存：%s", exc)
+
+    def _record_platform_event(
+        self, action: str, event: PlatformEvent, outbox: list[tuple[str, PlatformEvent, str]],
+    ) -> None:
         stamp = datetime.now().isoformat(timespec="seconds")
         # A global event taken over by a common-cause event closes without a recovery message.
         note = (f"已并入共因事件 {event.superseded_by}，未单独发送恢复通知"
                 if action == "close" and event.superseded_by else None)
-        with self._platform_io_lock:
-            if self._state_store is not None:
-                try:
-                    if action == "open":
-                        row_id = self._state_store.open_platform_event(event, stamp)
-                        self.platform_events.attach_row(event.event_id, row_id)
-                        event = dataclasses.replace(event, row_id=row_id)
-                    else:
-                        self._state_store.close_platform_event(
-                            event.rule_key, stamp, title=event.title, affected=event.affected, row_id=event.row_id,
-                            note=note,
-                        )
-                except Exception:
-                    self.logger.exception("保存平台事件失败：%s", event.title)
-            if self._event_queue is not None:
-                self._event_queue.put({
-                    "event": "platform_event", "action": action, "rule_key": event.rule_key,
-                    "title": event.title, "affected": list(event.affected),
-                })
+        if self._state_store is not None:
+            try:
+                if action == "open":
+                    row_id = self._state_store.open_platform_event(event, stamp)
+                    self.platform_events.attach_row(event.event_id, row_id)
+                    event = dataclasses.replace(event, row_id=row_id)
+                else:
+                    self._unsaved_events.pop(event.event_id, None)
+                    self._state_store.close_platform_event(
+                        event.rule_key, stamp, title=event.title, affected=event.affected, row_id=event.row_id,
+                        note=note,
+                    )
+            except Exception:
+                self.logger.exception("保存平台事件失败：%s", event.title)
+                if action == "open":
+                    self._unsaved_events[event.event_id] = (event, stamp)
+        if self._event_queue is not None:
+            self._event_queue.put({
+                "event": "platform_event", "action": action, "rule_key": event.rule_key,
+                "title": event.title, "affected": list(event.affected),
+            })
         if note is not None:
             self.logger.info("平台事件关闭：%s（%s）", event.title, note)
             return
         self.logger.info("平台事件%s：%s", "开启" if action == "open" else "关闭", event.title)
-        self._notify_platform_event(action, event, stamp)
+        outbox.append((action, event, stamp))
 
     def _notify_platform_event(self, action: str, event: PlatformEvent, stamp: str) -> None:
-        delivered = self.notifier.send_markdown(self._platform_message(action, event, stamp))
+        delivered = False
+        try:
+            delivered = bool(self.notifier.send_markdown(self._platform_message(action, event, stamp)))
+        except Exception:
+            self.logger.exception("平台事件通知发送异常：%s", event.title)
+        finally:
+            if action == "open" and not delivered:
+                self.platform_events.release_notification(event.event_id)
         if not delivered:
             self.logger.error("平台事件通知发送失败：%s", event.title)
         elif action == "open":
@@ -289,6 +341,8 @@ class AlertEngine:
                     self._state_store.mark_platform_event_notified(row_id)
                 except Exception:
                     self.logger.exception("保存平台事件通知状态失败：%s", event.title)
+                    with self._platform_io_lock:
+                        self._unsaved_delivered.add(row_id)
 
     def _load_states(self) -> dict[str, dict[str, Any]]:
         """Restore failures/cooldowns without restoring a half-sent webhook flag."""
@@ -542,7 +596,8 @@ class AlertEngine:
             listed += f" 等 {len(names) - _PLATFORM_LIST_LIMIT} 项"
         prefix = "【平台事件】" if action == "open" else "【平台恢复】"
         # Closing an event whose open notification never arrived: say what it was.
-        missed = "（此前的平台事件通知未能送达）\n" if action == "close" and not event.open_notified else ""
+        missed = "（此前的平台事件通知未能送达）\n" if action == "close" and not event.open_notified \
+            and not event.in_flight else ""
         return (
             f"{prefix}{event.title}\n"
             f"{missed}"

@@ -28,6 +28,8 @@ LAST_REPORT_DATE_KEY = "last_daily_report_date"
 LAST_BACKUP_DATE_KEY = "last_config_backup_date"
 WAKE_JUMP_THRESHOLD_SECONDS = 30.0
 WAKE_GRACE_SECONDS = 20.0
+# How often platform events are judged for what time alone changes (waits, retries).
+PLATFORM_TICK_SECONDS = 5.0
 REPORT_RETRY_DELAY_SECONDS = 10 * 60
 REPORT_MAX_ATTEMPTS_PER_DAY = 3
 
@@ -135,6 +137,11 @@ class MonitorEngine:
         self._report_retry_at: datetime | None = None
         # A bounded pool keeps slow HTTP checks from delaying unrelated targets.
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor-check")
+        # Platform event ticks may send notifications, so they run neither on the scheduler
+        # thread nor in the check pool: one worker, one tick at a time, created on first use.
+        self._platform_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="platform-tick")
+        self._platform_tick_running = threading.Lock()
+        self._next_platform_tick: float = 0.0
         # Held while a scheduled config backup runs (single-flight).
         self._backup_running = threading.Lock()
 
@@ -148,6 +155,7 @@ class MonitorEngine:
                 return True
             self._stop_event = threading.Event()
             self._next_run.clear()
+            self._next_platform_tick = 0.0
             # main.py already ran a cleanup pass at process startup; the next
             # one is due a full interval from now, not immediately again.
             self._next_cleanup = time.monotonic() + CLEANUP_INTERVAL_SECONDS
@@ -173,6 +181,7 @@ class MonitorEngine:
         """Stop scheduling and cancel queued checks during application exit."""
         self.stop()
         self._executor.shutdown(wait=False, cancel_futures=True)
+        self._platform_executor.shutdown(wait=False, cancel_futures=True)
 
     def pause(self, now: datetime | None = None) -> None:
         """Stop dispatching checks and scheduled backups; the scheduler loop keeps running."""
@@ -410,6 +419,9 @@ class MonitorEngine:
             if detect_sleep_resume(last_wall, curr_wall):
                 resume_grace_until = now + WAKE_GRACE_SECONDS
                 self.logger.info("检测到系统休眠唤醒，延迟 %.0f 秒恢复检测以等待网卡就绪", WAKE_GRACE_SECONDS)
+                restart_wait = getattr(self.alert_engine, "restart_platform_wait", None)
+                if callable(restart_wait):
+                    restart_wait()  # hours asleep are not hours of waiting for other checks
             last_wall = curr_wall
 
             if now >= self._next_cleanup:
@@ -419,6 +431,8 @@ class MonitorEngine:
                 self._next_report_check = now + REPORT_CHECK_INTERVAL_SECONDS
                 self._check_daily_report_due()
                 self._check_config_backup_due()
+            if now >= resume_grace_until:
+                self._tick_platform_if_due(now)
             if now >= resume_grace_until and not self._paused:
                 with self._lock:
                     due_targets = []
@@ -436,6 +450,27 @@ class MonitorEngine:
                     self._backlog -= submitted_keys
             self._wake_event.wait(timeout=0.3)
             self._wake_event.clear()
+
+    def _tick_platform_if_due(self, now: float) -> None:
+        """Hand the timed platform event check to its worker; skipped while the last one still runs."""
+        tick = getattr(self.alert_engine, "tick_platform_events", None)
+        if now < self._next_platform_tick or not callable(tick):
+            return
+        self._next_platform_tick = now + PLATFORM_TICK_SECONDS
+        if not self._platform_tick_running.acquire(blocking=False):
+            return
+        try:
+            self._platform_executor.submit(self._run_platform_tick, tick, not self._paused)
+        except RuntimeError:  # shutting down
+            self._platform_tick_running.release()
+
+    def _run_platform_tick(self, tick: Callable[..., None], evaluate: bool) -> None:
+        try:
+            tick(evaluate=evaluate)
+        except Exception:
+            self.logger.exception("平台事件定时检查失败")
+        finally:
+            self._platform_tick_running.release()
 
     def _run_cleanup(self) -> None:
         """Run the daily history retention sweep off the scheduler thread."""
