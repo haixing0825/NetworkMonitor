@@ -27,6 +27,9 @@ One fault, one open notification. The same strategy serves all three rules:
 * The same fault means the same cause, and that no check that joins was seen without it
   later than WINDOW_SECONDS after the fault began. Otherwise it is new information and is
   notified: hiding a new outage behind an old single failure would be worse than two messages.
+  The same holds while an old common event is still open: checks that fail that much later,
+  or fail again after having worked for that long, are not covered by it. One or two are
+  judged like any other check; enough of them for a common cause renew the event.
 """
 from __future__ import annotations
 
@@ -82,6 +85,8 @@ class PlatformEvent:
     keys: Mapping[str, str] = field(default_factory=dict, compare=False)
     causes: tuple[tuple[str, str], ...] = field(default=(), compare=False)
     age_seconds: float = field(default=0.0, compare=False)
+    # Set on a close: nothing recovered, its checks are no longer monitored.
+    dropped: bool = field(default=False, compare=False)
     # Set on a close: affected checks that still cannot be collected (for another reason, or too few).
     remaining: tuple[str, ...] = field(default=(), compare=False)
 
@@ -104,7 +109,9 @@ class _OpenEvent:
     merged_ids: tuple[int, ...] = ()
     # Episodes merged into this one whose notification may still be on its way.
     answers_for: frozenset[int] = frozenset()
-    # Checks joined since the row was last written.
+    # Affected checks that had worked again for a while and then failed anew: not covered.
+    left: set[str] = field(default_factory=set)
+    # What it covers has changed since the row was last written.
     changed: bool = False
     # Loaded from a row with names only: affected keys are rebuilt by observation.
     restored: bool = False
@@ -119,7 +126,7 @@ class _OpenEvent:
 
     def covers(self, key: str, name: str | None, cause: tuple[str, str]) -> bool:
         member = key in self.affected or (self.restored and name in self.restored_names)
-        return member and (self.causes is None or cause in self.causes)
+        return member and key not in self.left and (self.causes is None or cause in self.causes)
 
     def snapshot(self, now: float = 0.0, *, remaining: tuple[str, ...] = ()) -> PlatformEvent:
         names = tuple(sorted(set(self.affected.values()) | self.restored_names))
@@ -131,7 +138,7 @@ class _OpenEvent:
                              row_id=self.row_id, in_flight=self.sending,
                              needs_notice=not self.notified and not self.answers_for,
                              merged_from=self.merged_from, merged_ids=self.merged_ids, opened_at=self.opened_at,
-                             keys=dict(self.affected), causes=tuple(sorted(self.causes or ())),
+                             keys={key: name for key, name in self.affected.items() if key not in self.left}, causes=tuple(sorted(self.causes or ())),
                              age_seconds=max(0.0, now - self.onset), remaining=remaining)
 
 
@@ -162,6 +169,8 @@ class PlatformEventEngine:
         # not to (its previous report, or the time it became known).
         self._onset: dict[str, float] = {}
         self._before: dict[str, float] = {}
+        # Since when a check has been without any collection failure.
+        self._well_since: dict[str, float] = {}
         self._names: dict[str, str] = {}
         self._enabled: frozenset[str] | None = None
         self._open: dict[str, _OpenEvent] = {}
@@ -191,7 +200,7 @@ class PlatformEventEngine:
             for key in enabled:
                 self._before.setdefault(key, now)
             for state in (self._latest, self._streaks, self._loose, self._names, self._status, self._seen,
-                          self._onset, self._before):
+                          self._onset, self._before, self._well_since):
                 for key in [key for key in state if key not in enabled]:
                     del state[key]
 
@@ -220,7 +229,7 @@ class PlatformEventEngine:
                     notified=event.open_notified, last_attempt=now, serial=next(self._serials), row_id=event.row_id,
                 )
 
-    def due_notifications(self) -> list[PlatformEvent]:
+    def due_notifications(self, limit: int | None = None) -> list[PlatformEvent]:
         """Open events whose open notification is still undelivered and due for a retry.
 
         Each returned event counts as attempted now and is the caller's to send: report
@@ -230,6 +239,8 @@ class PlatformEventEngine:
             now = self._clock()
             due = []
             for event in self._open.values():
+                if limit is not None and len(due) >= limit:
+                    break
                 if not event.notified and not event.sending and now - event.last_attempt >= NOTIFY_RETRY_SECONDS:
                     event.last_attempt, event.sending = now, True
                     due.append(event.snapshot(now))
@@ -324,6 +335,16 @@ class PlatformEventEngine:
             if kind and self._latest.get(key) != kind:
                 self._before[key] = self._seen.get(key, self._before.get(key, float("-inf")))
                 self._onset[key] = now
+                well = self._well_since.pop(key, None)
+                if well is not None and self._before[key] - well > WINDOW_SECONDS:
+                    self._leave_open_events(key)
+            elif not kind:
+                self._well_since.setdefault(key, now)
+            single = self._open.get(f"unknown:{key}")
+            if kind and single is not None:
+                label = KIND_LABELS.get(kind, (kind, ""))[0]
+                if f"（{label}）" not in single.title:  # still the same event: it cannot be collected
+                    single.title, single.changed = f"{name} 持续无法采集（{label}）", True
             self._names[key] = name
             self._seen[key] = now
             self._status[key] = str(result.get("status", ""))
@@ -336,14 +357,20 @@ class PlatformEventEngine:
             self._loose[key] = self._loose.get(key, 0) + 1 if kind and not self._covered(key) else 0
             return self._judge(now, (kind, check_type) if kind else None)
 
+    def _leave_open_events(self, key: str) -> None:
+        """It had recovered from what these events are about; its new failure is another matter."""
+        for rule, event in self._open.items():
+            if (rule == GLOBAL_RULE or rule.startswith("common:")) and key in event.affected and key not in event.left:
+                event.left.add(key)
+                event.changed = True
+
     def _join_open_events(self, key: str, name: str, cause: tuple[str, str]) -> None:
-        joined = [self._open.get(f"common:{cause[0]}:{cause[1]}")]
-        overall = self._open.get(GLOBAL_RULE)
-        if overall is not None and self._streaks[key] >= GLOBAL_MIN_STREAK \
-                and (overall.causes is None or (cause in overall.causes and self._same_fault({key}, overall))):
-            joined.append(overall)
-        for event in joined:
-            if event is not None and key not in event.affected:
+        rules = [f"common:{cause[0]}:{cause[1]}"]
+        if self._streaks[key] >= GLOBAL_MIN_STREAK:
+            rules.append(GLOBAL_RULE)
+        for event in (self._open.get(rule) for rule in rules):
+            if event is not None and key not in event.affected and (
+                    event.causes is None or (cause in event.causes and self._same_fault({key}, event))):
                 event.affected[key] = name
                 event.changed = True
 
@@ -356,7 +383,7 @@ class PlatformEventEngine:
         closed: list[PlatformEvent] = []
         for rule in [rule for rule, event in self._open.items() if self._is_over(event)]:
             event = self._open.pop(rule)
-            closed.append(event.snapshot(now, remaining=self._remaining(event)))
+            closed.append(replace(event.snapshot(now, remaining=self._remaining(event)), dropped=self._dropped(event)))
         opened: list[PlatformEvent] = []
 
         def add(event: _OpenEvent | None) -> None:
@@ -374,7 +401,10 @@ class PlatformEventEngine:
                 closed.extend(self._merge(common, now))
                 add(common)
         closed.extend(self._superseded(now))
-        for key in [key for key, count in self._loose.items() if count >= self._setting("unknown_escalate_cycles")]:
+        due = [key for key, count in self._loose.items() if count >= self._setting("unknown_escalate_cycles")]
+        for rule in set(self._waiting) - {GLOBAL_RULE, *(f"unknown:{key}" for key in due)}:
+            del self._waiting[rule]  # what it was waiting about is gone
+        for key in due:
             add(self._single_due(key, now))
         add(self._global_due(now))
         add(self._baseline_due())
@@ -408,21 +438,30 @@ class PlatformEventEngine:
         del self._waiting[rule_key]
         return False
 
+    def _dropped(self, event: _OpenEvent) -> bool:
+        """None of its checks is monitored any more: they were disabled, removed or renamed."""
+        if event.rule_key == BASELINE_RULE:
+            return not any(key in self._status and self._status[key] != "down" for key in self._baselines)
+        return self._enabled is not None and bool(event.affected) and not set(event.affected) & self._enabled
+
     def _remaining(self, event: _OpenEvent) -> tuple[str, ...]:
         if event.rule_key == BASELINE_RULE:
             return ()
         return tuple(sorted(name for key, name in event.affected.items() if self._latest.get(key)))
 
     def _merge(self, common: _OpenEvent, now: float) -> list[PlatformEvent]:
-        """Take the open events that are this very fault into ``common``; returns them as closed."""
+        """Take the open events of this cause into ``common``; returns them as closed.
+
+        Only those that are the same fault pass on their notification and its beginning.
+        """
         cause = next(iter(common.causes or ()))
         parts = [event for rule, event in self._open.items() if event.causes == common.causes and (
-            rule == GLOBAL_RULE
+            rule in (GLOBAL_RULE, common.rule_key)
             or (rule.startswith("unknown:") and self._cause(rule[len("unknown:"):]) == cause))]
         # A global event may have members that have moved on to another cause: it stays for them.
         parts = [event for event in parts if event.rule_key != GLOBAL_RULE
                  or all(self._cause(key) in (None, cause) for key in event.affected)]
-        known = {key for event in parts for key in event.affected}
+        known = {key for event in parts for key in event.affected if key not in event.left}
         fresh = set(common.affected) - known
         for event in parts:
             common.affected.update({key: name for key, name in event.affected.items() if self._cause(key) == cause})
@@ -433,7 +472,7 @@ class PlatformEventEngine:
             sending = [event for event in same if event.sending]
             common.answers_for = frozenset(e.serial for e in sending).union(*(e.answers_for for e in sending))
             common.last_attempt = max((event.last_attempt for event in sending), default=0.0)
-        common.onset = min([common.onset, *(event.onset for event in parts)])
+        common.onset = min([common.onset, *(event.onset for event in same)])
         common.opened_at = min((event.opened_at for event in parts if event.opened_at), default=None)
         common.merged_from = tuple(dict.fromkeys(
             rule for event in parts for rule in (*event.merged_from, event.rule_key)))
@@ -456,9 +495,10 @@ class PlatformEventEngine:
                 left = {rule[8:]}
             else:
                 continue
-            by = [common for common in commons if left & set(common.affected)]
-            if not left or not all(any(self._cause(key) in (common.causes or ()) and key in common.affected
-                                       for common in by) for key in left):
+            covering = {key: [common for common in commons if (cause := self._cause(key))
+                              and common.covers(key, self._names.get(key), cause)] for key in left}
+            by = list({common.serial: common for found in covering.values() for common in found}.values())
+            if not left or not all(covering.values()):
                 continue
             del self._open[rule]
             for common in by:
@@ -484,12 +524,13 @@ class PlatformEventEngine:
             BASELINE_RULE, f"全部内网基准点异常：{len(self._baselines)} 个基准点无响应", dict(self._baselines))
 
     def _common_due(self, kind: str, check_type: str) -> _OpenEvent | None:
+        """A common cause among checks that an open event of the same rule does not cover."""
         rule_key = f"common:{kind}:{check_type}"
-        if rule_key in self._open:
-            return None
+        current = self._open.get(rule_key)
         hit = {
             key for _, item_kind, item_type, key in self._window
             if item_kind == kind and item_type == check_type and self._latest.get(key) == kind
+            and not (current and current.covers(key, self._names.get(key), (kind, check_type)))
         }
         if len(hit) < self._setting("aggregate_min_checks"):
             return None
@@ -541,10 +582,12 @@ class PlatformEventEngine:
         need = self._setting("aggregate_min_checks")
         groups: dict[tuple[str, str], tuple[float, set[str]]] = {}
         for at, kind, check_type, key in self._window:  # oldest first
-            if self._latest.get(key) == kind:
+            current = self._open.get(f"common:{kind}:{check_type}")
+            if self._latest.get(key) == kind and not (
+                    current and current.covers(key, self._names.get(key), (kind, check_type))):
                 groups.setdefault((kind, check_type), (at, set()))[1].add(key)
-        for (kind, check_type), (start, keys) in groups.items():
-            if f"common:{kind}:{check_type}" in self._open or len(keys) >= need or not keys & counted:
+        for (_, check_type), (start, keys) in groups.items():
+            if len(keys) >= need or not keys & counted:
                 continue
             silent = sum(1 for key in self._enabled or () if _check_type_of_key(key) == check_type
                          and key not in keys and self._seen.get(key, float("-inf")) < start)
@@ -556,9 +599,10 @@ class PlatformEventEngine:
         if event.rule_key == BASELINE_RULE:
             if not self._baselines_known:
                 return False  # restored before the target list was loaded
-            if event.restored and any(key not in self._status for key in self._baselines):
-                return False  # restored: wait until every baseline has reported again
-            return not self._baselines_all_down()
+            known = [self._status[key] for key in self._baselines if key in self._status]
+            if len(self._baselines) >= 2 and all(status == "down" for status in known):
+                return False  # also while one has not reported yet (after a restart)
+            return True
         if event.rule_key == GLOBAL_RULE:
             enabled = self._enabled or frozenset()
             members = self._members(event)

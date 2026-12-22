@@ -244,9 +244,11 @@ class AlertEngine:
             if isinstance(causes, list) else (),
         )
 
-    def _observe_platform(self, target: dict[str, Any], result: dict[str, Any]) -> None:
-        """Feed every result to the platform event rules."""
-        self._platform_step(lambda: self.platform_events.observe(target, result))
+    def _observe_platform(
+        self, target: dict[str, Any], result: dict[str, Any],
+    ) -> list[tuple[str, PlatformEvent, str]]:
+        """Feed every result to the platform event rules; returns what there is to send."""
+        return self._platform_step(lambda: self.platform_events.observe(target, result))
 
     def tick_platform_events(self, *, evaluate: bool = True) -> None:
         """The scheduler's timed check: end waits and retry notifications without a new result.
@@ -258,13 +260,19 @@ class AlertEngine:
             self.platform_events.restart_wait()
         with self._platform_io_lock:
             self._write_platform_state()
-        self._platform_step(self.platform_events.tick if evaluate else lambda: ([], []))
+        self._send_platform_events(
+            self._platform_step(self.platform_events.tick if evaluate else lambda: ([], [])))
 
     def restart_platform_wait(self) -> None:
         self.platform_events.restart_wait()
 
-    def _platform_step(self, judge: Callable[[], tuple[list[PlatformEvent], list[PlatformEvent]]]) -> None:
-        """Judge, record the outcome in the same order, then notify outside every lock."""
+    def _platform_step(
+        self, judge: Callable[[], tuple[list[PlatformEvent], list[PlatformEvent]]],
+    ) -> list[tuple[str, PlatformEvent, str]]:
+        """Judge and record the outcome in the same order; returns the notifications to send.
+
+        The caller must pass them to ``_send_platform_events`` once it holds no lock.
+        """
         outbox: list[tuple[str, PlatformEvent, str]] = []
         with self._platform_io_lock:
             # Judging and recording are one step: otherwise a second thread could record the
@@ -273,7 +281,7 @@ class AlertEngine:
                 opened, closed = judge()
             except Exception:
                 self.logger.exception("平台事件判定失败")
-                return
+                return []
             # An event merged into one opened now is closed by that one's database transaction.
             merging = {event_id for event in opened for event_id in event.merged_ids}
             merged = {event.event_id: event for event in closed if event.event_id in merging}
@@ -286,11 +294,16 @@ class AlertEngine:
         if any(event.rule_key == BASELINE_RULE for event in (*opened, *closed)):
             with self._lock:
                 self._baseline_hold_logged.clear()  # a new hold episode logs again
+        return outbox
+
+    def _send_platform_events(
+        self, outbox: list[tuple[str, PlatformEvent, str]], *, retries: int | None = None,
+    ) -> None:
         for item in outbox:
             self._notify_platform_event(*item)
         # Retry open notifications that did not get through (e.g. the webhook host
         # needs the same broken DNS); at most once per minute per event.
-        for event in self.platform_events.due_notifications():
+        for event in self.platform_events.due_notifications(retries):
             self._notify_platform_event("open", event, datetime.now().isoformat(timespec="seconds"))
 
     def _store_platform(self, what: str, event: PlatformEvent, write: Callable[[], None]) -> None:
@@ -334,13 +347,15 @@ class AlertEngine:
     def _close_arguments(self, event: PlatformEvent, stamp: str) -> dict[str, Any]:
         return {
             "rule_key": event.rule_key, "closed_at": stamp, "title": event.title, "affected": event.affected,
-            "row_id": self._platform_row(event), "note": self._merge_note(event),
+            "row_id": self._platform_row(event), "note": self._silent_note(event),
             "detail": {"merged_from": list(event.merged_from)},
         }
 
     @staticmethod
-    def _merge_note(event: PlatformEvent) -> str | None:
-        return f"已并入共因事件 {event.superseded_by}，未单独发送恢复通知" if event.superseded_by else None
+    def _silent_note(event: PlatformEvent) -> str | None:
+        if event.superseded_by:
+            return f"已并入共因事件 {event.superseded_by}，未单独发送恢复通知"
+        return "检查项已停用或移除，未发送恢复通知" if event.dropped else None
 
     def _announce_platform_event(self, action: str, event: PlatformEvent) -> None:
         if self._event_queue is not None:
@@ -357,7 +372,7 @@ class AlertEngine:
             self._store_platform("关闭", event, lambda: self._state_store.close_platform_event(
                 **self._close_arguments(event, stamp)))
         self._announce_platform_event("close", event)
-        note = self._merge_note(event)
+        note = self._silent_note(event)
         self.logger.info("平台事件关闭：%s%s", event.title, f"（{note}）" if note else "")
         if note is None:
             outbox.append(("close", event, stamp))
@@ -462,8 +477,19 @@ class AlertEngine:
             self._slow_streaks[key] = self._slow_streaks.get(key, 0) + 1 if slow else 0
 
     def process(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
-        """Process one result, without holding state locks during webhook I/O."""
-        self._observe_platform(target, result)
+        """Process one result, without holding state locks during webhook I/O.
+
+        The platform rules come first (a baseline outage holds device alerts), but their
+        notifications are sent after the device's own: a real fault never queues behind
+        them. A backlog of retries is the timed check's job, not this worker's.
+        """
+        outbox = self._observe_platform(target, result)
+        try:
+            return self._process_device(target, result)
+        finally:
+            self._send_platform_events(outbox, retries=1)
+
+    def _process_device(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
         self._update_slow_streak(target, result)
         t_name = str(target.get("name", ""))
         if t_name:

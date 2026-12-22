@@ -107,6 +107,44 @@ class WaitExpiryTests(_Timeline):
         self.assertEqual([self.engine.process(device, _res("timeout")) for _ in range(3)], [None, None, "alert"])
 
 
+    def test_real_device_fault_goes_out_before_platform_notifications(self) -> None:
+        device = _target("Core", "ping", "10.0.0.1")
+        others = [_target(f"X{i}", kind, f"x{i}") for i in range(6) for kind in ("http", "tcp", "ping")]
+        self.engine.settings = {**SETTINGS, "failure_threshold": 1, "aggregate_min_checks": 50,
+                                "unknown_escalate_cycles": 2, "unknown_escalate_percent": 100}
+        self.engine.update_targets_topology([*others, device])
+        self.notifier.fail = True
+        for target in others * 2:
+            self.engine.process(target, _res("dns_fail"))
+        self._run(130)
+        self.assertGreater(len(self._rules()), 10)
+        self.clock.advance(60)
+        self.notifier.fail = False
+        self.assertEqual(self.engine.process(device, _res("timeout")), "alert")
+        self.assertIn("Core", self.notifier.messages[0])
+        self.assertLessEqual(len(self.notifier.messages), 2)  # the backlog is the timer's job
+        self.engine.tick_platform_events()
+        self.assertEqual(len(self._opens()), len(self._rules()))
+
+    def test_restart_during_a_baseline_outage_stays_silent(self) -> None:
+        b1, b2 = ({**_target(f"B{i}", "ping", f"192.168.1.{i}"), "baseline": True} for i in (1, 2))
+        device = _target("D", "ping", "10.0.0.50")
+        self.targets = [b1, b2, device]
+        self.engine.update_targets_topology(self.targets)
+        for target in (b1, b2):
+            self.engine.process(target, _res("timeout"))
+        self._start(at=20)
+        self.engine.tick_platform_events()
+        for _ in range(4):
+            self.assertIsNone(self.engine.process(device, _res("timeout")))
+        self.engine.process(b1, _res("timeout"))
+        self.engine.process(b2, _res("timeout"))
+        self._run(300)
+        self.assertEqual((self.notifier.messages, self._rules()), ([], ["baseline:all"]))
+        self.engine.process(b1, _res("ok"))
+        self.assertEqual((len(self._closes()), self._rules()), (1, []))
+
+
 class RetryTests(_Timeline):
     def _outage(self) -> None:
         for target in WEB:

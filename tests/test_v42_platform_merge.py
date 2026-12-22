@@ -230,6 +230,82 @@ class CommonFirstTests(_Merge):
         self.assertEqual(self._rules(), [COMMON])
 
 
+class LingeringEventTests(_Merge):
+    """One check keeps an old common event open; what happens later must not hide behind it."""
+
+    P3 = _target("P3", "ping", "10.0.0.3")  # one of six is below the global rule's 20 %
+
+    def _linger(self, *others: dict[str, Any]) -> list[dict[str, Any]]:
+        self._use(*WEB, *others, P1, P2, self.P3)
+        self._at(0, *[(x, "dns_fail") for x in WEB], *[(x, "ok") for x in others])
+        self._run(7200, {t: [(A, "dns_fail"), *[(x, "ok") for x in (B, C, *others)]] for t in range(300, 7200, 60)},
+                  step=60)
+        self.assertEqual((self._rules(), len(self._opens())), ([COMMON], 1))
+        return [*WEB, *others]
+
+    def test_a_wider_outage_later_is_notified_once(self) -> None:
+        checks = self._linger(*[_target(f"E{i}") for i in range(9)])
+        self._run(12000, {t: [(x, "dns_fail") for x in checks] for t in range(7260, 12000, 60)}, step=60)
+        self.assertEqual((self._rules(), len(self._opens()), self._closes()), ([COMMON], 2, []))
+        self.assertEqual(len(self.engine.platform_events.open_events()[0].affected), 12)
+        self.assertEqual(len(self.db.list_platform_events(open_only=True)), 1)
+        self._start(at=12000)
+        self._use(*checks)
+        self._run(12600, {t: [(x, "dns_fail") for x in checks] for t in range(12060, 12600, 60)}, step=60)
+        self.assertEqual(self.notifier.messages, [])
+        self._at(12700, *[(x, "ok") for x in checks])
+        self.assertEqual((self._rules(), len(self._closes())), ([], 1))
+
+    def test_former_members_failing_again_much_later_count_as_new(self) -> None:
+        self._linger()
+        self._at(7300, (B, "dns_fail"))
+        self._run(7700, {t: [(A, "dns_fail"), (B, "dns_fail"), (C, "ok")] for t in range(7360, 7700, 60)}, step=60)
+        self.assertEqual((self._rules(), len(self._opens())), ([COMMON, _single(B)], 2))
+
+    def test_restart_does_not_forget_who_had_left(self) -> None:
+        self._linger()
+        self._at(7300, (B, "dns_fail"))
+        self._start(at=7310)
+        self._use(*WEB, P1, P2, self.P3)
+        self._run(7800, {t: [(A, "dns_fail"), (B, "dns_fail"), (C, "ok")] for t in range(7360, 7800, 60)}, step=60)
+        self.assertEqual((self._rules(), len(self._opens())), ([COMMON, _single(B)], 1))
+
+    def test_flapping_members_are_not_announced_again(self) -> None:
+        self._at(0, *[(x, "dns_fail") for x in WEB])
+        self._run(7200, {t: [(x, "ok" if (t // 60 + i) % 4 == 0 else "dns_fail") for i, x in enumerate(WEB)]
+                         for t in range(60, 7200, 60)}, step=60)
+        self.assertEqual((self._rules(), len(self._opens())), ([COMMON], 1))
+
+    def test_an_abandoned_wait_does_not_shorten_the_next_one(self) -> None:
+        for t in range(0, 50, 10):
+            self._at(t, (A, "dns_fail"))
+        for t in range(50, 100, 10):
+            self._at(t, (A, "dns_fail"), (B, "dns_fail"))
+        self.assertIn(_single(B), self.engine.platform_events._waiting)
+        self._at(100, (B, "ok"))
+        self.assertNotIn(_single(B), self.engine.platform_events._waiting)
+
+    def test_disabling_the_check_is_not_a_recovery(self) -> None:
+        self._use(*WEB, P1, P2, self.P3)
+        for t in range(0, 60, 10):
+            self._at(t, (A, "dns_fail"))
+        self.assertEqual((self._rules(), len(self._opens())), ([_single(A)], 1))
+        self._use(B, C, P1, P2, self.P3)
+        self._run(120)
+        self.assertEqual((self._rules(), self._closes()), ([], []))
+        self.assertIn("已停用或移除", self.db.list_platform_events()[0]["note"])
+
+    def test_title_follows_a_change_of_the_error(self) -> None:
+        self._use(*WEB, P1, P2, self.P3)
+        for t in range(0, 60, 10):
+            self._at(t, (A, "dns_fail"))
+        self._at(60, (A, "permission"))
+        title = self.db.list_platform_events(open_only=True)[0]["title"]
+        self.assertNotIn("域名解析失败", title)
+        self.assertIn(self.engine.platform_events.open_events()[0].title, title)
+        self.assertEqual(len(self._opens()), 1)
+
+
 class DeliveryTests(_Merge):
     def test_undelivered_single_becomes_one_delivered_common(self) -> None:
         self.notifier.fail = True
