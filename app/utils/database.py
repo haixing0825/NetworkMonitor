@@ -269,17 +269,20 @@ class MonitorDatabase:
 
     def close_platform_event(
         self, rule_key: str, closed_at: str, *, title: str | None = None, affected: Any = None,
-        row_id: int | None = None,
+        row_id: int | None = None, note: str | None = None,
     ) -> None:
         """Close the event row ``row_id`` (else the open row(s) of rule_key), optionally recording
-        the final title and affected checks."""
+        the final title and affected checks. With ``note``, detail_json becomes
+        ``{"affected": [...], "note": ...}`` instead of the plain list."""
         sets, params = ["closed_at = ?"], [closed_at]
         if title is not None:
             sets.append("title = ?")
             params.append(title)
-        if affected is not None:
+        if affected is not None or note is not None:
+            names = list(affected or ())
+            detail: Any = {"affected": names, "note": note} if note is not None else names
             sets.append("detail_json = ?")
-            params.append(json.dumps(list(affected), ensure_ascii=False))
+            params.append(json.dumps(detail, ensure_ascii=False))
         connection = self._connect()
         try:
             where, key = ("id = ?", int(row_id)) if row_id is not None else ("rule_key = ?", rule_key)
@@ -323,13 +326,19 @@ class MonitorDatabase:
         events = []
         for row_id, rule_key, title, detail_json, opened_at, closed_at, open_notified in rows:
             try:
-                affected = json.loads(detail_json or "[]")
+                detail = json.loads(detail_json or "[]")
             except ValueError:
-                affected = []
+                detail = []
+            note = None
+            if isinstance(detail, dict):  # {"affected": [...], "note": ...}, written by a silent close
+                note = str(detail["note"]) if detail.get("note") is not None else None
+                detail = detail.get("affected")
+            affected = detail
             events.append({
                 "id": int(row_id), "rule_key": str(rule_key), "title": str(title),
                 "affected": [str(name) for name in affected] if isinstance(affected, list) else [],
                 "opened_at": opened_at, "closed_at": closed_at, "open_notified": bool(open_notified),
+                "note": note,
             })
         return events
 

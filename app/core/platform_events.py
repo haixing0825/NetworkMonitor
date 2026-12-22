@@ -11,6 +11,11 @@ would otherwise go silent. This engine turns such unknowns into platform events:
   enabled checks have been unknown at least twice in a row.
 
 Priority is common > single > global. Check identity is ``MonitorDatabase.target_key``.
+
+One outage must yield one event: the global rule waits (at most WINDOW_SECONDS) while
+a common-cause event can still form among checks not yet heard from, and a global
+event that is open anyway is closed silently once open common-cause events account
+for every current unknown (``superseded_by``; no recovery message).
 """
 from __future__ import annotations
 
@@ -19,7 +24,7 @@ import itertools
 import threading
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from app.core.result_kinds import INTERNAL, KIND_LABELS
@@ -51,6 +56,8 @@ class PlatformEvent:
     event_id: int = field(default=0, compare=False)
     # The platform_events row that records this episode (None until it is stored).
     row_id: int | None = field(default=None, compare=False)
+    # Set on a close: the common-cause rule that took this event over (closed without a message).
+    superseded_by: str | None = field(default=None, compare=False)
 
 
 def _common_title(kind: str, check_type: str, count: int) -> str:
@@ -105,6 +112,9 @@ class PlatformEventEngine:
         self._baselines: dict[str, str] = {}
         self._baselines_known = False
         self._serials = itertools.count(1)
+        # When each check last reported anything, and since when the global rule has been waiting.
+        self._seen: dict[str, float] = {}
+        self._global_waiting_since: float | None = None
 
     def _setting(self, name: str) -> int:
         default, low, high = _SETTING_LIMITS[name]
@@ -118,7 +128,7 @@ class PlatformEventEngine:
         enabled = frozenset(keys)
         with self._lock:
             self._enabled = enabled
-            for state in (self._latest, self._streaks, self._names, self._status):
+            for state in (self._latest, self._streaks, self._names, self._status, self._seen):
                 for key in [key for key in state if key not in enabled]:
                     del state[key]
 
@@ -208,6 +218,7 @@ class PlatformEventEngine:
         with self._lock:
             now = self._clock()
             self._names[key] = name
+            self._seen[key] = now
             self._status[key] = str(result.get("status", ""))
             self._latest[key] = kind
             streak = self._streaks.get(key, 0) + 1 if kind else 0
@@ -225,19 +236,22 @@ class PlatformEventEngine:
 
             closed = [self._open.pop(rule).snapshot() for rule in list(self._open) if self._is_over(self._open[rule])]
             opened: list[PlatformEvent] = []
+            # In priority order; each rule sees the events opened before it. The global rule
+            # also runs on other results: a wait for a common cause can end on any of them.
+            rules: list[Callable[[], _OpenEvent | None]] = [lambda: self._global_due(now)]
             if kind:
-                # In priority order; each rule sees the events opened before it.
-                for rule in (
-                    lambda: self._common_due(kind, check_type),
-                    lambda: self._single_due(key, name, kind, streak),
-                    self._global_due,
-                ):
-                    event = rule()
-                    if event is not None:
-                        event.last_attempt = now
-                        event.serial = next(self._serials)
-                        self._open[event.rule_key] = event
-                        opened.append(event.snapshot())
+                rules[:0] = [lambda: self._common_due(kind, check_type),
+                             lambda: self._single_due(key, name, kind, streak)]
+            for rule in rules:
+                event = rule()
+                if event is not None:
+                    event.last_attempt = now
+                    event.serial = next(self._serials)
+                    self._open[event.rule_key] = event
+                    opened.append(event.snapshot())
+            superseded = self._superseded_global()
+            if superseded is not None:
+                closed.append(superseded)
             if BASELINE_RULE not in self._open and self._baselines_all_down():
                 event = _OpenEvent(
                     BASELINE_RULE, f"全部内网基准点异常：{len(self._baselines)} 个基准点无响应", dict(self._baselines),
@@ -270,17 +284,60 @@ class PlatformEventEngine:
         label = KIND_LABELS.get(kind, (kind, ""))[0]
         return _OpenEvent(rule_key, f"{name} 已连续 {streak} 次无法采集（{label}）", {key: name})
 
-    def _global_due(self) -> _OpenEvent | None:
+    def _global_due(self, now: float) -> _OpenEvent | None:
         enabled = self._enabled or frozenset()
         if GLOBAL_RULE in self._open or not enabled:
             return None
-        if any(rule.startswith("common:") for rule in self._open):
-            return None
         counted = [key for key in enabled if self._streaks.get(key, 0) >= GLOBAL_MIN_STREAK]
-        if len(counted) * 100 < self._setting("unknown_escalate_percent") * len(enabled):
+        if any(rule.startswith("common:") for rule in self._open) or \
+                len(counted) * 100 < self._setting("unknown_escalate_percent") * len(enabled):
+            self._global_waiting_since = None
             return None
+        if self._common_cause_forming(set(counted)):
+            if self._global_waiting_since is None:
+                self._global_waiting_since = now
+            if now - self._global_waiting_since < WINDOW_SECONDS:
+                return None
+        self._global_waiting_since = None
         percent = len(counted) * 100 // len(enabled)
         return _OpenEvent(GLOBAL_RULE, f"{percent}% 的检查项无法采集", {key: self._names[key] for key in counted})
+
+    def _common_cause_forming(self, counted: set[str]) -> bool:
+        """Can a common-cause event still form that would cover some of ``counted``?
+
+        True when a (kind, check type) group in the window that includes a counted
+        check has fewer than ``aggregate_min_checks`` checks, but enough checks of that
+        type have not reported since the group's first record to still reach it.
+        """
+        need = self._setting("aggregate_min_checks")
+        groups: dict[tuple[str, str], tuple[float, set[str]]] = {}
+        for at, kind, check_type, key in self._window:  # oldest first
+            if self._latest.get(key) == kind:
+                groups.setdefault((kind, check_type), (at, set()))[1].add(key)
+        for (kind, check_type), (start, keys) in groups.items():
+            if f"common:{kind}:{check_type}" in self._open or len(keys) >= need or not keys & counted:
+                continue
+            silent = sum(1 for key in self._enabled or () if _check_type_of_key(key) == check_type
+                         and key not in keys and self._seen.get(key, float("-inf")) < start)
+            if len(keys) + silent >= need:
+                return True
+        return False
+
+    def _superseded_global(self) -> PlatformEvent | None:
+        """Close the global event silently once open common-cause events cover every current unknown."""
+        overall = self._open.get(GLOBAL_RULE)
+        commons = [(rule, event) for rule, event in self._open.items() if rule.startswith("common:")]
+        if overall is None or not commons:
+            return None
+        enabled = self._enabled or frozenset()
+        if overall.restored and any(key not in self._latest for key in enabled):
+            return None  # restored: wait until every check has reported again
+        unknown = {key for key in enabled if self._latest.get(key)}
+        covered = set().union(*(set(event.affected) for _, event in commons))
+        if not unknown or not unknown <= covered:
+            return None
+        del self._open[GLOBAL_RULE]
+        return replace(overall.snapshot(), superseded_by=", ".join(sorted(rule for rule, _ in commons)))
 
     def _is_over(self, event: _OpenEvent) -> bool:
         if event.rule_key == BASELINE_RULE:

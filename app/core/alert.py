@@ -249,6 +249,9 @@ class AlertEngine:
 
     def _publish_platform_event(self, action: str, event: PlatformEvent) -> None:
         stamp = datetime.now().isoformat(timespec="seconds")
+        # A global event taken over by a common-cause event closes without a recovery message.
+        note = (f"已并入共因事件 {event.superseded_by}，未单独发送恢复通知"
+                if action == "close" and event.superseded_by else None)
         with self._platform_io_lock:
             if self._state_store is not None:
                 try:
@@ -259,6 +262,7 @@ class AlertEngine:
                     else:
                         self._state_store.close_platform_event(
                             event.rule_key, stamp, title=event.title, affected=event.affected, row_id=event.row_id,
+                            note=note,
                         )
                 except Exception:
                     self.logger.exception("保存平台事件失败：%s", event.title)
@@ -267,6 +271,9 @@ class AlertEngine:
                     "event": "platform_event", "action": action, "rule_key": event.rule_key,
                     "title": event.title, "affected": list(event.affected),
                 })
+        if note is not None:
+            self.logger.info("平台事件关闭：%s（%s）", event.title, note)
+            return
         self.logger.info("平台事件%s：%s", "开启" if action == "open" else "关闭", event.title)
         self._notify_platform_event(action, event, stamp)
 
