@@ -154,25 +154,69 @@ class ConfigOnlyBackupTests(unittest.TestCase):
                 self._assert_config_restored()
                 self.assertEqual(_sha256(self.db), before)
 
-    def test_restore_picker_rule(self):
-        # 1. A backup whose database predates SCHEMA_VERSION wins (it returns to the old version).
-        full = self._crafted("pre-upgrade-4.2.0-20260101-000000",
-                             {"created_at": "2026-01-01T00:00:00", "schema_version": SCHEMA_VERSION - 1,
-                              "config_version": CONFIG_VERSION - 1, "components": ["config", "database"]}, {})
-        config_only = self._crafted("pre-upgrade-4.2.0-20260201-000000",
-                                    {"created_at": "2026-02-01T00:00:00", "schema_version": SCHEMA_VERSION,
-                                     "config_version": CONFIG_VERSION - 1, "components": ["config"]}, {})
-        newest_current = self._crafted("pre-upgrade-4.2.0-20260301-000000",
-                                       {"created_at": "2026-03-01T00:00:00", "schema_version": SCHEMA_VERSION,
-                                        "config_version": CONFIG_VERSION, "components": ["config", "database"]}, {})
-        self.assertEqual(pick_restore_backup(self.root)["path"], full)
-        # 2. Otherwise the newest config-only backup whose config predates CONFIG_VERSION.
-        shutil.rmtree(full)
-        self.assertEqual(pick_restore_backup(self.root)["path"], config_only)
-        # 3. Otherwise the newest backup.
-        shutil.rmtree(config_only)
-        self.assertEqual(pick_restore_backup(self.root)["path"], newest_current)
+    def test_restore_picker_takes_the_newest_backup_that_rolls_something_back(self):
+        def crafted(stamp: str, schema, config, components) -> Path:
+            return self._crafted(f"pre-upgrade-4.2.0-{stamp}", {
+                "created_at": f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}T00:00:00", "schema_version": schema,
+                "config_version": config, "components": components}, {})
 
+        full = crafted("20260101-000000", SCHEMA_VERSION - 1, CONFIG_VERSION - 1, ["config", "database"])
+        config_only = crafted("20260201-000000", SCHEMA_VERSION, CONFIG_VERSION - 1, ["config"])
+        current = crafted("20260301-000000", SCHEMA_VERSION, CONFIG_VERSION, ["config", "database"])
+        # The newest backup rolls nothing back; the newest one that does is the config-only one.
+        self.assertEqual(pick_restore_backup(self.root)["path"], config_only)
+        shutil.rmtree(config_only)
+        self.assertEqual(pick_restore_backup(self.root)["path"], full)
+        shutil.rmtree(full)
+        self.assertEqual(pick_restore_backup(self.root)["path"], current)  # nothing rolls back: the newest
+
+    def _v41_rewrites_config(self) -> bytes:
+        """v4.1.1 ran in between and saved settings.json in its own (older) format."""
+        body = json.dumps({"config_version": CONFIG_VERSION - 1, "k": "4.1.1 写的"}).encode("utf-8")
+        (self.root / "config" / "settings.json").write_bytes(body)
+        return body
+
+    def _restore_default(self) -> str:
+        with mock.patch("app.utils.upgrade_guard.report_restore") as report:
+            self.assertEqual(run_restore_command(self.root, None), 0)
+        return report.call_args.args[0]
+
+    def test_full_backup_then_newer_config_only_backup_keeps_the_live_database(self):
+        create_v3_database(self.db, history_rows=20)
+        full = ensure_upgrade_safe(self.root)  # upgrade to 4.2: config + database backed up
+        self._write_new_data()
+        settings_by_v41 = self._v41_rewrites_config()
+        config_only = ensure_upgrade_safe(self.root)  # 4.2 again: only the config is older
+        self.assertNotEqual(config_only, full)
+        self.assertEqual(_manifest(config_only)["components"], ["config"])
+        self._write_new_data()
+        live_db = _sha256(self.db)
+
+        text = self._restore_default()
+        self.assertEqual(_sha256(self.db), live_db)  # months of data are not replaced by the old backup
+        self.assertEqual((self.root / "config" / "settings.json").read_bytes(), settings_by_v41)
+        self.assertIn(f"已恢复升级前的配置（{config_only}），数据库保持不变。", text)
+        self.assertIn(str(full), text)
+        self.assertIn(f'--restore-pre-upgrade "{full}"', text)
+
+    def test_config_only_backup_then_newer_full_backup_restores_the_full_one(self):
+        self._current_db()
+        config_only = ensure_upgrade_safe(self.root)
+        self.assertEqual(_manifest(config_only)["components"], ["config"])
+        for suffix in ("", "-wal", "-shm"):
+            self.db.with_name(self.db.name + suffix).unlink(missing_ok=True)
+        create_v3_database(self.db, history_rows=20)  # an older database is put back in place
+        old_db = _sha256(self.db)
+        settings_by_v41 = self._v41_rewrites_config()
+        full = ensure_upgrade_safe(self.root)
+        self.assertEqual(_manifest(full)["components"], ["config", "database"])
+        self.assertEqual(pick_restore_backup(self.root)["path"], full)
+
+        text = self._restore_default()
+        self.assertEqual(_sha256(self.db), old_db)
+        self.assertEqual((self.root / "config" / "settings.json").read_bytes(), settings_by_v41)
+        self.assertIn(f"已恢复到升级前的数据（{full}）", text)
+        self.assertNotIn("--restore-pre-upgrade", text)
 
 if __name__ == "__main__":
     unittest.main()

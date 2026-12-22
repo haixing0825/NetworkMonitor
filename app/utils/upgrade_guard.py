@@ -883,25 +883,44 @@ def restore_backup(root: Path, backup_dir: Path) -> None:
         ) from exc
 
 
+def _older(value: object, current: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value < current
+
+
+def _rolls_back(item: dict) -> bool:
+    """Restoring this backup would take the database or the config back to an older version."""
+    return _older(item.get("schema_version"), SCHEMA_VERSION) or _older(item.get("config_version"), CONFIG_VERSION)
+
+
+def _holds_database(item: dict) -> bool:
+    components = backup_components(item)
+    files = item.get("files")
+    return COMPONENT_DATABASE in components if components is not None else \
+        isinstance(files, dict) and "monitor.db" in files
+
+
 def pick_restore_backup(root: Path) -> dict | None:
     """The backup ``--restore-pre-upgrade`` uses by default, as a manifest item.
 
-    In order: the newest backup whose database predates SCHEMA_VERSION (it returns to
-    the previous version); else the newest config-only backup whose config predates
-    CONFIG_VERSION (its schema_version is null or current: the database was not part of
-    that upgrade); else the newest one. The health page names the same backup.
+    The newest backup (by created_at, then name) among those that would roll something
+    back: an older database schema or an older config version. Taking an older full
+    backup over a newer config-only one would replace the live database with much older
+    data, so the newest always wins; ``older_full_backup`` names the full one for the
+    user. With no such backup, the newest one. The health page names the same backup.
     """
-    def older(value: object, current: int) -> bool:
-        return isinstance(value, int) and not isinstance(value, bool) and value < current
+    backups = list_verified_backups(root)  # newest first
+    return next((item for item in backups if _rolls_back(item)), backups[0] if backups else None)
 
+
+def older_full_backup(root: Path, chosen: Path) -> Path | None:
+    """The newest backup older than ``chosen`` that holds a database and rolls it back, or None."""
     backups = list_verified_backups(root)
-    for item in backups:
-        if older(item.get("schema_version"), SCHEMA_VERSION):
-            return item
-    for item in backups:
-        if is_config_only(item) and older(item.get("config_version"), CONFIG_VERSION):
-            return item
-    return backups[0] if backups else None
+    names = [item["path"].resolve() for item in backups]
+    if Path(chosen).resolve() not in names:
+        return None
+    later = backups[names.index(Path(chosen).resolve()) + 1:]
+    return next((item["path"] for item in later
+                 if _holds_database(item) and _older(item.get("schema_version"), SCHEMA_VERSION)), None)
 
 
 def _pick_backup(root: Path, directory: str | None) -> Path | None:
@@ -949,8 +968,14 @@ def run_restore_command(root: Path, directory: str | None) -> int:
         report_restore(f"{exc.reason}\n{exc.hint}", error=True)
         return 3
     if config_only:
-        report_restore(f"已恢复升级前的配置（{backup}），数据库保持不变。\n"
-                       "若直接启动当前版本，会重新执行配置升级。", error=False)
+        message = (f"已恢复升级前的配置（{backup}），数据库保持不变。\n"
+                   "若直接启动当前版本，会重新执行配置升级。")
+        full = older_full_backup(root, backup)
+        if full is not None:
+            message += (f"\n另有一份更早的、包含数据库的升级前备份：{full}\n"
+                        "如需把数据库也恢复到那次升级之前（之后写入的数据会丢失），请完全退出网哨后以 "
+                        f"--restore-pre-upgrade \"{full}\" 参数运行网哨。")
+        report_restore(message, error=False)
         return 0
     report_restore(f"已恢复到升级前的数据（{backup}）。\n"
                    f"请安装 v{previous} 后再启动；若直接启动当前版本，会重新执行升级。", error=False)
