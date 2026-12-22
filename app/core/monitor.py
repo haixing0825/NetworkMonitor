@@ -142,6 +142,7 @@ class MonitorEngine:
         self._platform_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="platform-tick")
         self._platform_tick_running = threading.Lock()
         self._next_platform_tick: float = 0.0
+        self._platform_send_requested = False
         # Held while a scheduled config backup runs (single-flight).
         self._backup_running = threading.Lock()
 
@@ -164,6 +165,7 @@ class MonitorEngine:
             self._wake_event.set()
             self._thread = threading.Thread(target=self._run, args=(stop_event,), name="monitor-scheduler", daemon=True)
             self._thread.start()
+        self._call_alert_engine("set_platform_dispatch", self._request_platform_send)
         self.logger.info("监控引擎已启动")
         return True
 
@@ -180,8 +182,22 @@ class MonitorEngine:
     def shutdown(self) -> None:
         """Stop scheduling and cancel queued checks during application exit."""
         self.stop()
+        self._call_alert_engine("stop_platform_events")
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._platform_executor.shutdown(wait=False, cancel_futures=True)
+
+    def _call_alert_engine(self, name: str, *args: Any) -> None:
+        method = getattr(self.alert_engine, name, None)
+        if callable(method):
+            method(*args)
+
+    def _request_platform_send(self) -> bool:
+        """Have the platform worker send what is due now; False when no scheduler runs."""
+        if not self.is_running:
+            return False
+        self._platform_send_requested = True
+        self._wake_event.set()
+        return True
 
     def pause(self, now: datetime | None = None) -> None:
         """Stop dispatching checks and scheduled backups; the scheduler loop keeps running."""
@@ -195,6 +211,7 @@ class MonitorEngine:
             # Keep only the recent periods the daily report can still mention.
             cutoff = stamp - timedelta(days=2)
             self._pause_periods = [p for p in self._pause_periods if p[1] is None or p[1] >= cutoff]
+        self._call_alert_engine("restart_platform_wait")
         self.logger.info("监控已暂停（%s 起）", stamp.strftime("%Y-%m-%d %H:%M"))
 
     def resume(self, now: datetime | None = None) -> None:
@@ -208,6 +225,8 @@ class MonitorEngine:
             if self._pause_periods and self._pause_periods[-1][1] is None:
                 self._pause_periods[-1][1] = stamp
             self._next_run.clear()
+        # Results of checks begun before the pause, and all earlier ones, say nothing about now.
+        self._call_alert_engine("restart_platform_wait")
         self._wake_event.set()
         self.logger.info("监控已恢复（%s）", stamp.strftime("%Y-%m-%d %H:%M"))
 
@@ -419,9 +438,7 @@ class MonitorEngine:
             if detect_sleep_resume(last_wall, curr_wall):
                 resume_grace_until = now + WAKE_GRACE_SECONDS
                 self.logger.info("检测到系统休眠唤醒，延迟 %.0f 秒恢复检测以等待网卡就绪", WAKE_GRACE_SECONDS)
-                restart_wait = getattr(self.alert_engine, "restart_platform_wait", None)
-                if callable(restart_wait):
-                    restart_wait()  # hours asleep are not hours of waiting for other checks
+                self._call_alert_engine("restart_platform_wait")  # hours asleep are no hours of waiting
             last_wall = curr_wall
 
             if now >= self._next_cleanup:
@@ -452,13 +469,16 @@ class MonitorEngine:
             self._wake_event.clear()
 
     def _tick_platform_if_due(self, now: float) -> None:
-        """Hand the timed platform event check to its worker; skipped while the last one still runs."""
+        """Hand the timed platform event check to its worker, also when there is something to send;
+        skipped while the last one still runs."""
         tick = getattr(self.alert_engine, "tick_platform_events", None)
-        if now < self._next_platform_tick or not callable(tick):
+        if not callable(tick) or (now < self._next_platform_tick and not self._platform_send_requested):
             return
-        self._next_platform_tick = now + PLATFORM_TICK_SECONDS
+        if now >= self._next_platform_tick:
+            self._next_platform_tick = now + PLATFORM_TICK_SECONDS
         if not self._platform_tick_running.acquire(blocking=False):
             return
+        self._platform_send_requested = False
         try:
             self._platform_executor.submit(self._run_platform_tick, tick, not self._paused)
         except RuntimeError:  # shutting down
@@ -670,12 +690,19 @@ class MonitorEngine:
             return False
         return True
 
+    def _just_woken(self) -> bool:
+        """The computer slept during this check and the scheduler has not noticed yet."""
+        heartbeat = self._heartbeat
+        return heartbeat is not None and detect_sleep_resume(heartbeat, self.clock())
+
     def _check_target(self, task_target: dict[str, Any], stop_event: threading.Event | None) -> None:
         """Execute one network check; internal persistence failures never change it to down."""
         target = task_target.copy()
         inspection_run_id = str(target.pop(INSPECTION_RUN_KEY, "") or "") or None
         if stop_event and stop_event.is_set():
             return
+        read_epoch = getattr(self.alert_engine, "platform_epoch", None)
+        epoch = read_epoch() if callable(read_epoch) else None
 
         try:
             check_type = str(target.get("check_type", "")).lower()
@@ -739,7 +766,10 @@ class MonitorEngine:
         self.event_queue.put(event)
 
         try:
-            self.alert_engine.process(target, result)
+            if isinstance(epoch, int):
+                self.alert_engine.process(target, result, epoch=-1 if self._just_woken() else epoch)
+            else:
+                self.alert_engine.process(target, result)
         except Exception:
             self.logger.exception("处理目标告警状态失败：%s", target.get("name", "未知"))
 

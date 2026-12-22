@@ -296,6 +296,27 @@ class MonitorDatabase:
         finally:
             connection.close()
 
+    def undelivered_platform_recoveries(self, since: str, limit: int = 200) -> list[dict[str, Any]]:
+        """Closed events whose recovery still has to be sent, newest first: closed after ``since``
+        and not opened again. Same fields as ``list_platform_events(open_only=True)``."""
+        return self._platform_event_rows(
+            "WHERE closed_at >= ? AND detail_json LIKE '%\"recovery_pending\": true%' AND NOT EXISTS "
+            "(SELECT 1 FROM platform_events later WHERE later.rule_key = platform_events.rule_key "
+            "AND later.id > platform_events.id)", (since,), limit, with_state=True)
+
+    def settle_platform_recovery(self, row_id: int) -> None:
+        """The recovery of this event was delivered or is no longer worth sending."""
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT detail_json FROM platform_events WHERE id = ?", (int(row_id),)).fetchone()
+            detail = json.loads(row[0]) if row else None
+            if isinstance(detail, dict) and detail.pop("recovery_pending", None):
+                connection.execute("UPDATE platform_events SET detail_json = ? WHERE id = ?",
+                                   (json.dumps(detail, ensure_ascii=False), int(row_id)))
+                connection.commit()
+        finally:
+            connection.close()
+
     def close_platform_event(
         self, rule_key: str, closed_at: str, *, title: str | None = None, affected: Any = None,
         row_id: int | None = None, note: str | None = None, detail: dict[str, Any] | None = None,
@@ -347,12 +368,17 @@ class MonitorDatabase:
         """Newest first; ``affected`` is the list of check names stored with the event.
         With ``open_only`` each row also has ``state``: what else was stored for a restart."""
         where = "WHERE closed_at IS NULL" if open_only else "WHERE closed_at IS NOT NULL" if closed_only else ""
+        return self._platform_event_rows(where, (), limit, with_state=open_only)
+
+    def _platform_event_rows(
+        self, where: str, params: tuple[Any, ...], limit: int, *, with_state: bool,
+    ) -> list[dict[str, Any]]:
         connection = self._connect()
         try:
             rows = connection.execute(
                 f"SELECT id, rule_key, title, detail_json, opened_at, closed_at, open_notified FROM platform_events {where} "
                 "ORDER BY id DESC LIMIT ?",
-                (max(1, int(limit)),),
+                (*params, max(1, int(limit))),
             ).fetchall()
         finally:
             connection.close()
@@ -371,7 +397,7 @@ class MonitorDatabase:
                 "opened_at": opened_at, "closed_at": closed_at, "open_notified": bool(open_notified),
                 "note": str(extra["note"]) if extra.get("note") is not None else None,
                 "merged_from": [str(rule) for rule in merged] if isinstance(merged, list) else [],
-                **({"state": extra} if open_only else {}),
+                **({"state": extra} if with_state else {}),
             })
         return events
 

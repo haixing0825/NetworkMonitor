@@ -102,12 +102,12 @@ class PersistedDeliveryTests(unittest.TestCase):
         notifier.fail = True
         self._cycle(engine, "dns_fail")  # episode 1 opens, undelivered
         clock.advance(60)
-        stale = engine.platform_events.due_notifications()  # a retry starts for episode 1 ...
-        self.assertEqual(len(stale), 1)
+        stale = [engine.platform_events.claim_notice()]  # a retry starts for episode 1 ...
+        self.assertEqual(stale[0].action, "open")
         self._cycle(engine, "ok")  # ... episode 1 closes and episode 2 opens meanwhile
         self._cycle(engine, "dns_fail")
         notifier.fail = False
-        engine._notify_platform_event("open", stale[0], "2026-12-22T10:00:00")  # the old retry succeeds late
+        engine._notify_platform_event("open", stale[0].event, "2026-12-22T10:00:00")  # the old retry succeeds late
         reopened = engine.platform_events.open_events()
         self.assertEqual(len(reopened), 1)
         self.assertFalse(reopened[0].open_notified)  # episode 2 was never delivered
