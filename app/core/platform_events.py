@@ -399,8 +399,7 @@ class PlatformEventEngine:
                 keys = self._keys_of(event)
                 failing = {key: name for key, name in keys.items() if self._latest.get(key)}
                 now_known = {name for key, name in keys.items() if key in self._latest}
-                unseen = {key: name for key, name in keys.items()
-                          if key not in self._latest and (self._enabled is None or key in self._enabled)}
+                unseen = {key: name for key, name in keys.items() if self._is_unseen(key)}
                 failing.update({key: name for key, name in unseen.items() if self._named_by_an_open_event(key, name)})
                 event = replace(event, remaining=tuple(sorted({*event.remaining} - now_known | {*failing.values()})),
                                 unseen=tuple(sorted(unseen[key] for key in unseen.keys() - failing.keys())))
@@ -486,9 +485,15 @@ class PlatformEventEngine:
             failing = [key for key in failing if not event.causes or self._cause(key) in event.causes]
         if event.rule_key in self._open or any(self._covered(key) for key in failing):
             return "reported"
-        waiting = self._clock() < recovery.unseen_until and any(
-            key not in self._latest and (self._enabled is None or key in self._enabled) for key in event.keys)
-        return "failing" if failing or waiting else "clear"
+        if self._clock() < recovery.unseen_until and any(
+                self._is_unseen(key) and not self._named_by_an_open_event(key, name)
+                for key, name in self._keys_of(event).items()):
+            return "unseen"
+        return "failing" if failing else "clear"
+
+    def _is_unseen(self, key: str) -> bool:
+        """The check is monitored, but has not reported since the app started."""
+        return key not in self._latest and (self._enabled is None or key in self._enabled)
 
     def _is_sending(self, event: _OpenEvent) -> bool:
         return bool(event.answers_for) or self._notices.is_sending(event.serial)
@@ -687,6 +692,7 @@ class PlatformEventEngine:
             if not gone.dropped:
                 self._notices.add_recovery(Recovery(
                     gone, self._stamp(), now, now + RECOVERY_KEEP_SECONDS, heard=event.notified,
+                    unseen_until=now + RECOVERY_CONFIRM_SECONDS,
                     waits_for={i for i in (event.serial, *event.answers_for) if self._notices.is_sending(i)}))
         opened: list[PlatformEvent] = []
 

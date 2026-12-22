@@ -91,7 +91,7 @@ class Recovery:
     heard: bool
     waits_for: set[int] = field(default_factory=set)  # openings of this event still being sent
     attempts: int = 0
-    # After a restart: how long to wait for its checks to report before believing it.
+    # How long to wait for checks that have not reported since a restart.
     unseen_until: float = float("-inf")
 
     @property
@@ -157,16 +157,17 @@ class NoticeQueue:
         return gone
 
     def next_recovery(self, now: float, *, fresh_only: bool, state: Callable[[Recovery], str]) -> Recovery | None:
-        """The next one to send. ``state`` tells what became of its checks: "clear", "failing"
-        (wait and see) or "reported" (an open event speaks for them)."""
+        """The next one to send. ``state`` tells what became of its checks: "clear", "unseen"
+        (since a restart some have not reported yet; everything waits for that), "failing"
+        (a retry waits) or "reported" (an open event speaks for them)."""
         due: Recovery | None = None
         lanes = {rule for rule, _ in self._sending.values()}
         for recovery in self._recoveries:
             if recovery.rule_key in lanes:
                 continue
             lanes.add(recovery.rule_key)  # the older one of a rule goes first
-            if recovery.waits_for or now < recovery.due_at or (recovery.attempts and (
-                    fresh_only or state(recovery) != "clear")):
+            if recovery.waits_for or now < recovery.due_at or (recovery.attempts and fresh_only) \
+                    or state(recovery) not in (("clear",) if recovery.attempts else ("clear", "failing", "reported")):
                 continue
             if due is None or (recovery.attempts > 0, recovery.due_at) < (due.attempts > 0, due.due_at):
                 due = recovery

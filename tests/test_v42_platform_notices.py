@@ -785,11 +785,13 @@ class ToldTests(_Notices):
                 self._use(*self.targets, unknown_escalate_cycles=5 if reported else 60)
                 self._do("ok", A, B)
                 self._run(230)
+                self.assertEqual(len(self.channel.arrived), int(reported))  # else it waits for C, for a while
+                self._run(900)
                 text, = self.channel.arrived
                 self.assertIn(f"> **{'仍无法采集' if reported else '重启后尚无检测结果'}**：C\n", text)
                 self.assertEqual(self._told(), ["C"])
                 self._do("ok", C)
-                self._run(400)
+                self._run(1000)
                 self.assertEqual((self._recovered()[-1], self._told()), (["C"], []))
 
     def test_baseline_that_cannot_be_collected_as_the_others_return(self) -> None:
