@@ -20,6 +20,8 @@ One fault, one open notification. The same strategy serves all three rules:
   overtaken, waits at most WINDOW_SECONDS while a common cause can still form
   (``_hold``). This applies to the global rule and to a further single check of a fault
   already reported for another one. The first single check of a fault never waits.
+* What the operator was told and what an event covers are two things: checks an event leaves
+  behind when it is merged or taken over are reported from ``Told`` (platform_notices).
 * Merging: when a common cause forms, the open events that are the same fault become
   part of it (``_merge``): closed without a message, while the common event keeps their
   first occurrence, their names and the state of their notification - delivered means
@@ -60,9 +62,11 @@ from app.core.platform_notices import (
     NOTIFY_RETRY_SECONDS,
     RECOVERY_CONFIRM_SECONDS,
     RECOVERY_KEEP_SECONDS,
+    REST_RULE,
     Notice,
     NoticeQueue,
     Recovery,
+    Told,
 )
 from app.core.result_kinds import INTERNAL, KIND_LABELS
 from app.utils.database import MonitorDatabase
@@ -115,9 +119,6 @@ class PlatformEvent:
     recovering: Mapping[str, float] = field(default_factory=dict, compare=False)
     # Affected names whose check key is unknown (from a row without keys).
     unkeyed: tuple[str, ...] = field(default=(), compare=False)
-    # Checks the operator was told about by earlier events that this one took over, and whose
-    # recovery they still wait for (names; they may be working by now).
-    owes: tuple[str, ...] = field(default=(), compare=False)
     # Set on a close: nothing recovered, its checks are no longer monitored.
     dropped: bool = field(default=False, compare=False)
     # Set on a close: affected checks that still cannot be collected (for another reason, or too few).
@@ -153,10 +154,6 @@ class _OpenEvent:
     merged_ids: tuple[int, ...] = ()
     # Episodes merged into this one whose notification may still be on its way.
     answers_for: frozenset[int] = frozenset()
-    # Names from earlier events that this one took over (same rule or merged), of whose end the
-    # operator was not told; and those of events whose opening is still on its way.
-    owes: frozenset[str] = frozenset()
-    follows: dict[int, frozenset[str]] = field(default_factory=dict)
     # Affected checks that have worked again for a while or are no longer monitored: not covered.
     left: set[str] = field(default_factory=set)
     recovering: dict[str, _Clear] = field(default_factory=dict)
@@ -190,17 +187,8 @@ class _OpenEvent:
             return cause is not None
         return self.rule_key == f"common:{cause[0]}:{cause[1]}"
 
-    def owe(self, names: Iterable[str]) -> None:
-        self.owes |= frozenset(names)
-        self.changed, self.stored_at = True, float("-inf")  # stored at once
-
     def names(self) -> frozenset[str]:
         return self.restored_names | self.former_names | frozenset(self.affected.values())
-
-    def debts(self, sending: Callable[[int], bool]) -> tuple[frozenset[str], dict[int, frozenset[str]]]:
-        """``owes`` and ``follows`` of an event that takes this one over."""
-        follows = {i: self.names() for i in (self.serial, *self.answers_for) if sending(i)}
-        return self.owes | (self.names() if self.notified else frozenset()), {**self.follows, **follows}
 
     def leave(self, key: str, name: str) -> None:
         self.recovering.pop(key, None)
@@ -221,7 +209,7 @@ class _OpenEvent:
                              keys={key: name for key, name in self.affected.items() if key not in self.left},
                              left={key: self.affected[key] for key in self.left},
                              recovering={key: clear.seconds() for key, clear in self.recovering.items()},
-                             unkeyed=tuple(sorted(self.restored_names)), owes=tuple(sorted(self.owes.union(*self.follows.values()))),
+                             unkeyed=tuple(sorted(self.restored_names)),
                              causes=tuple(sorted(self.causes or ())),
                              age_seconds=max(0.0, now - self.onset), remaining=remaining)
 
@@ -247,6 +235,9 @@ class PlatformEventEngine:
         self._clock = clock
         self._stamp = stamp
         self._notices = NoticeQueue()
+        self._told = Told()
+        self._claimed: dict[int, Any] = {}  # what a notice being sent says about its checks
+        self._rest_asked, self._rest_due_at = False, float("-inf")
         self._settled: list[PlatformEvent] = []  # closed events whose recovery is not sent any more
         self._stopped = False
         self._lock = threading.Lock()
@@ -297,6 +288,7 @@ class PlatformEventEngine:
                 for key in [key for key in state if key not in enabled]:
                     del state[key]
             self._fresh &= enabled
+            self._told.keep_only(enabled)
             for event in self._shared_events():
                 for key in [key for key in event.affected if key not in enabled and key not in event.left]:
                     event.leave(key, event.affected[key])
@@ -306,6 +298,20 @@ class PlatformEventEngine:
         with self._lock:
             self._baselines = dict(baselines)
             self._baselines_known = True
+
+    def restore_told(self, checks: Mapping[str, str]) -> None:
+        """Adopt what ``take_told`` gave before the restart."""
+        with self._lock:
+            self._told.add(checks)
+            self._told.changed = False
+
+    def take_told(self) -> dict[str, str] | None:
+        """The checks the operator believes to be broken (key -> name), if that has changed."""
+        with self._lock:
+            if not self._told.changed:
+                return None
+            self._told.changed = False
+            return {key: entry.name for key, entry in self._told.entries.items()}
 
     def restore(self, events: Iterable[PlatformEvent]) -> None:
         """Adopt events still open in the database so the same rule is not reopened.
@@ -324,7 +330,7 @@ class PlatformEventEngine:
                 names = frozenset(event.unkeyed if known else event.affected)
                 members = {**event.keys, **event.left}
                 self._open[event.rule_key] = _OpenEvent(
-                    event.rule_key, event.title, members, causes=self._stored_causes(event), owes=frozenset(event.owes),
+                    event.rule_key, event.title, members, causes=self._stored_causes(event),
                     left=set(event.left), recovering={
                         key: _Clear(earlier=seconds) for key, seconds in event.recovering.items() if key in event.keys},
                     aged=event.age_seconds > WINDOW_SECONDS,
@@ -343,9 +349,9 @@ class PlatformEventEngine:
                 self._settled.append(older.event)
             self._notices.add_recovery(Recovery(
                 replace(event, event_id=serial), stamp, now + NOTIFY_RETRY_SECONDS,
-                now + RECOVERY_KEEP_SECONDS - age_seconds, heard=True, told=event.open_notified, attempts=1,
+                now + RECOVERY_KEEP_SECONDS - age_seconds, heard=True, attempts=1,
                 unseen_until=now + RECOVERY_CONFIRM_SECONDS))
-            self._drop_recoveries(now)  # open again: that event takes it over
+            self._drop_recoveries(now)  # open again: that event speaks for it
             return serial
 
     @staticmethod
@@ -357,10 +363,9 @@ class PlatformEventEngine:
 
     def _drop_recoveries(self, now: float) -> None:
         for recovery in self._notices.drop_stale(now, self._recovery_state):
-            successor = self._successor(recovery)
-            if recovery.heard and successor is not None:
-                successor.owe((*recovery.event.affected, *recovery.event.owes))
             self._settled.append(recovery.event)
+            if now >= recovery.expires_at:
+                self._told.take_out(self._entries_of(recovery.event))
 
     def take_settled(self) -> list[PlatformEvent]:
         """Closed events whose recovery was dropped since the last call."""
@@ -386,11 +391,56 @@ class PlatformEventEngine:
             now = self._clock()
             if isinstance(found, Recovery):
                 event, retry = found.event, found.attempts > 0
+                reported = self._entries_of(event)
+                found.heard |= bool(reported)
+                failing = {key: name for key, name in self._keys_of(event).items() if self._latest.get(key)}
+                if len(failing) < len(self._keys_of(event)):  # else it is news for another event
+                    event = replace(event, remaining=tuple(sorted({*event.remaining, *failing.values()})))
                 self._notices.start(event.event_id, event.rule_key, now)
-                return Notice("close", replace(event, open_notified=found.told, in_flight=False), found.stamp, retry)
+                self._claimed[event.event_id] = {
+                    key: entry for key, entry in reported.items() if entry.name not in event.remaining}
+                return Notice("close", replace(event, open_notified=found.heard, in_flight=False), found.stamp, retry)
             self._notices.start(found.serial, found.rule_key, now)
             retry, found.attempted = found.attempted, True
+            self._claimed[found.serial] = dict(found.affected) if found.rule_key != BASELINE_RULE else {}
             return Notice("open", self._snapshot(found, now), retry=retry)
+
+    @staticmethod
+    def _keys_of(event: PlatformEvent) -> dict[str, str]:
+        return {**event.left, **event.keys}
+
+    def _entries_of(self, event: PlatformEvent) -> dict[str, Any]:
+        """What the operator was told about the checks of a closed event."""
+        if event.rule_key == BASELINE_RULE:
+            return {}
+        keys = self._keys_of(event)
+        names = set(event.affected) - set(keys.values())  # from a row without their keys
+        return {key: entry for key, entry in self._told.entries.items() if key in keys or entry.name in names}
+
+    def _rest(self, now: float) -> Recovery | None:
+        """The recovery of checks that work, were reported as broken, and that nothing else will report."""
+        if now < self._rest_due_at or self._notices.is_sending_rule(REST_RULE):
+            return None
+        waiting = [recovery.event for recovery in self._notices.recoveries()]
+        spoken_for = {key for event in waiting for key in self._entries_of(event)}
+        rest: dict[str, str] = {}
+        for key, entry in list(self._told.entries.items()):
+            if key not in self._fresh or self._latest.get(key) is not None or key in spoken_for or any(
+                    key in event.affected or entry.name in event.restored_names | event.former_names
+                    for rule, event in self._open.items() if rule != BASELINE_RULE):
+                entry.unreported_since = None
+                continue
+            if entry.unreported_since is None:
+                entry.unreported_since = now
+            if now - entry.unreported_since >= RECOVERY_KEEP_SECONDS:
+                self._told.take_out({key: entry})
+            else:
+                rest[key] = entry.name
+        if not rest:
+            return None
+        event = PlatformEvent(REST_RULE, f"此前报告的 {len(rest)} 个检查项已恢复采集", tuple(sorted(rest.values())),
+                              event_id=next(self._serials), keys=rest)
+        return Recovery(event, self._stamp(), now, now + RECOVERY_KEEP_SECONDS, heard=True)
 
     def notice_due(self, *, fresh_only: bool = False) -> bool:
         with self._lock:
@@ -409,29 +459,23 @@ class PlatformEventEngine:
                 continue
             best = event
         recovery = self._notices.next_recovery(now, fresh_only=fresh_only, state=self._recovery_state)
+        if best is None and recovery is None and self._rest_asked:
+            recovery = self._rest(now)
+            self._rest_asked = recovery is not None
         if best is None or (recovery is not None
                             and (recovery.attempts > 0, recovery.due_at) <= (best.attempted, best.due_at)):
             return recovery
         return best
 
     def _recovery_state(self, recovery: Recovery) -> str:
-        if self._successor(recovery) is not None:
+        event = recovery.event
+        failing = [key for key in event.keys
+                   if (cause := self._cause(key)) is not None and (not event.causes or cause in event.causes)]
+        if event.rule_key in self._open or any(self._covered(key) for key in failing):
             return "reported"
-        if self._failing_again(recovery):
-            return "failing"
         waiting = self._clock() < recovery.unseen_until and any(
-            key not in self._latest and (self._enabled is None or key in self._enabled) for key in recovery.event.keys)
-        return "failing" if waiting else "clear"
-
-    def _failing_again(self, recovery: Recovery) -> list[str]:
-        causes = recovery.event.causes
-        return [key for key in recovery.event.keys
-                if (cause := self._cause(key)) is not None and (not causes or cause in causes)]
-
-    def _successor(self, recovery: Recovery) -> _OpenEvent | None:
-        """The open event that now stands for what this recovery was about."""
-        return self._open.get(recovery.rule_key) or next(
-            (event for key in self._failing_again(recovery) if (event := self._covering(key)) is not None), None)
+            key not in self._latest and (self._enabled is None or key in self._enabled) for key in event.keys)
+        return "failing" if failing or waiting else "clear"
 
     def _is_sending(self, event: _OpenEvent) -> bool:
         return bool(event.answers_for) or self._notices.is_sending(event.serial)
@@ -447,14 +491,17 @@ class PlatformEventEngine:
         never changes a newer episode of the same rule.
         """
         with self._lock:
+            said = self._claimed.pop(event_id, {})
             if action == "close":
+                if delivered:
+                    self._told.take_out(said)
+                if self._notices.is_sending_rule(REST_RULE, event_id):
+                    self._rest_due_at = float("-inf") if delivered else self._clock() + NOTIFY_RETRY_SECONDS
                 again = self._notices.recovery_done(event_id, delivered)
                 return event_id if again else None
+            if delivered:
+                self._told.add(said)
             claimed_at = self._notices.finish(event_id, delivered)
-            for event in self._open.values():
-                if event_id in event.follows:
-                    names = event.follows.pop(event_id)
-                    event.owe(names if delivered else ())
             found = self._find(event_id)
             if found is None:
                 return None
@@ -522,6 +569,7 @@ class PlatformEventEngine:
         with self._lock:
             now = self._clock()
             self._forget_old_records(now)
+            self._rest_asked = bool(self._told.entries)
             return self._judge(now, None)
 
     def _forget_old_records(self, now: float) -> None:
@@ -624,11 +672,9 @@ class PlatformEventEngine:
             gone = replace(self._snapshot(event, now, self._remaining(event)), dropped=self._dropped(event))
             closed.append(gone)
             if not gone.dropped:
-                own = frozenset((event.serial, *event.answers_for))
                 self._notices.add_recovery(Recovery(
-                    gone, self._stamp(), now, now + RECOVERY_KEEP_SECONDS, heard=event.notified or bool(event.owes),
-                    told=event.notified, own=own,
-                    waits_for={i for i in own | event.follows.keys() if self._notices.is_sending(i)}))
+                    gone, self._stamp(), now, now + RECOVERY_KEEP_SECONDS, heard=event.notified,
+                    waits_for={i for i in (event.serial, *event.answers_for) if self._notices.is_sending(i)}))
         opened: list[PlatformEvent] = []
 
         def add(event: _OpenEvent | None) -> None:
@@ -664,18 +710,12 @@ class PlatformEventEngine:
 
     def _covered(self, key: str) -> bool:
         """An open event already stands for what is wrong with this check now."""
-        return self._covering(key) is not None
-
-    def _covering(self, key: str) -> _OpenEvent | None:
         cause = self._cause(key)
         if cause is None:
-            return None
-        for rule in (f"unknown:{key}", f"common:{cause[0]}:{cause[1]}", GLOBAL_RULE):
-            event = self._open.get(rule)
-            if event is not None and (rule.startswith("unknown:") and rule != GLOBAL_RULE
-                                      or event.covers(key, self._names.get(key), cause)):
-                return event
-        return None
+            return False
+        shared = (self._open.get(rule) for rule in (f"common:{cause[0]}:{cause[1]}", GLOBAL_RULE))
+        return f"unknown:{key}" in self._open or any(
+            event is not None and event.covers(key, self._names.get(key), cause) for event in shared)
 
     def _same_fault(self, keys: Iterable[str], event: _OpenEvent) -> bool:
         """None of ``keys`` is known to have been without this failure well after the event's fault began."""
@@ -701,9 +741,7 @@ class PlatformEventEngine:
     def _remaining(self, event: _OpenEvent) -> tuple[str, ...]:
         if event.rule_key == BASELINE_RULE:
             return ()
-        owed = event.owes.union(*event.follows.values())
-        return tuple(sorted({name for key, name in event.affected.items() if self._latest.get(key)}
-                            | {name for key, name in self._names.items() if name in owed and self._latest.get(key)}))
+        return tuple(sorted(name for key, name in event.affected.items() if self._latest.get(key)))
 
     def _merge(self, common: _OpenEvent, now: float) -> list[PlatformEvent]:
         """Take the open events of this cause into ``common``; returns them as closed.
@@ -727,10 +765,6 @@ class PlatformEventEngine:
         else:
             common.answers_for = frozenset(
                 i for event in same for i in (event.serial, *event.answers_for) if self._notices.is_sending(i))
-        for event in parts:
-            owes, follows = event.debts(self._notices.is_sending)
-            common.owes |= owes
-            common.follows.update(follows)
         common.onset = min([common.onset, *(event.onset for event in same)])
         common.opened_at = min((event.opened_at for event in parts if event.opened_at), default=None)
         common.merged_from = tuple(dict.fromkeys(
@@ -760,13 +794,8 @@ class PlatformEventEngine:
             if not left or not all(covering.values()):
                 continue
             del self._open[rule]
-            owes, follows = event.debts(self._notices.is_sending)
             for common in by:
                 common.merged_from = tuple(dict.fromkeys((*common.merged_from, *event.merged_from, rule)))
-                common.follows.update(follows)
-                # Each takes what it covers; what works by now or was owed already, the first.
-                rest = owes - {self._names.get(key) for key in left} if common is by[0] else frozenset()
-                common.owe(rest | {self._names[key] for key in left if common in covering[key]} & owes)
                 common.changed = True
             gone.append(replace(self._snapshot(event, now), superseded_by=", ".join(sorted(c.rule_key for c in by))))
         return gone

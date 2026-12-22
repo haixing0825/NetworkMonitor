@@ -2,6 +2,8 @@
 operator sees last matches what the event really is. Threads meet at events, never by sleeping."""
 from __future__ import annotations
 
+import json
+import sqlite3
 import threading
 import time
 import unittest
@@ -10,10 +12,13 @@ from typing import Any
 from unittest import mock
 
 from app.core.monitor import MonitorEngine
+from app.utils.database import MonitorDatabase
 from tests.test_v42_platform_events import SETTINGS, _res, _target
 from tests.test_v42_platform_merge import _Merge, _single
 from tests.test_v42_platform_tick import WEB, A, B, C
 
+D = _target("D")
+FOUR = [*WEB, D]
 OPEN, CLOSE = "【平台事件】", "【平台恢复】"
 
 
@@ -465,7 +470,7 @@ class OwedRecoveryTests(_Notices):
         self.assertEqual(self._rules(), [])
         said = "".join(m for m in self.channel.arrived if m.startswith(CLOSE))
         for target in (*WEB, *others):
-            self.assertIn(target["name"], said.split("> **受影响检查项**", 2)[-1])
+            self.assertIn(target["name"], said)
 
     def test_queued_recovery_then_a_flap_then_a_restart(self) -> None:
         self.engine.set_platform_dispatch(lambda: True)  # the worker does not get to it
@@ -515,6 +520,7 @@ class OwedRecoveryTests(_Notices):
             self._channel(False)
             self._many("ok", 1, A, B)
             self.assertEqual(len(self.engine.platform_events._notices._recoveries), 1)
+        self.engine.tick_platform_events()
         self.clock.now += 25 * 3600
         self._channel(True)
         self.engine.tick_platform_events()
@@ -557,8 +563,11 @@ class OwedRecoveryTests(_Notices):
                 self._channel(True)
                 self._run(200, {100: [(x, "ok") for x in WEB]})
                 self._run(300)
+                self._run(1200)
                 self.assertEqual(self.channel.arrived[-1][:6], CLOSE)
-                self.assertIn("其他已恢复的检查项**：B、C", self.channel.arrived[-1])
+                said = "".join(m for m in self.channel.arrived if m.startswith(CLOSE))
+                for target in WEB:
+                    self.assertIn(target["name"], said)
 
     def test_global_event_split_between_two_common_ones(self) -> None:
         web = [_target(f"W{i}") for i in range(6)]
@@ -586,6 +595,116 @@ class OwedRecoveryTests(_Notices):
         said = "".join(m for m in self.channel.arrived if m.startswith(CLOSE))
         for name in ("W0", "W1", "W3", "W4"):
             self.assertIn(name, said)
+
+
+class ToldTests(_Notices):
+    """One list says what the operator believes to be broken; each case starts with A, B, C, D
+    reported as failing together, all working again, and that recovery undelivered."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._use(*FOUR, *[_target(f"P{i}", "ping", f"10.0.0.{i}") for i in range(8)], aggregate_min_checks=4)
+        self._do("dns_fail", *FOUR)
+        self.assertEqual(len(self.channel.arrived), 1)
+        self._down(True)
+        self._do("ok", *FOUR)
+        self._run(10)
+        for _ in range(5):
+            self._do("dns_fail", A)
+        self._run(20)
+        self.assertEqual(self._rules(), [f"unknown:{MonitorDatabase.target_key(A)}"])
+
+    def _without(self, gone: dict[str, Any]) -> None:
+        self._use(*[{**target, "enabled": target["name"] != gone["name"]} for target in self.targets])
+
+    def _do(self, kind: str, *targets: dict[str, Any]) -> None:
+        for target in targets:
+            self.engine.process(target, _res(kind))
+
+    def _down(self, down: bool) -> None:
+        self.channel.fail = lambda _content: down
+
+    def _told(self) -> list[str]:
+        return sorted(json.loads(self.db.load_app_state()["platform_told"]).values())
+
+    def _recovered(self) -> list[list[str]]:
+        """The checks each delivered recovery calls working."""
+        out = []
+        for text in self.channel.arrived:
+            if text.startswith(CLOSE):
+                lines = {line.split("**")[1]: line.split("：", 1)[1] for line in text.splitlines() if line.startswith("> **")}
+                still = lines.get("仍无法采集", "").split("、")
+                out.append([name for name in lines["受影响检查项"].split("、") if name not in still])
+        return out
+
+    def test_others_are_reported_while_one_still_fails(self) -> None:
+        self._down(False)
+        self._run(200)
+        self.assertEqual(self._recovered(), [["B", "C", "D"]])
+        self.assertEqual(self._told(), ["A"])
+        self._do("ok", A)
+        self._run(300)
+        self.assertEqual((self._recovered(), self._told()), ([["B", "C", "D"], ["A"]], []))
+
+    def test_disabling_the_failing_one_loses_nothing(self) -> None:
+        self._without(A)
+        self._down(False)
+        self._run(200)
+        self.assertEqual((self._recovered(), self._told()), ([["B", "C", "D"]], []))
+
+    def test_only_working_checks_are_called_recovered(self) -> None:
+        for case in ("failing", "disabled", "restart"):
+            with self.subTest(case=case):
+                self.setUp()
+                self._do("dns_fail", B)
+                if case == "disabled":
+                    self._without(B)
+                if case == "restart":
+                    self._start(at=30)
+                    self._use(*self.targets)
+                self._down(False)
+                self._do("ok", A, C, D)
+                self._run(900)
+                self.assertNotIn("B", [name for names in self._recovered() for name in names])
+                self.assertEqual({name for names in self._recovered() for name in names}, {"A", "C", "D"})
+                if case != "disabled":
+                    self._do("ok", B)
+                    self._run(1000)
+                    self.assertEqual(self._recovered()[-1], ["B"])
+                self.assertEqual(self._told(), [])
+
+    def test_check_failing_once_as_the_event_ends_is_reported_later(self) -> None:
+        self._down(False)
+        self._do("internal", B)
+        self._do("ok", A)
+        self._run(200)
+        self.assertEqual(self._told(), ["B"])
+        self._do("ok", B)
+        self._run(300)
+        self.assertEqual((self._recovered()[-1], self._told()), (["B"], []))
+
+    def test_report_that_arrives_while_the_recovery_is_sent_is_kept(self) -> None:
+        self._down(False)
+        entered, leave = self.channel.hold("此前报告的")
+        ticker = self._in_thread(lambda: self._run(200))
+        self.assertTrue(entered.wait(10))
+        for _ in range(5):
+            self._do("internal", B)
+        leave.set()
+        self._done(ticker)
+        self.assertEqual(self._told(), ["A", "B"])
+
+    def test_rows_from_before_the_list_was_kept(self) -> None:
+        self._down(False)
+        self._run(200)
+        con = sqlite3.connect(self.db.db_path)
+        con.execute("DELETE FROM app_state WHERE key = 'platform_told'")
+        con.commit()
+        con.close()
+        self._start(at=210)
+        self._use(*self.targets)
+        self._run(300, {220: [(A, "ok")]})
+        self.assertEqual(self._recovered(), [["A"]])
 
 
 if __name__ == "__main__":

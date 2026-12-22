@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import json
 import logging
 import queue
 import re
@@ -24,6 +25,7 @@ _PLATFORM_LIST_LIMIT = 20
 # After this many failures in a row the other due notifications wait for the next timed check.
 _PLATFORM_FAILURES_PER_ROUND = 3
 _PLATFORM_ROWS_KEPT = 1000
+_PLATFORM_TOLD = "platform_told"  # app_state: checks reported as broken, not yet as working again
 
 
 def _number(value: Any) -> float:
@@ -237,15 +239,28 @@ class AlertEngine:
             rows = self._state_store.list_platform_events(open_only=True, limit=500)
             unheard = self._state_store.undelivered_platform_recoveries(
                 (datetime.now() - timedelta(seconds=RECOVERY_KEEP_SECONDS)).isoformat(timespec="seconds"))
+            told = self._stored_told(self._state_store.load_app_state().get(_PLATFORM_TOLD))
         except Exception:
             self.logger.exception("读取未关闭的平台事件失败")
             return
+        if told is None:  # written before the list was kept
+            told = {key: name for row in (*rows, *unheard) if row.get("open_notified") and row["rule_key"] != BASELINE_RULE
+                    for part in ("left", "keys") for key, name in _names_by_key((row.get("state") or {}).get(part)).items()}
+        self.platform_events.restore_told(told)
         self.platform_events.restore(self._stored_platform_event(row) for row in reversed(rows))
         for row in reversed(unheard):
             event = self._stored_platform_event(row)
             closed_at = str(row["closed_at"])
             event_id = self.platform_events.restore_recovery(event, closed_at, self._seconds_since(closed_at) or 0.0)
             self._platform_rows[event_id] = int(row["id"])
+
+    @staticmethod
+    def _stored_told(text: str | None) -> dict[str, str] | None:
+        try:
+            stored = json.loads(text) if text is not None else None
+        except ValueError:
+            return None
+        return _names_by_key(stored) if isinstance(stored, dict) else None
 
     @staticmethod
     def _seconds_since(stamp: Any) -> float | None:
@@ -269,8 +284,7 @@ class AlertEngine:
             str(row["rule_key"]), str(row["title"]), tuple(row.get("affected") or ()),
             open_notified=bool(row.get("open_notified")), row_id=row.get("id"), opened_at=row.get("opened_at"),
             merged_from=tuple(merged or ()), age_seconds=age,
-            keys=_names_by_key(state.get("keys")), left=_names_by_key(state.get("left")), 
-            owes=tuple(str(name) for name in state["owes"]) if isinstance(state.get("owes"), list) else (),
+            keys=_names_by_key(state.get("keys")), left=_names_by_key(state.get("left")),
             recovering={str(key): _number(seconds) for key, seconds in recovering.items()}
             if isinstance(recovering, dict) else {},
             unkeyed=tuple(str(name) for name in unkeyed) if isinstance(unkeyed, list) else (),
@@ -339,11 +353,17 @@ class AlertEngine:
     def _store_changed_events(self, *, progress: bool = False, everything: bool = False) -> None:
         if self._platform_writes:
             return  # the database is not writable now: one up-to-date write later is enough
-        settled = self.platform_events.take_settled()  # first store who has taken their recovery over
-        for event in self.platform_events.take_changed(progress=progress, everything=everything or bool(settled)):
-            self._store_platform("更新", event, lambda e=event: self._update_platform_row(e))
-        for event in settled:
+        self._store_told()
+        for event in self.platform_events.take_changed(progress=progress, everything=everything):
+            self._store_platform("更新", event.title, lambda e=event: self._update_platform_row(e))
+        for event in self.platform_events.take_settled():
             self._settle_recovery(event)
+
+    def _store_told(self) -> None:
+        told = self.platform_events.take_told()
+        if told is not None:
+            self._store_platform("更新", "已通知的检查项", lambda: self._state_store.save_app_state(
+                _PLATFORM_TOLD, json.dumps(told, ensure_ascii=False)))
 
     def _settle_recovery(self, event: PlatformEvent) -> None:
         def write() -> None:
@@ -351,7 +371,7 @@ class AlertEngine:
             if row_id is not None:
                 self._state_store.settle_platform_recovery(row_id)
 
-        self._store_platform("记录恢复通知的", event, write)
+        self._store_platform("记录恢复通知的", event.title, write)
 
     def _send_platform_notices(self, *, retries: int | None = None) -> None:
         """Send what is due, one by one, each decided right before it goes out.
@@ -371,11 +391,11 @@ class AlertEngine:
             failures = 0 if self._notify_platform_event(notice.action, notice.event, stamp) else failures + 1
         self._platform_channel_failing = True
 
-    def _store_platform(self, what: str, event: PlatformEvent, write: Callable[[], None]) -> None:
+    def _store_platform(self, what: str, title: str, write: Callable[[], None]) -> None:
         """Queue one database write (ordering lock held); it runs now unless older ones are still failing."""
         if self._state_store is None:
             return
-        self._platform_writes.append((f"{what}平台事件：{event.title}", write))
+        self._platform_writes.append((f"{what}平台事件：{title}", write))
         if len(self._platform_writes) == 1:
             self._write_platform_state()
 
@@ -404,7 +424,7 @@ class AlertEngine:
                 "since": since.isoformat(timespec="seconds"), "age": round(event.age_seconds),
                 "left": dict(event.left), "unkeyed": list(event.unkeyed) if event.keys or event.left else [],
                 "recovering": {key: round(seconds, 1) for key, seconds in event.recovering.items()},
-                "owes": list(event.owes), "merged_from": list(event.merged_from)}
+                "merged_from": list(event.merged_from)}
 
     def _update_platform_row(self, event: PlatformEvent) -> None:
         row_id = self._platform_row(event)
@@ -418,14 +438,14 @@ class AlertEngine:
             "row_id": self._platform_row(event), "note": self._silent_note(event),
             "detail": {"merged_from": list(event.merged_from), **({
                 "recovery_pending": True, "keys": dict(event.keys), "causes": [list(cause) for cause in event.causes],
-                "owes": list(event.owes),
+                "left": dict(event.left),
             } if self._recovery_matters(event) else {})},
         }
 
     @classmethod
     def _recovery_matters(cls, event: PlatformEvent) -> bool:
         """The operator was, or may have been, told of the opening: the recovery has to arrive."""
-        return cls._silent_note(event) is None and (event.open_notified or event.in_flight or bool(event.owes))
+        return cls._silent_note(event) is None and (event.open_notified or event.in_flight)
 
     @staticmethod
     def _silent_note(event: PlatformEvent) -> str | None:
@@ -443,7 +463,7 @@ class AlertEngine:
     def _record_platform_close(self, event: PlatformEvent, *, store: bool) -> None:
         stamp = datetime.now().isoformat(timespec="seconds")
         if store:
-            self._store_platform("关闭", event, lambda: self._state_store.close_platform_event(
+            self._store_platform("关闭", event.title, lambda: self._state_store.close_platform_event(
                 **self._close_arguments(event, stamp)))
         self._announce_platform_event("close", event)
         note = self._silent_note(event)
@@ -462,7 +482,7 @@ class AlertEngine:
                 del self._platform_rows[next(iter(self._platform_rows))]
             self.platform_events.attach_row(event.event_id, row_id, opened_at)
 
-        self._store_platform("保存", event, write)
+        self._store_platform("保存", event.title, write)
         self._announce_platform_event("open", event)
         if event.needs_notice:
             self.logger.info("平台事件开启：%s", event.title)
@@ -488,8 +508,9 @@ class AlertEngine:
                 self._state_store.mark_platform_event_notified(row_id)
 
         with self._platform_io_lock:
+            self._store_told()  # before the row says that it was delivered
             if action == "open" and delivered:
-                self._store_platform("记录送达的", event, opening_delivered)
+                self._store_platform("记录送达的", event.title, opening_delivered)
             elif action == "close" and outcome is None:
                 self._settle_recovery(event)
         return delivered
@@ -769,17 +790,11 @@ class AlertEngine:
         still = f"> **仍无法采集**：{'、'.join(left[:_PLATFORM_LIST_LIMIT])}" \
                 f"{f' 等 {len(left) - _PLATFORM_LIST_LIMIT} 项' if len(left) > _PLATFORM_LIST_LIMIT else ''}\n" \
             if left else ""
-        # Reported by an earlier event whose recovery did not get through.
-        owed = [name for name in event.owes if name not in names and name not in left] if action == "close" else []
-        also = f"> **其他已恢复的检查项**：{'、'.join(owed[:_PLATFORM_LIST_LIMIT])}" \
-               f"{f' 等 {len(owed) - _PLATFORM_LIST_LIMIT} 项' if len(owed) > _PLATFORM_LIST_LIMIT else ''}\n" \
-            if owed else ""
         return (
             f"{prefix}{event.title}\n"
             f"{missed}"
             f"> **受影响检查项**：{listed or '-'}\n"
             f"{still}"
-            f"{also}"
             f"> **时间**：{stamp}"
         )
 

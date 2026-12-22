@@ -10,9 +10,11 @@ States of an open notification, kept per episode (event id) and never per rule:
 is pending. A recovery is its own notice: it waits for the opening of its episode when that is
 being sent, so the two arrive in order, and it can say that the opening never arrived.
 
-What the operator was told outlives the episode: when a recovery did not get through and the
-fault returns or another event takes over its checks, that event *owes* the recovery. Its own
-is then repeated until it arrives, even if its opening never did.
+What the operator believes to be broken is kept apart from the events, in one place: ``Told``.
+A delivered opening adds its checks, a delivered recovery takes out those it calls working,
+and disabling a check takes it out as well. So nothing has to be handed over when an event
+closes, is merged, or loses its recovery to a new failure: whatever is in ``Told``, works, and
+is named by no open event or waiting recovery is reported by a recovery of its own (REST_RULE).
 
 Notices are claimed one at a time right before they are sent, one per rule at a time. Delivery
 is at least once: a channel that times out after accepting a message, or a process that dies
@@ -22,7 +24,7 @@ Nothing here locks: PlatformEventEngine calls it with its own lock held.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -36,6 +38,37 @@ RECOVERY_KEEP_SECONDS = 24 * 3600
 RECOVERY_LIMIT = 200
 # After a restart an undelivered recovery waits this long at most for its checks to report again.
 RECOVERY_CONFIRM_SECONDS = 600
+# The recovery of checks that were reported as broken and that no event speaks for any more.
+REST_RULE = "told:rest"
+
+
+class _Entry:
+    """One delivered report of a check; a later report of the same check is another entry."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.unreported_since: float | None = None  # it works, and nothing else will say so
+
+
+class Told:
+    """The checks the operator was told are broken, and not yet that they work again."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, _Entry] = {}
+        self.changed = False
+
+    def add(self, checks: Mapping[str, str]) -> None:
+        self.entries.update({key: _Entry(name) for key, name in checks.items()})
+        self.changed |= bool(checks)
+
+    def take_out(self, entries: Mapping[str, _Entry]) -> None:
+        for key, entry in entries.items():
+            if self.entries.get(key) is entry:
+                del self.entries[key]
+                self.changed = True
+
+    def keep_only(self, enabled: frozenset[str]) -> None:
+        self.take_out({key: entry for key, entry in self.entries.items() if key not in enabled})
 
 
 @dataclass(frozen=True)
@@ -53,12 +86,9 @@ class Recovery:
     stamp: str
     due_at: float
     expires_at: float
-    # The operator believes something is broken that is over now: from this event's opening, or
-    # from an earlier event's whose recovery never arrived. Only then is it worth repeating.
+    # The operator was told of what is over now. Only then is it worth repeating.
     heard: bool
-    told: bool = False  # this event's own opening arrived
-    waits_for: set[int] = field(default_factory=set)  # openings still being sent
-    own: frozenset[int] = frozenset()  # those of them that count as this event's
+    waits_for: set[int] = field(default_factory=set)  # openings of this event still being sent
     attempts: int = 0
     # After a restart: how long to wait for its checks to report before believing it.
     unseen_until: float = float("-inf")
@@ -82,6 +112,12 @@ class NoticeQueue:
         return any(rule == rule_key for rule, _ in self._sending.values()) \
             or any(recovery.rule_key == rule_key for recovery in self._recoveries)
 
+    def is_sending_rule(self, rule_key: str, event_id: int | None = None) -> bool:
+        return any(rule == rule_key and event_id in (None, i) for i, (rule, _) in self._sending.items())
+
+    def recoveries(self) -> tuple[Recovery, ...]:
+        return tuple(self._recoveries)
+
     def start(self, event_id: int, rule_key: str, now: float) -> None:
         self._sending[event_id] = (rule_key, now)
 
@@ -91,7 +127,6 @@ class NoticeQueue:
             if event_id in recovery.waits_for:
                 recovery.waits_for.discard(event_id)
                 recovery.heard |= delivered
-                recovery.told |= delivered and event_id in recovery.own
         claimed = self._sending.pop(event_id, None)
         return claimed[1] if claimed else None
 
@@ -99,7 +134,7 @@ class NoticeQueue:
     def add_recovery(self, recovery: Recovery) -> None:
         self._recoveries.append(recovery)
         if len(self._recoveries) > RECOVERY_LIMIT:
-            # One nobody waits for first, else the oldest; its row still says so after a restart.
+            # One nobody waits for first, else the oldest; its checks are still in ``Told``.
             spare = [r for r in self._recoveries if not self.is_sending(r.event.event_id)]
             if spare:
                 self._recoveries.remove(min(spare, key=lambda r: r.heard or bool(r.waits_for)))
