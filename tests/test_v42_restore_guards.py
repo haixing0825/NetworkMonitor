@@ -217,6 +217,23 @@ class InterruptedRestoreTests(_Guarded):
                 self.assertIn("另存", self._assert_refused("不是由那份数据升级而来"))
                 self.assertEqual(self._restore(str(backup))[0], 0)  # named: the operator's decision
 
+    def test_cut_restore_with_a_damaged_backup_shows_the_way_out(self) -> None:
+        for damaged_live in (False, True):
+            with self.subTest(damaged_live=damaged_live):
+                self._reset()
+                backup = self._half_restored()
+                stored = backup / "monitor.db"
+                stored.write_bytes(b"\0" * stored.stat().st_size)
+                if damaged_live:
+                    self.db.write_bytes(b"\0" * 8192)
+                before = self._files()
+                for named in (None, str(backup)):
+                    code, text = self._restore(named)
+                    self.assertEqual((code, self._files()), (3, before))
+                    self.assertNotIn(f'--restore-pre-upgrade "{backup}"', text)
+                    for needle in ("restore-in-progress.json", str(self.record), "另存一份"):
+                        self.assertIn(needle, text)
+
     def test_interrupted_upgrade_is_not_told_to_start_again(self) -> None:
         self._v3_db()
         self._old_config("A")

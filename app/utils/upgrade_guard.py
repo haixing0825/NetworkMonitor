@@ -22,6 +22,7 @@ from app.utils.fs_retry import fsync_directory, fsync_file, replace_with_retry, 
 from app.utils.upgrade_identity import (
     COMPONENT_CONFIG,
     COMPONENT_DATABASE,
+    BackupUnreadable,
     Origin,
     _changed_configs,
     _continues,
@@ -1178,11 +1179,21 @@ def _backup_for(root: Path, backup: Path, state: dict) -> RestoreChoice:
     return RestoreChoice(backup, manifest, manifest_sha=digest)
 
 
+def _other_ways(root: Path, backup: Path) -> str:
+    """What is left to do when ``backup`` turns out to be unusable."""
+    unfinished = _unfinished_restore(root) is not None
+    return "当前数据未做任何修改。" + (_last_resort if unfinished else _candidates_text)(root, backup)
+
+
 def _judged(root: Path, choice: RestoreChoice, origin: Origin) -> RestoreChoice:
     """``choice``, blocked when it would replace data that ``origin`` does not account for."""
     if choice.blocked is not None or choice.path is None or choice.manifest is None:
         return choice
-    problem = overwrite_problem(root, choice.path, choice.manifest, origin)
+    try:
+        problem = overwrite_problem(root, choice.path, choice.manifest, origin)
+    except BackupUnreadable as exc:
+        return replace(choice, blocked=UpgradeBlocked(
+            f"备份 {choice.path} 中的数据库无法读取（{exc}），这份备份可能已损坏", _other_ways(root, choice.path)))
     if problem is None:
         return choice
     if origin.restoring:
@@ -1337,10 +1348,10 @@ def run_restore_command(root: Path, directory: str | None) -> int:
         try:
             restore_backup(root, backup, manifest_sha=manifest_sha)
         except UpgradeBlocked as exc:
-            if directory or not exc.reason.startswith(_VERIFY_FAILED):
+            if not exc.reason.startswith(_VERIFY_FAILED) or (directory and _unfinished_restore(root) is None):
                 raise
-            raise UpgradeBlocked(f"上次升级使用的备份 {backup} 无法使用。{exc.reason}",
-                                 "当前数据未做任何修改。" + _candidates_text(root, backup)) from exc
+            what = "指定的备份" if directory else "上次升级使用的备份"
+            raise UpgradeBlocked(f"{what} {backup} 无法使用。{exc.reason}", _other_ways(root, backup)) from exc
         previous = DEFAULT_PREVIOUS_APP_VERSION
         config_only = False
         try:

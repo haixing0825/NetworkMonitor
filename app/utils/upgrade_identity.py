@@ -106,7 +106,7 @@ def _is_exactly(db: Path, fingerprint: dict | None) -> bool:
     return _size(db) == fingerprint["bytes"] and _sha256(db) == fingerprint["sha256"]
 
 
-class _BackupUnreadable(Exception):
+class BackupUnreadable(Exception):
     """The backup's own database cannot be read."""
 
 
@@ -114,7 +114,7 @@ def _continues(db: Path, backup_db: Path) -> bool:
     """``_goes_on`` for callers that take a fresh backup in any case: doubt means no."""
     try:
         return _goes_on(db, backup_db)
-    except (OSError, sqlite3.Error, _BackupUnreadable):
+    except (OSError, sqlite3.Error, BackupUnreadable):
         return False
 
 
@@ -138,7 +138,7 @@ def _goes_on(db: Path, backup_db: Path) -> bool:
         try:
             return query(backup_db, sql, params)
         except (OSError, sqlite3.Error) as exc:
-            raise _BackupUnreadable(str(exc)) from exc
+            raise BackupUnreadable(str(exc)) from exc
 
     row = "SELECT id, target_name, target_addr, check_type, status, latency, check_time FROM check_history "
     newest = backed_up(row + "ORDER BY id DESC LIMIT 1")
@@ -230,12 +230,11 @@ def overwrite_problem(root: Path, backup: Path, manifest: dict[str, Any], origin
 
 
 def _history_problem(db: Path, backup: Path) -> str | None:
-    """Why ``db`` is not what became of the backed-up database; None if it is, or is too damaged to tell."""
+    """Why ``db`` is not what became of the backed-up database; None if it is, or is too damaged to tell.
+    Raises BackupUnreadable."""
     try:
         if _goes_on(db, backup / "monitor.db"):
             return None
-    except _BackupUnreadable as exc:
-        return f"备份 {backup} 中的数据库无法读取（{exc}），这份备份可能已损坏"
     except (sqlite3.OperationalError, OSError) as exc:
         return f"无法读取当前数据库 {db}（{exc}）"
     except sqlite3.DatabaseError:
