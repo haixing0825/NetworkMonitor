@@ -154,6 +154,8 @@ class MonitorEngine:
                     self.logger.warning("上一轮监控尚未退出，拒绝重复启动")
                     return False
                 return True
+            if self._thread is not None:
+                self._call_alert_engine("restart_platform_wait")  # it stood still since stop()
             self._stop_event = threading.Event()
             self._next_run.clear()
             self._next_platform_tick = 0.0
@@ -217,6 +219,10 @@ class MonitorEngine:
     def resume(self, now: datetime | None = None) -> None:
         """Resume checks; a backup skipped while paused runs at the next scheduler tick."""
         stamp = now or datetime.now()
+        # Results of checks begun before the pause, and all earlier ones, say nothing about now.
+        # Before the scheduler may dispatch again, so that no new check carries the old epoch.
+        if self._paused:
+            self._call_alert_engine("restart_platform_wait")
         with self._lock:
             if not self._paused:
                 return
@@ -225,8 +231,6 @@ class MonitorEngine:
             if self._pause_periods and self._pause_periods[-1][1] is None:
                 self._pause_periods[-1][1] = stamp
             self._next_run.clear()
-        # Results of checks begun before the pause, and all earlier ones, say nothing about now.
-        self._call_alert_engine("restart_platform_wait")
         self._wake_event.set()
         self.logger.info("监控已恢复（%s）", stamp.strftime("%Y-%m-%d %H:%M"))
 

@@ -13,7 +13,7 @@ from unittest import mock
 from app.core import alert as alert_module
 from app.core import monitor as monitor_module
 from app.core.monitor import MonitorEngine
-from tests.test_v42_platform_events import SETTINGS, _res, _target
+from tests.test_v42_platform_events import _res, _target
 from tests.test_v42_platform_merge import COMMON, P1, P2, _Merge, _single
 from tests.test_v42_platform_tick import WEB, A, B, C
 
@@ -93,6 +93,48 @@ class MemberLifecycleTests(_Walls):
                 self._restart()
                 self._cycles(3600, 4200, *DOWN)
                 self.assertEqual(self._total(), 2)
+
+    def test_clock_set_back_does_not_let_other_checks_join_silently(self) -> None:
+        for jump in (-3500, -7200):
+            with self.subTest(jump=jump):
+                self.setUp()
+                others = [_target(name) for name in ("E", "F", "G")]
+                self._use(*WEB, *others)
+                for t in range(0, 3600, 60):
+                    self._at(t, *[(x, "dns_fail") for x in WEB], *[(x, "ok") for x in others])
+                self.offset = timedelta(seconds=jump)
+                self._restart()
+                for t in range(3610, 4200, 60):
+                    self._at(t, *[(x, "dns_fail") for x in (*WEB, *others)])
+                self.assertEqual(self._total(), 2)
+
+    def test_time_paused_is_no_recovery(self) -> None:
+        self._at(0, *zip(FOUR, DOWN, strict=True))
+        self._at(60, *zip(FOUR, PARTLY, strict=True))
+        self.engine.restart_platform_wait()
+        self._at(3600, *zip(FOUR, PARTLY, strict=True))
+        self._cycles(3660, 4000, *DOWN)
+        self.assertEqual(self._total(), 1)
+
+    def test_check_first_seen_failing_after_a_pause_is_news(self) -> None:
+        self._use(*WEB, D)
+        self._at(0, *[(x, "dns_fail") for x in WEB], (D, "ok"))
+        self.clock.now += 7190
+        self.engine.restart_platform_wait()  # resumed; nobody knows how D did meanwhile
+        for t in range(7200, 8000, 60):
+            self._at(t, *[(x, "dns_fail") for x in FOUR])
+        self.assertTrue(any("受影响检查项**：D" in m for m in self._opens()), self._opens())
+
+    def test_progress_is_stored_on_exit(self) -> None:
+        self._at(0, *zip(FOUR, DOWN, strict=True))
+        for t in (60, 120, 170):
+            self._at(t, *zip(FOUR, PARTLY, strict=True))
+        self.clock.now = 1190.0
+        for x in (B, C, D):  # results after the last timed check
+            self.engine.process(x, _res("ok"))
+        self.engine.stop_platform_events()
+        state = self.db.list_platform_events(open_only=True)[0]["state"]
+        self.assertEqual(sorted(state["left"].values()), ["B", "C", "D"])
 
     def test_restart_after_the_new_outage_repeats_nothing(self) -> None:
         self._at(0, *zip(FOUR, DOWN, strict=True))
@@ -329,7 +371,85 @@ class EpochTests(_Walls):
         with mock.patch.object(monitor_module.time, "time", wall), mock.patch.object(monitor, "_queue_checks", return_value=[]):
             monitor._run(stop)
         self.assertGreater(self.engine.platform_epoch(), before)
-        self.assertEqual(SETTINGS, {**SETTINGS})
+
+    def test_starting_again_after_a_stop_is_a_new_stretch(self) -> None:
+        monitor = self._monitor()
+        with mock.patch.object(monitor, "_run"):
+            monitor.start()
+            monitor._thread.join(5)
+            monitor.stop()
+            before = self.engine.platform_epoch()
+            monitor.start()
+        self.assertGreater(self.engine.platform_epoch(), before)
+
+    def test_epoch_changes_before_checks_are_dispatched_again(self) -> None:
+        monitor, seen = self._monitor(), []
+        monitor.pause()
+        real = self.engine.restart_platform_wait
+        with mock.patch.object(self.engine, "restart_platform_wait", lambda: (seen.append(monitor.is_paused), real())):
+            monitor.resume()
+        self.assertEqual((seen, monitor.is_paused), ([True], False))
+
+
+class CauseTests(_Walls):
+    def test_new_outage_next_to_an_old_failure_is_one_event(self) -> None:
+        others = [_target(f"E{i}") for i in range(4)]
+        self._use(A, B, C, *others)
+        for t in range(0, 7200, 60):
+            self._at(t, (A, "dns_fail"), *[(x, "ok") for x in (B, C, *others)])
+        self.assertEqual(len(self._opens()), 1)
+        self._at(7200, (A, "dns_fail"), (B, "dns_fail"), (C, "dns_fail"))
+        for t in range(7230, 8000, 60):
+            self._at(t, *[(x, "dns_fail") for x in (A, B, C, *others)])
+        self.assertEqual((len(self._opens()), self._rules()), (2, [COMMON]))
+
+    def test_causes_in_turns_are_one_event_each(self) -> None:
+        self._use(A, B, C)
+        for n in range(30):
+            self._at(n * 60, *[(x, ("dns_fail", "internal")[n % 2]) for x in WEB])
+        self.assertEqual((len(self._opens()), self._closes()), (2, []))
+        self.assertEqual(set(self._rules()), {COMMON, "common:internal:http"})
+        self._at(1800, *[(x, "ok") for x in WEB])
+        self.assertEqual((self._rules(), len(self._closes())), ([], 2))
+
+    def test_lasting_change_of_the_cause_ends_the_first_event(self) -> None:
+        self._use(A, B, C)
+        self._at(0, *[(x, "dns_fail") for x in WEB])
+        for t in range(60, 400, 60):
+            self._at(t, *[(x, "internal") for x in WEB])
+        self.assertEqual((len(self._opens()), self._rules()), (2, ["common:internal:http"]))
+        self.assertIn("仍无法采集**：A、B、C", self._closes()[0])
+
+    def _names_only(self) -> None:
+        con = sqlite3.connect(self.db.db_path)
+        for row_id, detail in con.execute("SELECT id, detail_json FROM platform_events").fetchall():
+            stored = json.loads(detail)
+            names = stored["affected"] if isinstance(stored, dict) else stored
+            con.execute("UPDATE platform_events SET detail_json = ? WHERE id = ?", (json.dumps(names), row_id))
+        con.commit()
+        con.close()
+        self._restart()
+
+    def test_names_only_row_does_not_leave_a_second_open_row(self) -> None:
+        self._at(0, *zip(FOUR, DOWN, strict=True))
+        self._names_only()
+        self._cycles(60, 3600, *PARTLY)
+        self._cycles(3660, 3900, *DOWN)
+        self.assertEqual(len(self.db.list_platform_events(open_only=True)), 1)
+        self._restart()
+        self._cycles(3960, 4200, *DOWN)
+        self.assertEqual(self._total(), 2)
+        self._cycles(4260, 4300, "ok", "ok", "ok", "ok")
+        self.assertEqual((self._rules(), self.db.list_platform_events(open_only=True)), ([], []))
+
+    def test_names_only_row_does_not_swallow_a_later_failure(self) -> None:
+        for t in range(0, 7200, 60):
+            if t == 60:
+                self._names_only()
+            self._at(t, *[(x, "dns_fail") for x in WEB], (D, "ok"))
+        for t in range(7200, 8000, 60):
+            self._at(t, *[(x, "dns_fail") for x in FOUR])
+        self.assertTrue(any("受影响检查项**：D" in m for m in self._opens()), self._opens())
 
 
 if __name__ == "__main__":

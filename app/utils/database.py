@@ -297,12 +297,10 @@ class MonitorDatabase:
             connection.close()
 
     def undelivered_platform_recoveries(self, since: str, limit: int = 200) -> list[dict[str, Any]]:
-        """Closed events whose recovery still has to be sent, newest first: closed after ``since``
-        and not opened again. Same fields as ``list_platform_events(open_only=True)``."""
+        """Closed events whose recovery still has to be sent, newest first: closed after ``since``.
+        Same fields as ``list_platform_events(open_only=True)``."""
         return self._platform_event_rows(
-            "WHERE closed_at >= ? AND detail_json LIKE '%\"recovery_pending\": true%' AND NOT EXISTS "
-            "(SELECT 1 FROM platform_events later WHERE later.rule_key = platform_events.rule_key "
-            "AND later.id > platform_events.id)", (since,), limit, with_state=True)
+            "WHERE closed_at >= ? AND detail_json LIKE '%\"recovery_pending\": true%'", (since,), limit, with_state=True)
 
     def settle_platform_recovery(self, row_id: int) -> None:
         """The recovery of this event was delivered or is no longer worth sending."""

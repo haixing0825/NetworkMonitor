@@ -10,6 +10,10 @@ States of an open notification, kept per episode (event id) and never per rule:
 is pending. A recovery is its own notice: it waits for the opening of its episode when that is
 being sent, so the two arrive in order, and it can say that the opening never arrived.
 
+What the operator was told outlives the episode: when a recovery did not get through and the
+fault returns or another event takes over its checks, that event *owes* the recovery. Its own
+is then repeated until it arrives, even if its opening never did.
+
 Notices are claimed one at a time right before they are sent, one per rule at a time. Delivery
 is at least once: a channel that times out after accepting a message, or a process that dies
 between sending and recording it, makes the same message go out again.
@@ -30,6 +34,8 @@ NOTIFY_RETRY_SECONDS = 60
 # How long, and for how many events, an undelivered recovery is worth repeating.
 RECOVERY_KEEP_SECONDS = 24 * 3600
 RECOVERY_LIMIT = 200
+# After a restart an undelivered recovery waits this long at most for its checks to report again.
+RECOVERY_CONFIRM_SECONDS = 600
 
 
 @dataclass(frozen=True)
@@ -41,15 +47,21 @@ class Notice:
     retry: bool = False
 
 
-@dataclass
+@dataclass(eq=False)
 class Recovery:
     event: PlatformEvent
     stamp: str
     due_at: float
     expires_at: float
-    heard: bool  # the opening reached the operator
+    # The operator believes something is broken that is over now: from this event's opening, or
+    # from an earlier event's whose recovery never arrived. Only then is it worth repeating.
+    heard: bool
+    told: bool = False  # this event's own opening arrived
     waits_for: set[int] = field(default_factory=set)  # openings still being sent
+    own: frozenset[int] = frozenset()  # those of them that count as this event's
     attempts: int = 0
+    # After a restart: how long to wait for its checks to report before believing it.
+    unseen_until: float = float("-inf")
 
     @property
     def rule_key(self) -> str:
@@ -79,6 +91,7 @@ class NoticeQueue:
             if event_id in recovery.waits_for:
                 recovery.waits_for.discard(event_id)
                 recovery.heard |= delivered
+                recovery.told |= delivered and event_id in recovery.own
         claimed = self._sending.pop(event_id, None)
         return claimed[1] if claimed else None
 
@@ -86,22 +99,30 @@ class NoticeQueue:
     def add_recovery(self, recovery: Recovery) -> None:
         self._recoveries.append(recovery)
         if len(self._recoveries) > RECOVERY_LIMIT:
-            oldest = next((r for r in self._recoveries if not self.is_sending(r.event.event_id)), None)
-            if oldest is not None:
-                self._recoveries.remove(oldest)
+            # One nobody waits for first, else the oldest; its row still says so after a restart.
+            spare = [r for r in self._recoveries if not self.is_sending(r.event.event_id)]
+            if spare:
+                self._recoveries.remove(min(spare, key=lambda r: r.heard or bool(r.waits_for)))
 
-    def reopened(self, rule_key: str) -> None:
-        """The fault is back: a recovery that did not get through, or of something nobody was
-        told about, would only confuse. One that has not had its turn yet still goes first."""
-        self._recoveries = [r for r in self._recoveries if r.rule_key != rule_key or self.is_sending(r.event.event_id)
-                            or r.waits_for or (r.heard and not r.attempts)]
+    def forget(self, rule_key: str) -> list[Recovery]:
+        """Take out the recoveries of a rule in favour of a newer one."""
+        gone = [r for r in self._recoveries if r.rule_key == rule_key]
+        self._recoveries = [r for r in self._recoveries if r.rule_key != rule_key]
+        return gone
+
+    def drop_stale(self, now: float, state: Callable[[Recovery], str]) -> list[Recovery]:
+        """Take out what is not to be sent any more: too old, or an open event speaks for its
+        checks again ("reported") - except a first attempt the operator is waiting for."""
+        gone = [r for r in self._recoveries if not self.is_sending(r.event.event_id) and (
+            now >= r.expires_at
+            or ((r.attempts or not (r.heard or r.waits_for)) and state(r) == "reported"))]
+        if gone:
+            self._recoveries = [r for r in self._recoveries if r not in gone]
+        return gone
 
     def next_recovery(self, now: float, *, fresh_only: bool, state: Callable[[Recovery], str]) -> Recovery | None:
         """The next one to send. ``state`` tells what became of its checks: "clear", "failing"
-        (wait and see) or "reported" (an open event speaks for them: drop it)."""
-        self._recoveries = [r for r in self._recoveries if self.is_sending(r.event.event_id) or not (
-            now >= r.expires_at
-            or ((r.attempts or not (r.heard or r.waits_for)) and state(r) == "reported"))]
+        (wait and see) or "reported" (an open event speaks for them)."""
         due: Recovery | None = None
         lanes = {rule for rule, _ in self._sending.values()}
         for recovery in self._recoveries:
@@ -115,14 +136,14 @@ class NoticeQueue:
                 due = recovery
         return due
 
-    def recovery_done(self, event_id: int, delivered: bool, *, is_open: Callable[[str], bool]) -> bool:
+    def recovery_done(self, event_id: int, delivered: bool) -> bool:
         """A recovery came back; returns whether it will be tried again."""
         claimed = self._sending.pop(event_id, None)
         recovery = next((r for r in self._recoveries if r.event.event_id == event_id), None)
         if recovery is None:
             return False
         recovery.attempts += 1
-        if delivered or is_open(recovery.rule_key) or not recovery.heard:
+        if delivered or not recovery.heard:
             self._recoveries.remove(recovery)
             return False
         recovery.due_at = (claimed[1] if claimed else recovery.due_at) + NOTIFY_RETRY_SECONDS

@@ -208,7 +208,7 @@ class RecoveryDeliveryTests(_Notices):
     def test_undelivered_recovery_survives_a_restart_once(self) -> None:
         self._opened_then_closed_unheard()
         self._start(at=20)
-        self._run(300)
+        self._run(300, {30: [(x, "ok") for x in WEB]})
         self.assertEqual([m[:6] for m in self.channel.arrived], [CLOSE])
         self._start(at=300)
         self._run(600)
@@ -337,6 +337,158 @@ class DispatchTests(_Notices):
         self._use(*WEB)
         self._run(300)
         self.assertEqual((self.channel.about("A"), self.channel.about("B")), ([], ["open"]))
+
+
+class OwedRecoveryTests(_Notices):
+    """The operator was told that A is broken and must learn that it is not, whatever happens to
+    the events and the channel in between."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._use(*WEB, *[_target(f"P{i}", "ping", f"10.0.0.{i}") for i in range(8)])
+        self._many("dns_fail", 5, A)
+        self.assertEqual(self.channel.about("A 已连续"), ["open"])
+
+    def _many(self, kind: str, count: int, *targets: dict[str, Any]) -> None:
+        for _ in range(count):
+            for target in targets:
+                self.engine.process(target, _res(kind))
+
+    def _channel(self, works: bool) -> None:
+        self.channel.fail = lambda _content: not works
+
+    def _pending(self) -> int:
+        return len(self.db.undelivered_platform_recoveries("2000-01-01"))
+
+    def test_fault_that_returns_while_the_channel_is_down(self) -> None:
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.setUp()
+                self._channel(False)
+                self._many("ok", 1, A)
+                self._run(10)
+                self._many("dns_fail", 5, A)
+                self._run(20)
+                if restart:
+                    self._start(at=20)
+                    self._use(*self.targets)
+                    self._channel(False)
+                self._many("ok", 1, A)
+                self._run(30)
+                self._channel(True)
+                self._run(900)
+                self.assertEqual((self._rules(), self.channel.arrived[-1][:6]), ([], CLOSE))
+                self.assertEqual(len([m for m in self.channel.arrived if m.startswith(CLOSE)]), 1)
+                self.assertEqual(self._pending(), 0)
+
+    def test_fault_taken_over_by_a_common_event_nobody_hears_of(self) -> None:
+        for recovered_before in (True, False):
+            with self.subTest(recovered_before=recovered_before):
+                self.setUp()
+                if recovered_before:
+                    self._channel(False)
+                    self._many("ok", 1, A)
+                    self._run(20)
+                else:  # still open, but B and C fail so much later that it is another fault
+                    self._run(300, {t: [(B, "ok"), (C, "ok"), (A, "dns_fail")] for t in range(10, 300, 10)})
+                    self._channel(False)
+                self._many("dns_fail", 1, *WEB)
+                self.assertEqual(self._rules(), ["common:dns_fail:http"])
+                self._run(320)
+                self._many("ok", 1, *WEB)
+                self._run(330)
+                self._channel(True)
+                self._run(1200)
+                self.assertEqual((self._rules(), self.channel.arrived[-1][:6]), ([], CLOSE))
+                self.assertEqual(self._pending(), 0)
+
+    def test_delivery_that_ends_after_the_event_was_taken_over(self) -> None:
+        self._many("ok", 1, A)
+        self._channel(False)
+        self._many("dns_fail", 5, A)
+        self._run(300, {t: [(B, "ok"), (C, "ok"), (A, "dns_fail")] for t in range(10, 300, 10)})
+        self._channel(True)
+        entered, leave = self.channel.hold("A 已连续")
+        ticker = self._in_thread(lambda: self._run(400))
+        self.assertTrue(entered.wait(10))
+        self.engine.set_platform_dispatch(lambda: True)
+        self._many("dns_fail", 1, *WEB)
+        self._many("ok", 1, *WEB)
+        leave.set()
+        self._done(ticker)
+        self.assertEqual([m[:6] for m in self.channel.arrived[-2:]], [OPEN, CLOSE])
+
+    def test_queued_recovery_then_a_flap_then_a_restart(self) -> None:
+        self.engine.set_platform_dispatch(lambda: True)  # the worker does not get to it
+        self._many("ok", 1, A)
+        self._many("dns_fail", 5, A)
+        self._many("ok", 1, A)
+        self._start(at=10)
+        self._use(*self.targets)
+        self._run(100, {20: [(A, "ok")]})
+        self.assertEqual([m[:6] for m in self.channel.arrived], [CLOSE])
+
+    def test_stored_recovery_waits_for_news_after_a_restart(self) -> None:
+        self._channel(False)
+        self._many("ok", 1, A)
+        self._start(at=10)
+        self._use(*self.targets)
+        self._run(300, {t: [(A, "dns_fail")] for t in (20, 80)})
+        self.assertEqual(self.channel.arrived, [])  # failing again, not enough for an event yet
+        self._run(400, {310: [(A, "ok")]})
+        self.assertEqual([m[:6] for m in self.channel.arrived], [CLOSE])
+        self.setUp()
+        self._channel(False)
+        self._many("ok", 1, A)
+        self._start(at=10)
+        self._use(*self.targets)
+        self._run(300)
+        self.assertEqual(self.channel.arrived, [])
+        self._run(700)  # no news at all: it did recover then, and the message says when
+        self.assertEqual([m[:6] for m in self.channel.arrived], [CLOSE])
+
+    def test_cancelled_recovery_does_not_come_back(self) -> None:
+        self._channel(False)
+        self._many("ok", 1, A)
+        self._run(10)
+        self._channel(True)
+        self._many("dns_fail", 1, *WEB)
+        self._run(200)
+        self._many("ok", 1, *WEB)
+        self._run(210)
+        self.assertEqual(self._pending(), 0)
+        self.assertEqual([m[:6] for m in self.channel.arrived], [OPEN, OPEN, CLOSE])
+
+    def test_recoveries_are_bounded_in_number_and_time(self) -> None:
+        with mock.patch("app.core.platform_notices.RECOVERY_LIMIT", 1):
+            self._channel(False)
+            self._many("dns_fail", 5, B)
+            self._many("ok", 1, A, B)
+            self.assertEqual(len(self.engine.platform_events._notices._recoveries), 1)
+        self.clock.now += 25 * 3600
+        self._channel(True)
+        self.engine.tick_platform_events()
+        self.assertEqual(self.channel.arrived[1:], [])
+
+    def test_failing_channel_is_left_alone_until_the_timed_check(self) -> None:
+        tried: list[str] = []
+        self.channel.fail = lambda content: tried.append(content) is None
+        self._use(*WEB, *[_target(f"X{i}", "ping", f"10.0.1.{i}") for i in range(20)],
+                  aggregate_min_checks=50, unknown_escalate_cycles=2, unknown_escalate_percent=100)
+        self.engine.set_platform_dispatch(lambda: True)
+        pings = self.targets[3:11]
+        self._many("permission", 2, *pings)
+        self.engine.tick_platform_events()
+        self.assertEqual(len(tried), 3)
+        wanted: list[int] = []
+        self.engine.set_platform_dispatch(lambda: wanted.append(1) is None)
+        for _ in range(4):
+            self.engine.tick_platform_events()
+        self.clock.now += 60
+        self.engine.tick_platform_events()
+        wanted.clear()
+        self._many("permission", 1, *pings)
+        self.assertEqual(wanted, [])
 
 
 if __name__ == "__main__":

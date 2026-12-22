@@ -181,6 +181,7 @@ class AlertEngine:
         self.platform_events = PlatformEventEngine(
             settings, clock=platform_clock, stamp=lambda: datetime.now().isoformat(timespec="seconds"))
         self._platform_dispatch: Callable[[], bool] | None = None
+        self._platform_channel_failing = False  # the last round of sending was given up
         self.settings = settings
         self.notifier = notifier
         self.logger = logger
@@ -268,7 +269,7 @@ class AlertEngine:
             str(row["rule_key"]), str(row["title"]), tuple(row.get("affected") or ()),
             open_notified=bool(row.get("open_notified")), row_id=row.get("id"), opened_at=row.get("opened_at"),
             merged_from=tuple(merged or ()), age_seconds=age,
-            keys=_names_by_key(state.get("keys")), left=_names_by_key(state.get("left")),
+            keys=_names_by_key(state.get("keys")), left=_names_by_key(state.get("left")), owes=bool(state.get("owes")),
             recovering={str(key): _number(seconds) for key, seconds in recovering.items()}
             if isinstance(recovering, dict) else {},
             unkeyed=tuple(str(name) for name in unkeyed) if isinstance(unkeyed, list) else (),
@@ -337,8 +338,19 @@ class AlertEngine:
     def _store_changed_events(self, *, progress: bool = False, everything: bool = False) -> None:
         if self._platform_writes:
             return  # the database is not writable now: one up-to-date write later is enough
-        for event in self.platform_events.take_changed(progress=progress, everything=everything):
+        settled = self.platform_events.take_settled()  # first store who has taken their recovery over
+        for event in self.platform_events.take_changed(progress=progress, everything=everything or bool(settled)):
             self._store_platform("更新", event, lambda e=event: self._update_platform_row(e))
+        for event in settled:
+            self._settle_recovery(event)
+
+    def _settle_recovery(self, event: PlatformEvent) -> None:
+        def write() -> None:
+            row_id = self._platform_row(event)
+            if row_id is not None:
+                self._state_store.settle_platform_recovery(row_id)
+
+        self._store_platform("记录恢复通知的", event, write)
 
     def _send_platform_notices(self, *, retries: int | None = None) -> None:
         """Send what is due, one by one, each decided right before it goes out.
@@ -350,11 +362,13 @@ class AlertEngine:
         while failures < _PLATFORM_FAILURES_PER_ROUND:
             notice = self.platform_events.claim_notice(fresh_only=retries == 0)
             if notice is None:
+                self._platform_channel_failing = False
                 return
             if notice.retry and retries is not None:
                 retries -= 1
             stamp = notice.stamp or datetime.now().isoformat(timespec="seconds")
             failures = 0 if self._notify_platform_event(notice.action, notice.event, stamp) else failures + 1
+        self._platform_channel_failing = True
 
     def _store_platform(self, what: str, event: PlatformEvent, write: Callable[[], None]) -> None:
         """Queue one database write (ordering lock held); it runs now unless older ones are still failing."""
@@ -389,7 +403,7 @@ class AlertEngine:
                 "since": since.isoformat(timespec="seconds"), "age": round(event.age_seconds),
                 "left": dict(event.left), "unkeyed": list(event.unkeyed) if event.keys or event.left else [],
                 "recovering": {key: round(seconds, 1) for key, seconds in event.recovering.items()},
-                "merged_from": list(event.merged_from)}
+                "owes": event.owes, "merged_from": list(event.merged_from)}
 
     def _update_platform_row(self, event: PlatformEvent) -> None:
         row_id = self._platform_row(event)
@@ -401,13 +415,15 @@ class AlertEngine:
         return {
             "rule_key": event.rule_key, "closed_at": stamp, "title": event.title, "affected": event.affected,
             "row_id": self._platform_row(event), "note": self._silent_note(event),
-            "detail": {"merged_from": list(event.merged_from), "recovery_pending": self._recovery_matters(event)},
+            "detail": {"merged_from": list(event.merged_from), **({
+                "recovery_pending": True, "keys": dict(event.keys), "causes": [list(cause) for cause in event.causes],
+            } if self._recovery_matters(event) else {})},
         }
 
     @classmethod
     def _recovery_matters(cls, event: PlatformEvent) -> bool:
         """The operator was, or may have been, told of the opening: the recovery has to arrive."""
-        return cls._silent_note(event) is None and (event.open_notified or event.in_flight)
+        return cls._silent_note(event) is None and (event.open_notified or event.in_flight or event.owes)
 
     @staticmethod
     def _silent_note(event: PlatformEvent) -> str | None:
@@ -469,16 +485,11 @@ class AlertEngine:
             for row_id in sorted(rows - {None}):
                 self._state_store.mark_platform_event_notified(row_id)
 
-        def recovery_settled() -> None:
-            row_id = self._platform_row(event)
-            if row_id is not None:
-                self._state_store.settle_platform_recovery(row_id)
-
         with self._platform_io_lock:
             if action == "open" and delivered:
                 self._store_platform("记录送达的", event, opening_delivered)
             elif action == "close" and outcome is None:
-                self._store_platform("记录恢复通知的", event, recovery_settled)
+                self._settle_recovery(event)
         return delivered
 
     def _load_states(self) -> dict[str, dict[str, Any]]:
@@ -550,7 +561,8 @@ class AlertEngine:
             return self._process_device(target, result)
         finally:
             dispatch = self._platform_dispatch
-            if self.platform_events.notice_due() and not (dispatch is not None and dispatch()):
+            # With a failing channel only news is worth a round of its own; retries have the timed check.
+            if self.platform_events.notice_due(fresh_only=self._platform_channel_failing) and not (dispatch is not None and dispatch()):
                 self._send_platform_notices(retries=1)
 
     def _process_device(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
