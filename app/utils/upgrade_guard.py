@@ -1178,11 +1178,11 @@ def _backup_for(root: Path, backup: Path, state: dict) -> RestoreChoice:
     return RestoreChoice(backup, manifest, manifest_sha=digest)
 
 
-def _judged(root: Path, choice: RestoreChoice, origin: Origin, thorough: bool = False) -> RestoreChoice:
+def _judged(root: Path, choice: RestoreChoice, origin: Origin) -> RestoreChoice:
     """``choice``, blocked when it would replace data that ``origin`` does not account for."""
     if choice.blocked is not None or choice.path is None or choice.manifest is None:
         return choice
-    problem = overwrite_problem(root, choice.path, choice.manifest, origin, thorough=thorough)
+    problem = overwrite_problem(root, choice.path, choice.manifest, origin)
     if problem is None:
         return choice
     return replace(choice, blocked=UpgradeBlocked(
@@ -1194,17 +1194,17 @@ def _judged(root: Path, choice: RestoreChoice, origin: Origin, thorough: bool = 
         + f"\n如仍要恢复到备份时的数据（会覆盖当前数据），请明确指定目录：--restore-pre-upgrade \"{choice.path}\""))
 
 
-def _unfinished_choice(root: Path, thorough: bool) -> RestoreChoice:
+def _unfinished_choice(root: Path) -> RestoreChoice:
     try:
         journal = _read_journal(root)
     except UpgradeBlocked as exc:
         return RestoreChoice(blocked=_choice_blocked(root, exc.reason))
     choice = _backup_for(root, root / "data" / "backups" / journal["backup"], journal)
     # Every step done, only the journal not yet gone: as good as completed, the app may have run since.
-    return _judged(root, choice, Origin.of_upgrade(journal, finished=journal["phase"] == PHASE_CONFIG_MIGRATED), thorough)
+    return _judged(root, choice, Origin.of_upgrade(journal, finished=journal["phase"] == PHASE_CONFIG_MIGRATED))
 
 
-def _choice_without_record(root: Path, thorough: bool) -> RestoreChoice:
+def _choice_without_record(root: Path) -> RestoreChoice:
     """Backups from before upgrade-last.json existed.
 
     The newest one that rolls something back, as before; but which one the last upgrade
@@ -1222,10 +1222,10 @@ def _choice_without_record(root: Path, thorough: bool) -> RestoreChoice:
         if len(rolling) > 1 or unreadable:
             return RestoreChoice(pick["path"], pick, _choice_blocked(
                 root, f"没有 {RECORD_NAME}，而存在多份备份，自动选择可能用错误的备份覆盖当前数据库"))
-    return _judged(root, choice, Origin(finished=True, schema_to=SCHEMA_VERSION, config_to=CONFIG_VERSION), thorough)
+    return _judged(root, choice, Origin(finished=True, schema_to=SCHEMA_VERSION, config_to=CONFIG_VERSION))
 
 
-def default_restore(root: Path, *, thorough: bool = False) -> RestoreChoice:
+def default_restore(root: Path) -> RestoreChoice:
     """The one decision behind a default restore; the health page shows the same.
 
     1. a restore that was cut short - the same backup again;
@@ -1245,7 +1245,7 @@ def default_restore(root: Path, *, thorough: bool = False) -> RestoreChoice:
         if choice.blocked is not None:
             return replace(choice, blocked=UpgradeBlocked(
                 choice.blocked.reason, "上次恢复没有完成。" + _last_resort(root, choice.path)))
-        return _judged(root, choice, Origin(restoring=True), thorough)
+        return _judged(root, choice, Origin(restoring=True))
     try:
         record, unreadable = read_record(root), None
     except StateFileError as exc:
@@ -1258,15 +1258,15 @@ def default_restore(root: Path, *, thorough: bool = False) -> RestoreChoice:
             except StateFileError:
                 pass
         if not undone:
-            return _unfinished_choice(root, thorough)
+            return _unfinished_choice(root)
     if unreadable is not None:
         return RestoreChoice(blocked=unreadable)
     if record is None:
-        return _choice_without_record(root, thorough)
+        return _choice_without_record(root)
     if record["state"] == RESTORED:
         return RestoreChoice(record_backup_path(root, record), done=True)
     choice = _backup_for(root, record_backup_path(root, record), record)
-    return _judged(root, choice, Origin.of_upgrade(record, finished=True), thorough)
+    return _judged(root, choice, Origin.of_upgrade(record, finished=True))
 
 
 def pick_restore_backup(root: Path) -> dict | None:
@@ -1296,7 +1296,7 @@ def _pick(root: Path, directory: str | None) -> tuple[Path | None, str | None]:
     """(backup, digest its manifest must have) for the restore command."""
     if directory:
         return Path(directory).resolve(), None
-    choice = default_restore(root, thorough=True)
+    choice = default_restore(root)
     if choice.blocked is not None:
         raise choice.blocked
     return choice.path, choice.manifest_sha

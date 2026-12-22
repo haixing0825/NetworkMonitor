@@ -197,6 +197,12 @@ class InterruptedRestoreTests(_Guarded):
         self.assertEqual(json.loads(self.settings.read_text("utf-8"))["config_version"], CONFIG_VERSION - 1)
         return backup
 
+    def test_config_edited_after_a_cut_restore_is_kept(self) -> None:
+        self._half_restored()
+        edited = {**json.loads(self.settings.read_text("utf-8")), "k": "edited after the cut"}
+        self.settings.write_text(json.dumps(edited), encoding="utf-8")
+        self._assert_refused("settings.json")
+
     def _assert_blocked(self, backup: Path) -> None:
         before = self._files()
         with self.assertRaises(UpgradeBlocked) as cm:
@@ -378,38 +384,80 @@ class ReviewedGuardTests(_Guarded):
         ensure_upgrade_safe(self.root)
         self.assertEqual(self._db_state()[1:], (SCHEMA_VERSION, 21))
 
+    def _zero(self, start: int, size: int) -> None:
+        with self.db.open("r+b") as stream:
+            stream.seek(start)
+            stream.write(b"\0" * size)
+
+    def _single_file(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.close()
+
     def test_partly_damaged_database_can_be_restored(self) -> None:
-        for point in ("completed", "db_swapped"):
-            self._reset()
-            self._v3_db(rows=4000)
-            self._old_config("A")
-            if point == "completed":
-                ensure_upgrade_safe(self.root)
-            else:
-                self._kill_at(point)
+        self._v3_db(rows=4000)
+        self._old_config("A")
+        ensure_upgrade_safe(self.root)
+        self._single_file()
+        whole = self.db.read_bytes()
+        size = len(whole) // 20 // 4096 * 4096
+        for part in range(2, 20):
+            with self.subTest(part=part):
+                self.db.write_bytes(whole)
+                self._zero(len(whole) * part // 20 // 4096 * 4096, size)
+                choice = upgrade_guard.default_restore(self.root)
+                self.assertIsNone(choice.blocked, choice.blocked)
+
+    def _damage_an_index(self) -> None:
+        self._single_file()
+        con = sqlite3.connect(self.db)
+        page = con.execute("SELECT rootpage FROM sqlite_master WHERE name = 'idx_history_time'").fetchone()[0]
+        size = con.execute("PRAGMA page_size").fetchone()[0]
+        con.close()
+        self._zero((page - 1) * size, size)
+        con = sqlite3.connect(self.db)
+        with self.assertRaises(sqlite3.DatabaseError):
+            if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError
+        con.close()
+
+    def test_damage_does_not_excuse_overwriting_other_data(self) -> None:
+        def old() -> None:
+            self._v3_db(rows=33)
+
+        def other() -> None:
+            self._v4_db(rows=33)
             con = sqlite3.connect(self.db)
-            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.execute("UPDATE check_history SET target_name = 'other'")
+            con.commit()
             con.close()
-            whole = self.db.read_bytes()
-            for part in range(2, 20):
-                with self.subTest(point=point, part=part):
-                    start = len(whole) * part // 20 // 4096 * 4096
-                    end = start + len(whole) // 20 // 4096 * 4096
-                    self.db.write_bytes(whole[:start] + b"\0" * (end - start) + whole[end:])
-                    choice = upgrade_guard.default_restore(self.root, thorough=True)
-                    self.assertIsNone(choice.blocked, choice.blocked)
+
+        for point, put_back in (("completed", old), ("completed", other), ("backed_up", old)):
+            with self.subTest(point=point, data=put_back.__name__):
+                self._reset()
+                self._v3_db()
+                self._old_config("A")
+                if point == "completed":
+                    ensure_upgrade_safe(self.root)
+                else:
+                    self._kill_at(point)
+                put_back()
+                self._damage_an_index()
+                self._assert_refused()
 
     def test_config_that_cannot_be_read_is_not_taken_for_damaged(self) -> None:
         self._upgrade()
         self._old_config("B")
-        before, real = self._files(), Path.read_bytes
+        before, real = self._files(), Path.open
 
-        def denied(path: Path):
-            if path == self.settings:
+        def denied(path: Path, mode: str = "r", *args, **kwargs):
+            if path == self.settings and "r" in mode:
                 raise PermissionError(13, "denied")
-            return real(path)
+            return real(path, mode, *args, **kwargs)
 
-        with mock.patch.object(Path, "read_bytes", denied):
+        with mock.patch.object(Path, "open", denied), mock.patch("app.utils.fs_retry.time.sleep"), \
+                mock.patch.object(Path, "read_text", lambda path, **kw: denied(path, "r", **kw).read()), \
+                mock.patch.object(Path, "read_bytes", lambda path: denied(path, "rb").read()):
             self.assertEqual(self._restore()[0], 3)
         self.assertEqual(self._files(), before)
 
@@ -427,6 +475,16 @@ class ReviewedGuardTests(_Guarded):
         con.commit()
         con.close()
         self.assertEqual(self._restore()[0], 0)
+
+    def test_older_rows_of_another_database_are_compared(self) -> None:
+        self._upgrade()
+        self._write_row()
+        con = sqlite3.connect(self.db)
+        con.execute("DELETE FROM check_history WHERE id BETWEEN 10 AND 20")  # the newest is gone
+        con.execute("UPDATE check_history SET target_name = 'other'")
+        con.commit()
+        con.close()
+        self._assert_refused()
 
     def test_damaged_backup_is_not_blamed_on_the_live_database(self) -> None:
         backup = self._upgrade()
@@ -449,14 +507,6 @@ class ReviewedGuardTests(_Guarded):
         with mock.patch.object(Path, "unlink", unlink), mock.patch("app.utils.fs_retry.time.sleep"):
             self.assertEqual(self._restore()[0], 0)
         self.assertEqual(left, [0])
-
-    def test_config_edited_after_a_cut_restore_is_kept(self) -> None:
-        backup = self._upgrade()
-        with mock.patch("app.utils.upgrade_guard._sha256", side_effect=KeyboardInterrupt), \
-                self.assertRaises(KeyboardInterrupt):
-            restore_backup(self.root, backup)  # every file is back, not yet verified
-        self._old_config("B")
-        self._assert_refused("settings.json")
 
     def test_damaged_config_does_not_prevent_undoing_an_interrupted_upgrade(self) -> None:
         self._v3_db()

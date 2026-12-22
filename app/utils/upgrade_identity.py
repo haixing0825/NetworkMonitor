@@ -158,21 +158,6 @@ def _goes_on(db: Path, backup_db: Path) -> bool:
     return str(query(db, "SELECT MIN(check_time) FROM check_history")[0]) > str(newest[-1])
 
 
-def _is_damaged(db: Path) -> bool:
-    """SQLite finds the file itself broken. Reads all of it."""
-    wal = db.with_name(db.name + "-wal").exists()
-    try:
-        con = sqlite3.connect(db.resolve().as_uri() + ("?mode=ro" if wal else "?immutable=1"), uri=True)
-        try:
-            return con.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"
-        finally:
-            con.close()
-    except sqlite3.OperationalError:
-        return False
-    except sqlite3.DatabaseError:
-        return True
-
-
 def _migrated_config_sha(settings: Path) -> str | None:
     """Fingerprint of what the config step makes of ``settings`` (content, not layout); None if nothing."""
     try:
@@ -228,22 +213,19 @@ class Origin:
         return cls(finished=finished, schema_to=state.get("schema_to"), config_to=state.get("config_to"), journal=state)
 
 
-def overwrite_problem(
-    root: Path, backup: Path, manifest: dict[str, Any], origin: Origin, *, thorough: bool = False,
-) -> str | None:
+def overwrite_problem(root: Path, backup: Path, manifest: dict[str, Any], origin: Origin) -> str | None:
     """Why restoring ``backup`` could replace data that ``origin`` does not account for, else None.
 
     Judged separately for the database and the config, each only if the backup holds it.
     Missing or damaged data is no obstacle: that is when a restore is needed most. A single
     config file other than settings.json carries no version, so after a finished upgrade a
-    changed one counts as edited in the app. ``thorough`` reads a database that does not match
-    completely before calling it foreign rather than damaged (for the command, not the page).
+    changed one counts as edited in the app. Damage only excuses what it makes unreadable: a
+    database that can be read and does not match is foreign, however broken the rest of it is.
     """
     files = manifest.get("files")
     held = files if isinstance(files, dict) else {}
     if "monitor.db" in held and (problem := _database_problem(root, backup, held["monitor.db"], manifest, origin)):
-        if not (thorough and _is_damaged(Path(root) / "data" / "monitor.db")):
-            return problem
+        return problem
     return _config_problem(root, backup, held, manifest, origin)
 
 
@@ -275,13 +257,13 @@ def _database_problem(root: Path, backup: Path, info: dict, manifest: dict, orig
         if origin.restoring:
             if _is_exactly(db, info) or live > (manifest.get("schema_version") or 0):
                 return None
-            return f"当前数据库（{_fmt_ver(live)}）在上次恢复之后又有新的写入，或被替换过"
+            return f"当前数据库（{_fmt_ver(live)}）在上次恢复之后又有新的写入，或被替换过、已损坏"
         journal = origin.journal or {}
         if _is_exactly(db, info) or _is_exactly(db, journal.get("migrated_db")):
             return None
     except OSError as exc:
         return f"无法读取当前数据库 {db}（{exc}）"
-    return f"当前数据库（{_fmt_ver(live)}）在上次升级中断之后又有新的写入，或被替换过"
+    return f"当前数据库（{_fmt_ver(live)}）在上次升级中断之后又有新的写入，或被替换过、已损坏"
 
 
 def _config_problem(root: Path, backup: Path, held: dict, manifest: dict, origin: Origin) -> str | None:
