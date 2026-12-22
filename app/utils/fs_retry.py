@@ -15,6 +15,7 @@ from pathlib import Path
 
 # Waits between attempts (about 4.5 s in total).
 _RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0)
+_READ_DELAYS = (0.1, 0.2, 0.4, 0.8)
 _logger = logging.getLogger("network_monitor.files")
 
 
@@ -42,6 +43,18 @@ def replace_with_retry(source: Path, target: Path) -> None:
 def unlink_with_retry(path: Path) -> None:
     """``unlink(missing_ok=True)`` that rides out a short-lived lock on Windows before giving up."""
     _with_retry(lambda: Path(path).unlink(missing_ok=True), f"删除 {path}")
+
+
+def read_text_with_retry(path: Path) -> str:
+    """Read a small UTF-8 file that another program may hold for a moment (about 1.5 s in total)."""
+    for delay in _READ_DELAYS:
+        try:
+            return Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            if not transient_lock(exc):
+                raise
+            time.sleep(delay)
+    return Path(path).read_text(encoding="utf-8")
 
 
 def fsync_file(path: Path) -> None:
