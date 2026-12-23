@@ -16,6 +16,7 @@ from app.core.desktop_alert import as_bool
 from app.core.ops_reports import find_down_ancestor
 from app.core.platform_events import BASELINE_RULE, WINDOW_SECONDS, PlatformEvent, PlatformEventEngine
 from app.core.platform_notices import RECOVERY_KEEP_SECONDS
+from app.core.result_gate import ResultGate, Ticket, held
 from app.integrations.wechat import WeChatNotifier
 from app.utils.database import MonitorDatabase
 
@@ -198,7 +199,10 @@ class AlertEngine:
         self._platform_writes_failing = False
         self._platform_rows: dict[int, int] = {}  # event id -> database row
         self._restore_platform_events()
+        # Decides which results still count. The monitor tells it when monitoring stands still.
+        self.gate = ResultGate()
         self._states = self._load_states()
+        self._unsaved: set[str] = set()  # keys of states to be written once the gate is released
         self._warning_cooldowns: dict[str, datetime] = {}
         # Consecutive slow 'up' results per target, for slow_warning_consecutive.
         self._slow_streaks: dict[str, int] = {}
@@ -300,8 +304,8 @@ class AlertEngine:
         self._platform_dispatch = dispatch
 
     def platform_epoch(self) -> int:
-        """To be read when a check starts and passed to ``process`` with its result."""
-        return self.platform_events.epoch
+        """Identifies the current stretch of monitoring."""
+        return self.gate.epoch
 
     def tick_platform_events(self, *, evaluate: bool = True) -> None:
         """The scheduler's timed check: end waits and send or retry notifications without a new result.
@@ -310,13 +314,15 @@ class AlertEngine:
         say nothing about now; only what was already found is still delivered.
         """
         if not evaluate:
-            self.platform_events.restart_wait(new_epoch=False)
+            self.platform_events.restart_wait()
         with self._platform_io_lock:
             self._write_platform_state()
         self._platform_step(self.platform_events.tick if evaluate else lambda: ([], []), progress=True)
         self._send_platform_notices()
 
     def restart_platform_wait(self) -> None:
+        """Monitoring stands still: results collected before now have no effect any more."""
+        self.gate.advance()
         self.platform_events.restart_wait()
 
     def stop_platform_events(self) -> None:
@@ -567,62 +573,57 @@ class AlertEngine:
             except (TypeError, ValueError):
                 slow = False
         key = self._key(target)
-        with self._lock:
-            self._slow_streaks[key] = self._slow_streaks.get(key, 0) + 1 if slow else 0
+        self._slow_streaks[key] = self._slow_streaks.get(key, 0) + 1 if slow else 0
 
-    def process(self, target: dict[str, Any], result: dict[str, Any], *, epoch: int | None = None) -> str | None:
+    def process(
+        self, target: dict[str, Any], result: dict[str, Any], *, ticket: Ticket | None = None, epoch: int | None = None,
+    ) -> str | None:
         """Process one result, without holding state locks during webhook I/O.
 
         The platform rules come first (a baseline outage holds device alerts), but their
         notifications are sent after the device's own: a real fault never queues behind
         them. While the scheduler runs its platform worker sends them; otherwise this
-        thread does, but a backlog of retries is left to the timed check. ``epoch`` is
-        ``platform_epoch()`` at the time the check began.
+        thread does, but a backlog of retries is left to the timed check. ``ticket`` was
+        issued when the check began (or name its ``platform_epoch()``): without a valid one
+        the result has no effect.
         """
-        self._platform_step(lambda: self.platform_events.observe(target, result, epoch=epoch))
+        if ticket is None and epoch is not None:
+            ticket = self.gate.issue(target, epoch=epoch)
+        self._platform_step(lambda: self.platform_events.observe(target, result, ticket=ticket))
         try:
-            return self._process_device(target, result)
+            return self._process_device(target, result, ticket)
         finally:
             dispatch = self._platform_dispatch
             # With a failing channel only news is worth a round of its own; retries have the timed check.
             if self.platform_events.notice_due(fresh_only=self._platform_channel_failing) and not (dispatch is not None and dispatch()):
                 self._send_platform_notices(retries=1)
 
-    def _process_device(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
-        self._update_slow_streak(target, result)
-        t_name = str(target.get("name", ""))
-        if t_name:
-            with self._lock:
-                self._latest_status_by_name[t_name] = str(result.get("status", "unknown"))
-                self._targets_by_name.setdefault(t_name, target.copy())
-                down_ancestor = (
-                    find_down_ancestor(target, self._latest_status_by_name, self._targets_by_name)
-                    if result.get("status") == "down"
-                    else None
-                )
-            if down_ancestor:
-                self.logger.info("目标 %s 因上游 %s 故障，已抑制重复告警", t_name, down_ancestor)
-                return None
-
-        if self.platform_events.holds_device_alert(target):
-            key = self._key(target)
-            with self._lock:
-                first = key not in self._baseline_hold_logged
-                self._baseline_hold_logged.add(key)
-            if first:  # once per hold episode, not every cycle
-                self.logger.info("目标 %s 因全部内网基准点异常，已暂缓告警", t_name)
-            return None
-
-        if is_target_muted(target):
-            return None
-
+    def _process_device(
+        self, target: dict[str, Any], result: dict[str, Any], ticket: Ticket | None = None,
+    ) -> str | None:
+        baseline_down = self.platform_events.holds_device_alert(target)
         with self._lock:
-            action, content = self._reserve_notification(target, result)
+            with held(ticket) as valid:
+                if not valid:
+                    return None
+                if ticket is not None:
+                    target = self._with_current_switches(target)
+                action, content = self._judge_device(target, result, baseline_down)
+            self._persist_unsaved_locked()  # not while the gate is held
 
+        if action == "ancestor":
+            self.logger.info("目标 %s 因上游 %s 故障，已抑制重复告警", target.get("name", ""), content)
+            return None
+        if action == "baseline":
+            if content:  # once per hold episode, not every cycle
+                self.logger.info("目标 %s 因全部内网基准点异常，已暂缓告警", content)
+            return None
+        if action == "muted":
+            return None
         if action is None:
             # Check performance / SNMP resource / TLS expiry warnings on healthy checks.
             if target.get("alert_enabled", True) and result.get("status") == "up":
-                return self._maybe_send_warning(target, result)
+                return self._maybe_send_warning(target, result, ticket)
             return None
 
         if action == "correlation":
@@ -662,7 +663,44 @@ class AlertEngine:
             return "alert" if corrected else "recovery"
         return action if delivered else None
 
-    def _maybe_send_warning(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
+    def _with_current_switches(self, target: dict[str, Any]) -> dict[str, Any]:
+        """The target as it was checked, but with the alert switches as they are now."""
+        current = self._targets_by_name.get(str(target.get("name", "")))
+        if current is None or self._key(current) != self._key(target):
+            return target
+        switches = ("alert_enabled", "muted_until")
+        return {**{key: value for key, value in target.items() if key not in switches},
+                **{key: current[key] for key in switches if key in current}}
+
+    def _judge_device(
+        self, target: dict[str, Any], result: dict[str, Any], baseline_down: bool,
+    ) -> tuple[str | None, str]:
+        """Take one result into account and reserve what to send. In memory only: the gate is held."""
+        self._update_slow_streak(target, result)
+        t_name = str(target.get("name", ""))
+        if t_name:
+            self._latest_status_by_name[t_name] = str(result.get("status", "unknown"))
+            self._targets_by_name.setdefault(t_name, target.copy())
+            if result.get("status") == "down" and (
+                    ancestor := find_down_ancestor(target, self._latest_status_by_name, self._targets_by_name)):
+                return "ancestor", str(ancestor)
+        if baseline_down:
+            key = self._key(target)
+            first = key not in self._baseline_hold_logged
+            self._baseline_hold_logged.add(key)
+            return "baseline", t_name if first else ""
+        if is_target_muted(target):
+            return "muted", ""
+        return self._reserve_notification(target, result)
+
+    def _persist_unsaved_locked(self) -> None:
+        while self._unsaved:
+            key = self._unsaved.pop()
+            self._persist_state_locked(key, self._states[key])
+
+    def _maybe_send_warning(
+        self, target: dict[str, Any], result: dict[str, Any], ticket: Ticket | None = None,
+    ) -> str | None:
         try:
             required = max(1, int(self.settings.get("slow_warning_consecutive", 3) or 1))
         except (TypeError, ValueError):
@@ -677,7 +715,9 @@ class AlertEngine:
         key = self._key(target)
         now = datetime.now()
         cooldown = timedelta(minutes=max(5, int(self.settings.get("cooldown_minutes", 5))))
-        with self._lock:
+        with self._lock, held(ticket) as valid:
+            if not valid:
+                return None
             last = self._warning_cooldowns.get(key)
             if last is not None and now - last < cooldown:
                 return None
@@ -708,12 +748,12 @@ class AlertEngine:
             if state["alerted"] and self.settings.get("send_recovery_notification", True):
                 if not state["notifying"]:
                     state["notifying"] = "recovery"
-                    self._persist_state_locked(key, state)
+                    self._unsaved.add(key)
                     return "recovery", self._recovery_message(target, result)
                 return None, ""
             if not state["notifying"]:
                 state.update({"failures": 0, "alerted": False, "last_alert": None})
-                self._persist_state_locked(key, state)
+                self._unsaved.add(key)
             return None, ""
 
         state["failures"] += 1
@@ -736,7 +776,7 @@ class AlertEngine:
                 if len(distinct_names) >= corr_threshold:
                     state["alerted"] = True
                     state["last_alert"] = now
-                    self._persist_state_locked(key, state)
+                    self._unsaved.add(key)
                     if self._last_correlation_alert is None or now - self._last_correlation_alert >= cooldown:
                         self._last_correlation_alert = now
                         return "correlation", self._correlation_message(distinct_names, result.get("check_time", ""))
@@ -744,9 +784,9 @@ class AlertEngine:
                     return None, ""
 
             state["notifying"] = "alert"
-            self._persist_state_locked(key, state)
+            self._unsaved.add(key)
             return "alert", self._failure_message(target, result, state["failures"])
-        self._persist_state_locked(key, state)
+        self._unsaved.add(key)
         return None, ""
 
     @staticmethod

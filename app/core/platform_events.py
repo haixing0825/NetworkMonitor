@@ -44,8 +44,9 @@ A check of an open common or global event is, for that event, in one of these st
   so is a failure for another reason, once it has replaced the event's for that long;
 * a failure while recovering makes it affected again, silently.
 
-Freshness: only results since monitoring last began or resumed (``_fresh``) can open an
-event or hold one back; events that are open stay open until a new result says otherwise.
+Freshness: a result collected before monitoring stood still, or for a target that has changed
+since, is not recorded at all (``result_gate``). Only results since monitoring last began or
+resumed (``_fresh``) can open an event or hold one back; events that are open stay open until a new result says otherwise.
 """
 from __future__ import annotations
 
@@ -68,6 +69,7 @@ from app.core.platform_notices import (
     Recovery,
     Told,
 )
+from app.core.result_gate import Ticket, held
 from app.core.result_kinds import INTERNAL, KIND_LABELS
 from app.utils.database import MonitorDatabase
 
@@ -268,8 +270,6 @@ class PlatformEventEngine:
         # Checks that have reported since monitoring last began or resumed, and when that was.
         self._fresh: set[str] = set()
         self._fresh_since = float("-inf")
-        # Raised whenever monitoring stood still: tells results of checks begun before that.
-        self._epoch = 0
 
     def _setting(self, name: str) -> int:
         default, low, high = _SETTING_LIMITS[name]
@@ -568,12 +568,7 @@ class PlatformEventEngine:
                     due.append(self._snapshot(event, now))
             return due
 
-    @property
-    def epoch(self) -> int:
-        """Identifies the current stretch of monitoring; pass it to ``observe`` with a result."""
-        return self._epoch
-
-    def restart_wait(self, *, new_epoch: bool = True) -> None:
+    def restart_wait(self) -> None:
         """Monitoring stood still (sleep, pause): that time is neither waiting nor recovery, and
         results from before it open nothing until the check has reported again."""
         with self._lock:
@@ -581,7 +576,6 @@ class PlatformEventEngine:
             self._window.clear()
             self._fresh.clear()
             self._fresh_since = self._clock()
-            self._epoch += int(new_epoch)
             for event in self._open.values():
                 for clear in event.recovering.values():
                     clear.earlier, clear.first = clear.seconds(), None
@@ -616,19 +610,15 @@ class PlatformEventEngine:
             self._status.get(key) == "down" and key in self._fresh for key in self._baselines)
 
     def observe(
-        self, target: dict[str, Any], result: dict[str, Any], *, epoch: int | None = None,
+        self, target: dict[str, Any], result: dict[str, Any], *, ticket: Ticket | None = None,
     ) -> tuple[list[PlatformEvent], list[PlatformEvent]]:
-        """Record one result; return (events opened now, events closed now).
-
-        ``epoch`` is the one in which the check began: a result from an earlier one was
-        collected before a pause or a sleep and says nothing about now.
-        """
+        """Record one result, if its ticket is still good; return (events opened now, events closed now)."""
         key = MonitorDatabase.target_key(target)
         name = str(target.get("name", ""))
         check_type = str(target.get("check_type", "")).lower()
         kind = str(result.get("error_kind") or INTERNAL) if result.get("status") == "unknown" else None
-        with self._lock:
-            if epoch is not None and epoch != self._epoch:
+        with self._lock, held(ticket) as valid:
+            if not valid:
                 return [], []
             now = self._clock()
             if kind and self._latest.get(key) != kind:

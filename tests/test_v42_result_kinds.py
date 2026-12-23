@@ -11,6 +11,7 @@ from pysnmp.error import PySnmpError
 
 from app.core import http_check, ping_check, snmp_check, tcp_check
 from app.core.monitor import MonitorEngine
+from app.core.result_gate import ResultGate
 from app.core.result_kinds import ensure_kind, make_result, status_for_kind
 
 
@@ -185,6 +186,7 @@ class MonitorKindTests(unittest.TestCase):
 
     def _run(self, target):
         engine = self._engine()
+        engine.gate = ResultGate()
         engine._check_target(target, None)
         return engine.event_queue.put.call_args_list[0].args[0]["result"]
 

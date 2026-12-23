@@ -12,6 +12,7 @@ from typing import Any, Callable
 from app.core import http_check, ping_check, snmp_check, tcp_check
 from app.core.alert import AlertEngine
 from app.core.daily_report import build_daily_report
+from app.core.result_gate import ResultGate, Ticket
 from app.core.result_kinds import INTERNAL, ensure_kind, make_result
 from app.utils.database import MonitorDatabase
 
@@ -23,6 +24,7 @@ CHECKERS: dict[str, Callable[[str], dict[str, object]]] = {
 
 CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
 INSPECTION_RUN_KEY = "_inspection_run_id"
+TICKET_KEY = "_result_ticket"
 REPORT_CHECK_INTERVAL_SECONDS = 30
 LAST_REPORT_DATE_KEY = "last_daily_report_date"
 LAST_BACKUP_DATE_KEY = "last_config_backup_date"
@@ -98,6 +100,10 @@ class MonitorEngine:
         self.targets = targets
         self.database = database
         self.alert_engine = alert_engine
+        gate = getattr(alert_engine, "gate", None)
+        self.gate = gate if isinstance(gate, ResultGate) else ResultGate()
+        self.gate.set_targets(targets)
+        self.gate.asleep = self._unnoticed_sleep
         if hasattr(self.alert_engine, "update_targets_topology"):
             self.alert_engine.update_targets_topology(targets)
         self.event_queue = event_queue
@@ -120,6 +126,8 @@ class MonitorEngine:
         self._heartbeat: float | None = None
         # Keys that came due but were skipped (still in flight) or failed to submit; kept until they run.
         self._backlog: set[str] = set()
+        # Keys whose running check will not count: due again as soon as it is out of the way.
+        self._recheck: set[str] = set()
         self._last_inspection_run_id: str | None = None
         self._last_report_date: date | None = None
         self._report_suppressed_today: bool = False
@@ -155,7 +163,8 @@ class MonitorEngine:
                     return False
                 return True
             if self._thread is not None:
-                self._call_alert_engine("restart_platform_wait")  # it stood still since stop()
+                self._stand_still()  # since stop()
+                self._heartbeat = self.clock()
             self._stop_event = threading.Event()
             self._next_run.clear()
             self._next_platform_tick = 0.0
@@ -178,6 +187,7 @@ class MonitorEngine:
         if stop_event is None:
             return
         stop_event.set()
+        self.gate.advance()
         self._wake_event.set()
         self.logger.info("已请求停止监控引擎")
 
@@ -213,7 +223,7 @@ class MonitorEngine:
             # Keep only the recent periods the daily report can still mention.
             cutoff = stamp - timedelta(days=2)
             self._pause_periods = [p for p in self._pause_periods if p[1] is None or p[1] >= cutoff]
-        self._call_alert_engine("restart_platform_wait")
+        self._stand_still()
         self.logger.info("监控已暂停（%s 起）", stamp.strftime("%Y-%m-%d %H:%M"))
 
     def resume(self, now: datetime | None = None) -> None:
@@ -222,7 +232,7 @@ class MonitorEngine:
         # Results of checks begun before the pause, and all earlier ones, say nothing about now.
         # Before the scheduler may dispatch again, so that no new check carries the old epoch.
         if self._paused:
-            self._call_alert_engine("restart_platform_wait")
+            self._stand_still()
         with self._lock:
             if not self._paused:
                 return
@@ -275,6 +285,7 @@ class MonitorEngine:
 
     def update_targets(self, targets: list[dict[str, Any]]) -> None:
         """Replace the scheduler's targets after GUI configuration is saved."""
+        self.gate.set_targets(targets)
         with self._lock:
             self.targets = targets
             self._next_run.clear()
@@ -391,6 +402,9 @@ class MonitorEngine:
             for target in targets:
                 key = MonitorDatabase.target_key(target)
                 self._inflight.discard(key)
+                if key in self._recheck:
+                    self._recheck.discard(key)
+                    self._next_run.pop(key, None)
                 self._backlog.discard(key)
 
     def _queue_checks(
@@ -403,7 +417,7 @@ class MonitorEngine:
     ) -> list[dict[str, Any]]:
         submitted: list[dict[str, Any]] = []
         for target in targets:
-            task_target = target.copy()
+            task_target = {**target, TICKET_KEY: self.gate.issue(target, listed=True)}
             if inspection_run_id:
                 task_target[INSPECTION_RUN_KEY] = inspection_run_id
             try:
@@ -436,14 +450,14 @@ class MonitorEngine:
         last_wall = time.time()
         resume_grace_until = 0.0
         while not stop_event.is_set():
-            self._heartbeat = self.clock()
             now = time.monotonic()
             curr_wall = time.time()
             if detect_sleep_resume(last_wall, curr_wall):
                 resume_grace_until = now + WAKE_GRACE_SECONDS
                 self.logger.info("检测到系统休眠唤醒，延迟 %.0f 秒恢复检测以等待网卡就绪", WAKE_GRACE_SECONDS)
-                self._call_alert_engine("restart_platform_wait")  # hours asleep are no hours of waiting
+                self._stand_still()  # before the heartbeat, which is how others see the sleep
             last_wall = curr_wall
+            self._heartbeat = self.clock()
 
             if now >= self._next_cleanup:
                 self._next_cleanup = now + CLEANUP_INTERVAL_SECONDS
@@ -694,20 +708,21 @@ class MonitorEngine:
             return False
         return True
 
-    def _just_woken(self) -> bool:
-        """The computer slept during this check and the scheduler has not noticed yet."""
-        heartbeat = self._heartbeat
-        return heartbeat is not None and detect_sleep_resume(heartbeat, self.clock())
+    def _unnoticed_sleep(self) -> float | None:
+        """The last heartbeat, if the computer slept since and the scheduler has not noticed yet."""
+        heartbeat, stop_event = self._heartbeat, self._stop_event
+        if heartbeat is None or (stop_event is not None and stop_event.is_set()) \
+                or not detect_sleep_resume(heartbeat, self.clock()):
+            return None
+        return heartbeat
 
-    def _check_target(self, task_target: dict[str, Any], stop_event: threading.Event | None) -> None:
-        """Execute one network check; internal persistence failures never change it to down."""
-        target = task_target.copy()
-        inspection_run_id = str(target.pop(INSPECTION_RUN_KEY, "") or "") or None
-        if stop_event and stop_event.is_set():
-            return
-        read_epoch = getattr(self.alert_engine, "platform_epoch", None)
-        epoch = read_epoch() if callable(read_epoch) else None
+    def _stand_still(self) -> None:
+        """Monitoring pauses, stops or goes on after that: results of checks begun before do not count."""
+        self._call_alert_engine("restart_platform_wait")
+        if getattr(self.alert_engine, "gate", None) is not self.gate:  # else that has advanced it
+            self.gate.advance()
 
+    def _run_checker(self, target: dict[str, Any]) -> dict[str, Any]:
         try:
             check_type = str(target.get("check_type", "")).lower()
             if check_type == "snmp":
@@ -747,43 +762,83 @@ class MonitorEngine:
         except Exception as error:  # Per V4.2 R2.1 a checker failure is a collector error, not a device failure.
             self.logger.exception("检测目标 %s 时发生异常", target.get("name", "未知"))
             result = make_result(INTERNAL, error_msg=str(error))
+        return result
 
+    def _check_target(self, task_target: dict[str, Any], stop_event: threading.Event | None) -> None:
+        """Execute one network check; internal persistence failures never change it to down.
+
+        Its result takes effect in several places, each of which asks the ticket itself: the
+        history (here), the local alarm (runtime), device alerts and platform events (alert engine).
+        """
+        target = task_target.copy()
+        inspection_run_id = str(target.pop(INSPECTION_RUN_KEY, "") or "") or None
+        queued: Ticket | None = target.pop(TICKET_KEY, None)
         if stop_event and stop_event.is_set():
             return
-        result = ensure_kind(result)
+        ticket = queued.begin() if queued is not None else self.gate.issue(target)
+        if stop_event is not None and self._paused:
+            return  # due before the pause, but still waiting for a worker
+        if not ticket.is_current():
+            self._discard(target, inspection_run_id)
+            return
+        result = ensure_kind(self._run_checker(target))
+        if stop_event and stop_event.is_set():
+            return
         result["check_time"] = datetime.now().isoformat(timespec="seconds")
         storage_errors: list[str] = []
         try:
-            self.database.save_result(target, result)
+            if isinstance(self.database, MonitorDatabase):
+                current = self.database.save_result(target, result, is_current=ticket.is_current)
+            else:
+                self.database.save_result(target, result)
+                current = ticket.is_current()
         except Exception as error:
             # The check did run. Keep its real up/down state visible and make
             # the data-store issue explicit instead of producing a false alarm.
             self.logger.exception("保存检测结果失败：%s", target.get("name", "未知"))
             storage_errors.append(f"检测结果未保存：{error}")
+            current = ticket.is_current()
+        if not current:
+            self._discard(target, inspection_run_id)
+            return
 
         # Let the Tk main loop reflect a real outage immediately.  A WeCom
         # webhook can be slow or unavailable exactly when the network is
         # broken; local sound/light alerts must not wait for that I/O.
-        event: dict[str, Any] = {"event": "result", "target": target, "result": result}
+        event: dict[str, Any] = {"event": "result", "target": target, "result": result, "ticket": ticket}
         if storage_errors:
             event["storage_error"] = "；".join(storage_errors)
         self.event_queue.put(event)
 
         try:
-            if isinstance(epoch, int):
-                self.alert_engine.process(target, result, epoch=-1 if self._just_woken() else epoch)
+            if isinstance(self.alert_engine, AlertEngine):
+                self.alert_engine.process(target, result, ticket=ticket)
             else:
                 self.alert_engine.process(target, result)
         except Exception:
             self.logger.exception("处理目标告警状态失败：%s", target.get("name", "未知"))
+        self._record_inspection(inspection_run_id, target, result)
 
+    def _discard(self, target: dict[str, Any], inspection_run_id: str | None) -> None:
+        """The result says nothing about now: it is not stored and has no effect. Check again soon."""
+        self.logger.info("检测期间监控暂停过、电脑休眠过或目标已更改，忽略本次结果：%s", target.get("name", "未知"))
+        key = MonitorDatabase.target_key(target)
+        with self._lock:
+            if key in self._inflight:
+                self._recheck.add(key)
+        result = make_result(INTERNAL, error_msg="检测期间监控暂停过或目标已更改，结果作废，请重测")
+        result["check_time"] = datetime.now().isoformat(timespec="seconds")
+        self._record_inspection(inspection_run_id, target, result)
+
+    def _record_inspection(self, inspection_run_id: str | None, target: dict[str, Any], result: dict[str, Any]) -> None:
+        if not inspection_run_id:
+            return
         inspection_summary: dict[str, Any] | None = None
-        if inspection_run_id:
-            try:
-                inspection_summary = self.database.record_inspection_result(inspection_run_id, target, result)
-            except Exception as error:
-                self.logger.exception("保存巡检批次结果失败：%s", target.get("name", "未知"))
-                self.event_queue.put({"event": "inspection_error", "message": f"巡检批次未更新：{error}"})
+        try:
+            inspection_summary = self.database.record_inspection_result(inspection_run_id, target, result)
+        except Exception as error:
+            self.logger.exception("保存巡检批次结果失败：%s", target.get("name", "未知"))
+            self.event_queue.put({"event": "inspection_error", "message": f"巡检批次未更新：{error}"})
 
         if inspection_summary is not None:
             progress_event = {"event": "inspection_progress", "run_id": inspection_run_id, "summary": inspection_summary}

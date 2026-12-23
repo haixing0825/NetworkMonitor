@@ -28,6 +28,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
+from app.core.result_gate import Ticket, held
 from app.core.sound import play_alert_beep
 from app.integrations.notifiers import scrub_error
 from app.utils.database import MonitorDatabase
@@ -193,7 +194,8 @@ class MonitorRuntime:
     def _handle_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("event")
         if event_type == "result":
-            self._handle_result(event["target"], event["result"], str(event.get("storage_error", "")))
+            self._handle_result(event["target"], event["result"], str(event.get("storage_error", "")),
+                                event.get("ticket"))
         elif event_type in INSPECTION_EVENTS:
             self._handle_inspection(event_type, event)
         elif event_type == "platform_event":
@@ -221,9 +223,14 @@ class MonitorRuntime:
             last = dict(self._last_storage_failure) if self._last_storage_failure else None
             return {"count": len(self._storage_errors), "last": last}
 
-    def _handle_result(self, target: dict[str, Any], result: dict[str, Any], storage_error: str) -> None:
+    def _handle_result(
+        self, target: dict[str, Any], result: dict[str, Any], storage_error: str, ticket: Ticket | None = None,
+    ) -> None:
         key = target_key(target)
-        with self._lock:
+        with self._lock, held(ticket) as valid:
+            if not valid:
+                self.logger.debug("忽略已过时的检测结果：%s", target.get("name", "未知目标"))
+                return
             # A check can finish after its target was deleted or edited: resolve
             # it against the saved configuration so a queued result can neither
             # resurrect a deleted target nor bypass an alert switch just turned off.

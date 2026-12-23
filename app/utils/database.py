@@ -5,6 +5,7 @@ import json
 import sqlite3
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -498,13 +499,20 @@ class MonitorDatabase:
         finally:
             connection.close()
 
-    def save_result(self, target: dict[str, Any], result: dict[str, Any]) -> None:
+    def save_result(
+        self, target: dict[str, Any], result: dict[str, Any], *, is_current: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Append one result to the history. ``is_current`` is asked once writing may begin, which can
+        take a while: if it says no, nothing is stored and False is returned."""
         metrics = dict(result.get("metrics") or {}) if isinstance(result.get("metrics"), dict) else {}
         if result.get("tls_days_left") is not None and "tls_days_left" not in metrics:
             metrics["tls_days_left"] = result["tls_days_left"]
         metrics_json = json.dumps(metrics, ensure_ascii=False, separators=(",", ":")) if metrics else ""
         connection = self._connect()
         try:
+            connection.execute("BEGIN IMMEDIATE")
+            if is_current is not None and not is_current():
+                return False
             connection.execute(
                 """INSERT INTO check_history
                 (target_name, target_addr, check_type, status, latency, error_msg, check_time, detail, metrics_json,
@@ -517,6 +525,7 @@ class MonitorDatabase:
                 ),
             )
             connection.commit()
+            return True
         finally:
             connection.close()
 
