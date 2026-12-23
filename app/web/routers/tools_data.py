@@ -733,7 +733,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         normalized = [normalize_target(t) for t in migrate_targets_list(new_targets)]
         snapshot = runtime.get_state_snapshot()
         current = snapshot["targets"]
-        matched = match(normalized, current)
+        matched = await asyncio.to_thread(match, normalized, current)
         warnings += _secrets_cleared_by(snapshot["settings"], snapshot["targets"], new_settings, normalized)
         lost = [window for window in stored_windows(snapshot["settings"]) if window not in usable]
         if lost:
@@ -743,9 +743,10 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
                 current = runtime.get_state_snapshot()["targets"]
                 matched = match(normalized, current)
                 runtime.save_targets_and_settings(matched.targets, new_settings)
+        present = {id(target) for target in current}
         conflicts = [
             {"index": index, **{name: normalized[index][name] for name in ("name", "address", "check_type")},
-             "conflicts": [found.view(present=any(found.other is t for t in current)) for found in own]}
+             "conflicts": [found.view(present=id(found.other) in present) for found in own]}
             for index, own in enumerate(matched.conflicts) if own]
         return {"targets": len(normalized), "applied": not dry_run, "warnings": warnings, "conflicts": conflicts,
                 "kept": matched.kept, "added": len(normalized) - matched.kept, "gone": matched.gone}

@@ -1,3 +1,4 @@
+import type { UnclaimedMark } from "../utils/identity";
 export type BackendStatus = "up" | "down" | "unknown" | "disabled";
 /** UI status: backend status plus derived slow-warning and upstream-suppressed states. */
 export type UiStatus = BackendStatus | "warn" | "suppressed";
@@ -67,6 +68,11 @@ export interface TargetRow {
   error_kind_label?: string;
   error_kind_hint?: string;
   baseline?: boolean;
+  /** The device (asset) and its check; the other checks of the same device; what it may be the same as. */
+  asset_id?: string;
+  check_id?: string;
+  asset_checks?: { key: string; name: string; address: string; check_type: string }[];
+  unclaimed?: UnclaimedMark[];
   [field: string]: unknown;
 }
 

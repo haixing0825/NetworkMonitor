@@ -31,6 +31,8 @@ interface Detail {
   warranty_days_left: number | null;
   snmp: SnmpLive | null;
   target: TargetRow;
+  /** Devices that this one took the place of. */
+  replaces?: { asset_id: string; name: string; asset_tag: string; retired_at: string }[];
 }
 
 const props = withDefaults(
@@ -43,7 +45,7 @@ const props = withDefaults(
   { readonlyMode: () => isReadonlyMode(), onSaveQuickMeta: undefined },
 );
 const open = defineModel<boolean>("open", { default: false });
-const emit = defineEmits<{ edit: [target: TargetRow] }>();
+const emit = defineEmits<{ edit: [target: TargetRow]; replace: [target: TargetRow]; claim: [target: TargetRow] }>();
 
 const store = useMonitorStore();
 const hours = ref("24");
@@ -62,6 +64,22 @@ const row = computed<TargetRow | null>(() => {
   if (!props.target) return null;
   return store.targets.find((t) => t.key === props.target!.key) ?? props.target;
 });
+const assetBusy = ref(false);
+const others = computed(() => store.targets.filter((t) => t.key !== row.value?.key).sort((a, b) => a.name.localeCompare(b.name, "zh")));
+/** The ledger (number, place, owner, warranty) belongs to the device: its checks share it. */
+async function setAsset(other: string | null): Promise<void> {
+  if (!row.value || other === "") return;
+  assetBusy.value = true;
+  try {
+    await api.put(`/targets/${encodeKey(row.value.key)}/asset`, { with: other });
+    await store.fetchSnapshotOnce();
+    showToast(other ? "已归为同一台设备" : "已拆分为单独的设备");
+  } catch (error) {
+    toastError(error, "修改所属设备失败");
+  } finally {
+    assetBusy.value = false;
+  }
+}
 const status = computed(() => (row.value ? uiStatus(row.value) : "unknown"));
 const unknownLabelText = computed(() => (row.value && status.value === "unknown" ? unknownText(row.value) : ""));
 const unknownHintText = computed(() => (row.value && status.value === "unknown" ? unknownHint(row.value) : ""));
@@ -319,6 +337,24 @@ defineExpose({ startDiag: (kind: "ping" | "traceroute") => terminal.value?.start
         </ol>
       </section>
 
+      <section v-if="!readonlyMode" class="device">
+        <div class="sheet-section-head">
+          <span class="sheet-section-title">所属设备</span>
+          <NmButton size="sm" @click="emit('replace', row)">更换硬件…</NmButton>
+        </div>
+        <div class="sheet-card">
+          <p v-if="row.unclaimed?.length">待认领：{{ row.unclaimed.map((m) => `${m.label}（「${m.name}」）`).join("；") }}。<button type="button" class="link-btn" @click="emit('claim', row)">确认归属…</button></p>
+          <p v-if="row.asset_checks?.length">同一台设备的其他检查项：{{ row.asset_checks.map((c) => `「${c.name}」`).join("、") }}。<button type="button" class="link-btn" :disabled="assetBusy" @click="setAsset(null)">拆分为单独的设备</button></p>
+          <label v-else class="join">与其他目标是同一台设备
+            <select class="apple-select" value="" :disabled="assetBusy" aria-label="选择同一台设备的目标" @change="setAsset(($event.target as HTMLSelectElement).value)">
+              <option value="">选择目标…</option>
+              <option v-for="t in others" :key="t.key" :value="t.key">{{ t.name }}（{{ t.address }}）</option>
+            </select>
+          </label>
+          <p v-for="old in detail?.replaces ?? []" :key="old.asset_id" class="muted-text">{{ formatCheckTime(old.retired_at) }} 更换了硬件，原设备{{ old.asset_tag ? `资产编号 ${old.asset_tag}` : "没有资产编号" }}</p>
+        </div>
+      </section>
+
       <section v-if="!readonlyMode">
         <div class="sheet-section-head">
           <span class="sheet-section-title">运维备注</span>
@@ -331,6 +367,10 @@ defineExpose({ startDiag: (kind: "ping" | "traceroute") => terminal.value?.start
 </template>
 
 <style scoped>
+.device .sheet-card { display: grid; gap: 8px; font-size: 13px; }
+.device p { margin: 0; overflow-wrap: anywhere; }
+.join { display: grid; gap: 4px; font-size: 12.5px; color: var(--ink-secondary); }
+.link-btn { border: 0; background: none; padding: 0; color: var(--accent); font-size: 13px; cursor: pointer; }
 .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 14px; }
 .facts > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .facts strong { font-weight: 600; color: var(--ink); }

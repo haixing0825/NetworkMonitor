@@ -3,7 +3,7 @@ import { DropdownMenuContent, DropdownMenuItem, DropdownMenuPortal, DropdownMenu
 import type { TargetRow } from "../../types/monitor";
 
 export type RowAction =
-  | "detail" | "edit" | "duplicate" | "mute30" | "mute120" | "maintenance" | "unmute"
+  | "detail" | "edit" | "duplicate" | "replace" | "mute30" | "mute120" | "maintenance" | "unmute"
   | "ping" | "traceroute" | "ssh" | "rdp" | "browser" | "delete";
 
 defineProps<{ row: TargetRow }>();
@@ -19,6 +19,7 @@ const emit = defineEmits<{ action: [action: RowAction] }>();
         <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'detail')">查看详情</DropdownMenuItem>
         <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'edit')">编辑目标</DropdownMenuItem>
         <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'duplicate')">复制目标</DropdownMenuItem>
+        <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'replace')">更换硬件…</DropdownMenuItem>
         <DropdownMenuSeparator class="nm-menu-sep" />
         <template v-if="row.muted">
           <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'unmute')">取消静默</DropdownMenuItem>

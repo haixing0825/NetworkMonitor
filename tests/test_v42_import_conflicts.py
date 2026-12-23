@@ -4,12 +4,13 @@ from __future__ import annotations
 import csv
 import io
 import json
+import time
 import unittest
 import zipfile
 from typing import Any
 
 from app.core.identity import without_ids
-from app.core.import_conflicts import find_conflicts, host_of, mark_shared_addresses
+from app.core.import_conflicts import MAX_HINTS, find_conflicts, host_of, mark_shared_addresses, match_configuration, merge
 from app.core.target_schema import normalize_target
 from tests.test_local_targets_api import LocalApiHarness
 
@@ -31,6 +32,16 @@ class ConflictTests(unittest.TestCase):
         for address, host in (("HTTP://Portal.Example/x", "portal.example"), ("10.0.0.1:443", "10.0.0.1"), ("fe80::1", "fe80::1"),
                               (" SW1 ", "sw1"), ("http://[::1", "http://[::1")):
             self.assertEqual(host_of({"address": address}), host)
+
+    def test_many_checks_of_one_server(self) -> None:
+        pages = [{"name": f"页面{i}", "address": f"https://p.example/{i}", "check_type": "http"} for i in range(6000)]
+        began = time.monotonic()
+        marked = mark_shared_addresses(pages)
+        merged = merge(pages, [], {}, lambda target, names: target)
+        matched = match_configuration(pages, marked, {})
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual({len(t["unclaimed"]) for t in marked[MAX_HINTS:]}, {MAX_HINTS})
+        self.assertEqual((len(merged.created), len(merged.unclaimed), matched.kept), (6000, 5999, 6000))
 
     def test_first_ids(self) -> None:
         marked = mark_shared_addresses([dict(T), {**T, "name": "SW1 网页", "check_type": "http", "address": "http://10.0.0.1"}, {**T, "name": "B", "address": "b"}])
@@ -102,6 +113,10 @@ class BatchImportTests(ApiCase):
         old = normalize_target(self._targets()[0])
         self._import("核心,10.0.0.1", _0={"action": "update", "with": KEY})
         self.assertEqual(self._targets()[0], {**old, "name": "核心"})
+
+    def test_the_old_address_is_free_after_an_update(self) -> None:
+        answer = self._import("SW1,10.0.0.9\nSW1,10.0.0.1", _0={"action": "update", "with": KEY})
+        self.assertEqual((answer["updated"], answer["created"], answer["skipped"]), (["SW1"], ["SW1 (10.0.0.1)"], []))
 
     def test_decisions_that_do_not_fit(self) -> None:
         for text, decision in (("SW1,10.0.0.9", {"action": "update", "with": "gone|x|ping"}), ("SW1,10.0.0.9", {"action": "same_asset"}),

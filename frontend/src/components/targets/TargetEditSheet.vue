@@ -193,6 +193,7 @@ async function save(): Promise<void> {
 
       <fieldset>
         <legend>资产信息</legend>
+        <p v-if="target?.asset_checks?.length" class="muted-text shared">与同一台设备的{{ target.asset_checks.map((c) => `「${c.name}」`).join("、") }}共用（备注除外）。</p>
         <div class="row2">
           <label class="field"><span>资产编号</span><input v-model.trim="draft.asset_tag" maxlength="80" /></label>
           <label class="field"><span>位置 / 机柜</span><input v-model.trim="draft.location" maxlength="120" /></label>
@@ -224,6 +225,7 @@ async function save(): Promise<void> {
 </template>
 
 <style scoped>
+.shared { margin: 0; font-size: 12.5px; }
 /* Field, fieldset and row2 styles live in styles/forms.css. */
 .switches { display: flex; gap: 20px; }
 .sw { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink); }

@@ -18,7 +18,7 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from app.core import snmp_check
 from app.core.maintenance import Window
 from app.core.assets import validate_warranty_date, warranty_days_left
-from app.core.identity import LEDGER_FIELDS, new_id, without_ids
+from app.core.identity import LEDGER_FIELDS, new_id, triple_of, without_ids
 from app.core.import_conflicts import (
     already_there, claimed, find_conflicts, join_asset, merge, resolve, share_ledger, unclaimed_view,
 )
@@ -165,12 +165,13 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         """What an import would meet; nothing is stored. ``index`` counts the lines that were understood."""
         parsed, errors = parsed_import(body)
         targets = current_targets()
-        items = []
+        places, present, items = {triple_of(t): at for at, t in enumerate(targets)}, {id(t) for t in targets}, []
         for index, (target, conflicts) in enumerate(zip(parsed, find_conflicts(parsed, targets), strict=True)):
-            there = already_there(target, [*targets, *parsed[:index]]) is not None
+            there = already_there(target, places) is not None
+            places.setdefault(triple_of(target), index)
             items.append({"index": index, "name": target["name"], "address": target["address"], "check_type": target["check_type"],
                           "exists": there, "conflicts": [] if there else [
-                              found.view(present=any(found.other is t for t in targets), skip=True) for found in conflicts]})
+                              found.view(present=id(found.other) in present, skip=True) for found in conflicts]})
         return {"items": items, "errors": errors}
 
     @router.post("/targets/batch-import")

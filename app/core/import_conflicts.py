@@ -5,12 +5,12 @@ in as a target of its own and marked ``unclaimed``: it is monitored, and nothing
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from app.core.identity import LEDGER_FIELDS, new_id, triple_of, without_ids
+from app.core.identity import LEDGER_FIELDS, Triple, new_id, triple_of, without_ids
 
 Target = dict[str, Any]
 KINDS = {
@@ -19,6 +19,7 @@ KINDS = {
     "other_protocol": "地址相同，检测方式不同",
     "other_address": "资产编号相同，地址不同",
 }
+MAX_HINTS = 8  # for one target: a hundred pages of one server say no more than the first few
 UPDATE, SAME_ASSET, SEPARATE, UNCLAIMED, SKIP = "update", "same_asset", "separate", "unclaimed", "skip"
 
 
@@ -57,7 +58,8 @@ def _kind(new: Target, other: Target) -> str | None:
 
 
 def find_conflicts(new: list[Target], existing: Iterable[Target], *, among_new: bool = True) -> list[list[Conflict]]:
-    """For each of ``new``: what it may be the same as. ``among_new``: earlier ones of ``new`` count too."""
+    """For each of ``new``: what it may be the same as, at most ``MAX_HINTS`` each, those of ``existing``
+    first. ``among_new``: earlier ones of ``new`` count too."""
     by_hint: dict[tuple[str, str], list[Target]] = {}
 
     def hints(target: Target) -> list[tuple[str, str]]:
@@ -66,13 +68,14 @@ def find_conflicts(new: list[Target], existing: Iterable[Target], *, among_new: 
 
     def remember(target: Target) -> None:
         for hint in hints(target):
-            by_hint.setdefault(hint, []).append(target)
+            if len(known := by_hint.setdefault(hint, [])) < MAX_HINTS:
+                known.append(target)
     for target in existing:
         remember(target)
     found = []
     for index, target in enumerate(new):
         others = {id(other): other for hint in hints(target) for other in by_hint.get(hint, ())}
-        found.append([Conflict(index, kind, other) for other in others.values() if (kind := _kind(target, other)) is not None])
+        found.append([Conflict(index, kind, other) for other in others.values() if (kind := _kind(target, other)) is not None][:MAX_HINTS])
         if among_new:
             remember(target)
     return found
@@ -161,11 +164,13 @@ def merge(new: list[Target], existing: list[Target], decisions: dict[str, Any],
     done = Merged(list(existing), [], [], [], [], [])
     conflicts = find_conflicts(new, existing)
     where = {id(target): at for at, target in enumerate(existing)}  # in the new list; nothing is taken out of it
+    places = {triple_of(target): at for at, target in enumerate(existing)}
+    names = {str(target.get("name", "")) for target in existing}
     for index, target in enumerate(new):
         decision = decisions.get(str(index))
         decision = decision if isinstance(decision, dict) else {}
         action, name = str(decision.get("action") or UNCLAIMED), str(target["name"])
-        if action == SKIP or (there := already_there(target, done.targets)) is not None:
+        if action == SKIP or (there := already_there(target, places)) is not None:
             done.skipped.append(name)
             if action != SKIP:
                 where[id(target)] = there
@@ -178,12 +183,14 @@ def merge(new: list[Target], existing: list[Target], decisions: dict[str, Any],
         if action not in (SEPARATE, UNCLAIMED) and chosen is None:
             done.errors.append(f"{name}：所选的设备已不存在，请重新预检")
             continue
-        names = {str(other.get("name", "")) for other in done.targets}
         try:
             if chosen is not None and action == UPDATE:
                 at = where[id(target)] = where[id(chosen.other)]
                 old = done.targets[at]
                 done.targets[at] = validate(moved_target(old, target, chosen.kind), names - {str(old["name"])})
+                places.pop(triple_of(old), None)
+                places[triple_of(done.targets[at])] = at
+                names = names - {str(old["name"])} | {str(done.targets[at]["name"])}
                 done.updated.append(str(done.targets[at]["name"]))
                 continue
             added = with_identity(validate({**fresh(target), "name": free_name(target, names)}, names))
@@ -193,7 +200,8 @@ def merge(new: list[Target], existing: list[Target], decisions: dict[str, Any],
         if action == UNCLAIMED and others:
             added = mark(added, [Conflict(index, found.kind, done.targets[where[id(found.other)]]) for found in others])
             done.unclaimed.append(str(added["name"]))
-        where[id(target)] = len(done.targets)
+        where[id(target)] = places[triple_of(added)] = len(done.targets)
+        names.add(str(added["name"]))
         done.targets.append(added)
         done.created.append(str(added["name"]))
         if chosen is not None and action == SAME_ASSET:
@@ -202,11 +210,10 @@ def merge(new: list[Target], existing: list[Target], decisions: dict[str, Any],
     return done
 
 
-def already_there(target: Target, targets: list[Target]) -> int | None:
+def already_there(target: Target, places: Mapping[Triple, int]) -> int | None:
     """Where an earlier import of the very same line went, maybe under a longer name."""
-    names = {str(target["name"]), *_longer_names(target)}
-    return next((at for at, other in enumerate(targets)
-                 if triple_of(other)[1:] == triple_of(target)[1:] and str(other.get("name", "")) in names), None)
+    names = (str(target["name"]), *_longer_names(target))
+    return next((places[triple] for name in names if (triple := triple_of({**target, "name": name})) in places), None)
 
 
 def fresh(target: Target) -> Target:
@@ -243,7 +250,7 @@ def match_configuration(new: list[Target], current: list[Target], decisions: dic
     # Targets from a version without ids may be checks of one device; with ids that is known.
     among = find_conflicts(result, [])
     against = find_conflicts(result, left, among_new=False)
-    conflicts = [[] if index in same else against[index] + ([] if new[index].get("check_id") else among[index])
+    conflicts = [[] if index in same else (against[index] + ([] if new[index].get("check_id") else among[index]))[:MAX_HINTS]
                  for index in range(len(result))]
     claimed_by: dict[int, int] = {}
     for index, found in enumerate(conflicts):

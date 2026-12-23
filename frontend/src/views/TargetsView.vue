@@ -11,6 +11,8 @@ import { unknownHint, unknownText } from "../utils/kinds";
 import { CHECK_TYPE_LABELS, categoryOf, compareRows, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../utils/status";
 import { maintenanceText, muteResult } from "../utils/maintenance";
 import BatchImportSheet from "../components/targets/BatchImportSheet.vue";
+import ClaimSheet from "../components/targets/ClaimSheet.vue";
+import ReplaceHardwareDialog from "../components/targets/ReplaceHardwareDialog.vue";
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
 import TargetEditSheet from "../components/targets/TargetEditSheet.vue";
 import TargetRowMenu, { type RowAction } from "../components/targets/TargetRowMenu.vue";
@@ -36,6 +38,7 @@ watch(compact, (v) => localStorage.setItem(COMPACT_KEY, v ? "1" : "0"));
 watch(() => route?.query.filter, (v) => { if (v) filter.value = String(v); });
 
 const isBad = (t: TargetRow) => ["down", "suppressed", "warn"].includes(uiStatus(t));
+const unclaimed = computed(() => (readonly ? [] : store.targets.filter((t) => t.unclaimed?.length)));
 const segments = computed(() => {
   const all = store.targets;
   return [
@@ -44,6 +47,7 @@ const segments = computed(() => {
     { value: "network", label: "网络与安全", count: all.filter((t) => categoryOf(t) === "network").length },
     { value: "server", label: "服务器", count: all.filter((t) => categoryOf(t) === "server").length },
     { value: "web", label: "网页与业务", count: all.filter((t) => categoryOf(t) === "web").length },
+    ...(unclaimed.value.length || filter.value === "unclaimed" ? [{ value: "unclaimed", label: "待认领", count: unclaimed.value.length }] : []),
   ];
 });
 const groups = computed(() => [...new Set(store.targets.map((t) => String(t.group || "")).filter(Boolean))].sort());
@@ -53,6 +57,7 @@ const rows = computed(() => {
   return store.targets
     .filter((t) => {
       if (filter.value === "bad" && !isBad(t)) return false;
+      if (filter.value === "unclaimed" && !t.unclaimed?.length) return false;
       if (["network", "server", "web"].includes(filter.value) && categoryOf(t) !== filter.value) return false;
       if (group.value !== "all" && t.group !== group.value) return false;
       if (!keyword) return true;
@@ -75,6 +80,21 @@ const deleteOpen = ref(false);
 const windowTarget = ref("");
 const windowOpen = ref(false);
 const busy = ref(false);
+const replaceTarget = ref<TargetRow | null>(null);
+const replaceOpen = ref(false);
+const claimKeys = ref<string[] | null>(null); // null: all of them
+const claimOpen = ref(false);
+const claimRows = computed(() => unclaimed.value.filter((t) => !claimKeys.value || claimKeys.value.includes(t.key)));
+
+function openReplace(row: TargetRow): void {
+  replaceTarget.value = row;
+  replaceOpen.value = true;
+}
+function openClaim(row: TargetRow | null): void {
+  claimKeys.value = row ? [row.key] : null;
+  detailOpen.value = false;
+  claimOpen.value = true;
+}
 
 function openDetail(row: TargetRow): void {
   detailTarget.value = row;
@@ -120,6 +140,7 @@ async function onAction(row: TargetRow, action: RowAction): Promise<void> {
   switch (action) {
     case "detail": return openDetail(row);
     case "edit": return openEdit(row);
+    case "replace": return openReplace(row);
     case "duplicate":
       try {
         const res = await api.post<{ target: TargetRow }>(`/targets/${encodeKey(row.key)}/duplicate`);
@@ -211,6 +232,7 @@ function rowClass(row: TargetRow): Record<string, boolean> {
           <option value="all">全部分组</option>
           <option v-for="g in groups" :key="g" :value="g">{{ g }}</option>
         </select>
+        <NmButton v-if="filter === 'unclaimed' && unclaimed.length" variant="primary" @click="openClaim(null)">确认归属…</NmButton>
         <NmButton :aria-pressed="compact" title="切换标准 40px / 紧凑 31px 行高" @click="compact = !compact">{{ compact ? "标准行高" : "紧凑行高" }}</NmButton>
       </div>
     </div>
@@ -245,7 +267,7 @@ function rowClass(row: TargetRow): Record<string, boolean> {
             <tr v-for="row in rows" :key="row.key" :class="rowClass(row)" tabindex="0"
                 @click="openDetail(row)" @keydown.enter="openDetail(row)" @contextmenu="onContextMenu(row, $event)">
               <td><span :title="unknownLabel(row) ? unknownHint(row) || undefined : undefined"><NmStatusBadge :status="uiStatus(row)" :label="unknownLabel(row)" /></span><span v-if="row.muted" class="mute-mark" :title="maintenanceText(row.maintenance) || undefined">维护中</span></td>
-              <td><span class="cell-ellipsis name" :title="row.name">{{ row.name }}</span></td>
+              <td><span class="cell-ellipsis name" :title="row.name">{{ row.name }}</span><span v-if="!readonly && row.unclaimed?.length" class="claim-tag" title="可能与已有设备重复，等待确认">待认领</span></td>
               <td><span class="cell-ellipsis num" :title="row.address">{{ row.address }}</span></td>
               <td class="col-proto"><span class="proto-chip">{{ CHECK_TYPE_LABELS[row.check_type] ?? row.check_type }}</span></td>
               <td class="col-group"><span class="cell-ellipsis secondary" :title="groupLabel(row)">{{ groupLabel(row) || "-" }}</span></td>
@@ -262,10 +284,12 @@ function rowClass(row: TargetRow): Record<string, boolean> {
       </div>
     </div>
 
-    <TargetDetailSheet ref="detailSheet" v-model:open="detailOpen" :target="detailTarget" @edit="openEdit" />
+    <TargetDetailSheet ref="detailSheet" v-model:open="detailOpen" :target="detailTarget" @edit="openEdit" @replace="openReplace" @claim="openClaim" />
     <template v-if="!readonly">
       <TargetEditSheet v-model:open="editOpen" :target="editTarget" />
       <BatchImportSheet v-model:open="importOpen" />
+      <ClaimSheet v-model:open="claimOpen" :rows="claimRows" />
+      <ReplaceHardwareDialog v-model:open="replaceOpen" :target="replaceTarget" />
       <NmDialog v-model:open="deleteOpen" title="删除监控目标" :description="`确定删除「${deleteTarget?.name}」？其历史记录会保留在数据库中。`"
                 confirm-text="删除" danger :busy="busy" @confirm="confirmDelete" />
       <MaintenanceWindowSheet v-model:open="windowOpen" :target-key="windowTarget" />
@@ -283,6 +307,7 @@ function rowClass(row: TargetRow): Record<string, boolean> {
 .mute-mark { margin-left: 6px; font-size: 12px; color: var(--ink-secondary); border: 1px solid var(--line-strong); border-radius: 4px; padding: 0 4px; }
 tr.muted { opacity: 0.85; }
 .empty-actions { display: flex; justify-content: center; gap: 8px; }
+.claim-tag { margin-left: 6px; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--line-strong); font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap; }
 .no-match td { text-align: center; color: var(--ink-secondary); cursor: default; }
 .nm-table td.col-actions { padding: 0 8px; overflow: visible; text-overflow: clip; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
