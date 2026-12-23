@@ -10,10 +10,11 @@ import sys
 import tempfile
 import zipfile
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.core.maintenance import absorb_muted_until
 from app.utils.fs_retry import replace_with_retry
 
 
@@ -135,6 +136,9 @@ DEFAULT_SETTINGS = {
     # Scheduled read-only switch config backup (v4.0, disabled by default)
     "config_backup_enabled": False,
     "config_backup_time": "02:30",
+    # Maintenance windows (app.core.maintenance), and how long a device may take to come back after one
+    "maintenance_windows": [],
+    "maintenance_grace_seconds": 90,
 }
 
 REDACTED_SETTING_KEYS = (
@@ -279,6 +283,28 @@ class ConfigManager:
                 "配置文件已升级到 v%d（原文件保存在升级前备份 %s）", CONFIG_VERSION, pre_upgrade_backup)
         return migrated
 
+    def absorb_old_mutes(
+        self, targets: list[dict[str, Any]], settings: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Turn the ``muted_until`` of v4.1.1 into maintenance windows, in memory and on disk.
+
+        Done at every start, not as a step of the guarded upgrade: v4.1.1 may have written the files
+        since, and which mutes are over depends on the clock. The windows are stored first; when the
+        second file cannot be written, the next start finds the same windows and adds nothing.
+        """
+        windows = settings.get("maintenance_windows")
+        targets, windows, changed = absorb_muted_until(
+            targets, windows if isinstance(windows, list) else [], datetime.now(timezone.utc))
+        if not changed:
+            return targets, settings
+        settings = {**settings, "maintenance_windows": windows}
+        try:
+            self.save_settings(settings)
+            self.save_targets(targets)
+        except OSError:
+            logging.getLogger("network_monitor").warning("旧的静默设置已转为维护窗口，但暂时无法保存，下次启动时重试", exc_info=True)
+        return targets, settings
+
     def save_settings(self, settings: dict[str, Any]) -> None:
         merged = deepcopy(DEFAULT_SETTINGS)
         merged.update(settings)
@@ -377,6 +403,9 @@ def export_config_bundle(
         for key in REDACTED_SETTING_KEYS:
             if key in safe_settings:
                 safe_settings[key] = ""
+        for window in safe_settings.get("maintenance_windows") or []:
+            if isinstance(window, dict):
+                window["note"] = ""  # free text: may name people
         for item in safe_targets:
             for key in REDACTED_TARGET_KEYS:
                 if key in item:

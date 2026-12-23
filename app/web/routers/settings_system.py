@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import math
 import sys
+import threading
 from pathlib import Path
 from typing import Annotated, Any, Optional
 from urllib.parse import urlparse
@@ -27,7 +28,7 @@ CHANNELS = ("wechat", "dingtalk", "feishu", "custom")
 CLIENT_KINDS = ("ssh", "rdp", "browser")
 MAX_LAYOUT_NODES = 5000
 # Bookkeeping keys the UI must never write.
-_INTERNAL_SETTING_KEYS = frozenset({"config_version", "shortcut_offered"})
+_INTERNAL_SETTING_KEYS = frozenset({"config_version", "shortcut_offered", "maintenance_windows"})
 EDITABLE_SETTING_KEYS = frozenset(DEFAULT_SETTINGS) - _INTERNAL_SETTING_KEYS
 # (key, minimum, maximum, label); None means unbounded on that side.
 _INT_RULES: tuple[tuple[str, int | None, int | None, str], ...] = (
@@ -42,6 +43,7 @@ _INT_RULES: tuple[tuple[str, int | None, int | None, str], ...] = (
     ("unknown_escalate_cycles", 2, 60, "未知升级连续次数"),
     ("unknown_escalate_percent", 5, 100, "未知升级占比(%)"),
     ("aggregate_min_checks", 2, 50, "共同异常最少检查项"),
+    ("maintenance_grace_seconds", 0, 3600, "维护结束后的宽限（秒）"),
     ("snmp_cpu_threshold", 0, 100, "SNMP CPU 阈值"),
     ("snmp_mem_threshold", 0, 100, "SNMP 内存阈值"),
     ("snmp_disk_threshold", 0, 100, "SNMP 磁盘阈值"),
@@ -109,8 +111,9 @@ def validate_settings(draft: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def build_settings_system_router(runtime: Any) -> APIRouter:
+def build_settings_system_router(runtime: Any, edit_lock: threading.Lock | None = None) -> APIRouter:
     router = APIRouter()
+    edit_lock = edit_lock or threading.Lock()
     logger = logging.getLogger("network_monitor.web")
 
     def current_settings() -> dict[str, Any]:
@@ -127,18 +130,19 @@ def build_settings_system_router(runtime: Any) -> APIRouter:
     def put_settings(request: Request, body: JsonBody) -> dict[str, Any]:
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="设置格式无效。")
-        existing = current_settings()
-        draft = {**existing, **{k: v for k, v in body.items() if k in EDITABLE_SETTING_KEYS}}
-        try:
-            new_settings = validate_settings(unmasked(draft))
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from None
-        warnings: list[str] = []
-        if new_settings["autostart_enabled"] != as_bool(existing.get("autostart_enabled", False)):
-            ok, message = set_autostart(new_settings["autostart_enabled"])
-            if not ok:
-                warnings.append(message)
-        runtime.update_settings(new_settings)
+        with edit_lock:  # a maintenance window added meanwhile must not get lost
+            existing = current_settings()
+            draft = {**existing, **{k: v for k, v in body.items() if k in EDITABLE_SETTING_KEYS}}
+            try:
+                new_settings = validate_settings(unmasked(draft))
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from None
+            warnings: list[str] = []
+            if new_settings["autostart_enabled"] != as_bool(existing.get("autostart_enabled", False)):
+                ok, message = set_autostart(new_settings["autostart_enabled"])
+                if not ok:
+                    warnings.append(message)
+            runtime.update_settings(new_settings)
         lan_status = getattr(request.app.state, "lan_status", None)
         lan = lan_status() if callable(lan_status) else None
         if lan and lan.get("error"):

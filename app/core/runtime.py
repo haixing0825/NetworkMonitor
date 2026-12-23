@@ -24,12 +24,15 @@ import logging
 import queue
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
+from app.core.maintenance import Calendar, grace_seconds, parse_windows, to_utc_text
+from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import Ticket, held
 from app.core.sound import play_alert_beep
+from app.core.watchdog import SchedulerWatchdog
 from app.integrations.notifiers import scrub_error
 from app.utils.database import MonitorDatabase
 
@@ -61,7 +64,9 @@ class MonitorRuntime:
         on_settings_saved: Callable[[dict[str, Any]], None] | None = None,
         on_show_window: Callable[[], None] | None = None,
         on_exit: Callable[[], None] | None = None,
+        maintenance: MaintenanceKeeper | None = None,
     ) -> None:
+        self.maintenance = maintenance
         self.config = config
         self.database = database
         self.monitor = monitor
@@ -89,10 +94,12 @@ class MonitorRuntime:
         self._inspection_state: dict[str, Any] = {"status": "idle"}
         self._policy = DesktopAlertPolicy(self._settings)
         self._policy.sync_targets(self._targets)
+        self._configure_maintenance(self._targets, self._settings)
 
         self._subscribers: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._sub_ids = itertools.count(1)
         self._stop = threading.Event()
+        self._watchdog = SchedulerWatchdog(monitor, lambda content: self.notifier.send_markdown(content), self._show_platform_message, logger)
         self._thread: threading.Thread | None = None
         self._tray_dirty = True
         self._last_tray_refresh = float("-inf")
@@ -104,9 +111,12 @@ class MonitorRuntime:
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="monitor-runtime", daemon=True)
         self._thread.start()
+        if hasattr(self.monitor, "heartbeats"):  # the window self-test has no scheduler
+            self._watchdog.start()
 
     def shutdown(self) -> None:
         self._stop.set()
+        self._watchdog.stop()
         thread = self._thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
@@ -155,7 +165,16 @@ class MonitorRuntime:
             "monitoring_running": snap["monitoring_running"],
             "paused": snap["paused"],
             "paused_at": snap["paused_at"],
+            "maintenance": {
+                target_key(target): found for target in snap["targets"] if (found := self.maintenance_of(target)) is not None},
         }
+
+    def maintenance_of(self, target: dict[str, Any]) -> dict[str, Any] | None:
+        """The maintenance a target is in now: until when (UTC; None: no end in sight), and why."""
+        hit = self._calendar.hit(target, datetime.now(timezone.utc).replace(microsecond=0))
+        if hit is None:
+            return None
+        return {"until": to_utc_text(hit.until) if hit.until is not None else None, "scope": hit.scope, "label": hit.label}
 
     def get_live_result(self, key: str) -> dict[str, Any] | None:
         """Result held only in memory because the database write failed."""
@@ -250,18 +269,24 @@ class MonitorRuntime:
                 self._storage_errors = {k: v for k, v in self._storage_errors.items() if k != key}
             transition: str | None = None
             try:
-                transition = self._policy.process(current, result)
+                phase = self.maintenance.phase(current, "desktop") if self.maintenance is not None else None
+                transition = self._policy.process(current, result, phase)
+                if self.maintenance is not None and phase is not None and phase.name != "active" \
+                        and (transition == "alert" or result.get("status") == "up"):
+                    self.maintenance.settle(key, "desktop")
             except Exception:
                 self.logger.exception("处理本机声光告警状态失败：%s", current.get("name", "未知"))
             settings = self._settings
             if transition == "alert":
                 self._active_alerts = {**self._active_alerts, key: str(current.get("name") or "未知目标")}
             was_alerting = False
-            if transition == "recovery":
+            if transition in ("recovery", "cleared"):
                 was_alerting = key in self._active_alerts
                 self._active_alerts = {k: v for k, v in self._active_alerts.items() if k != key}
             active_alerts = dict(self._active_alerts)
             self._tray_dirty = True
+        if transition == "cleared":
+            transition = None
         if transition:
             self._deliver_alert(transition, current, result, settings, was_alerting)
         self.broadcast({
@@ -296,6 +321,10 @@ class MonitorRuntime:
             if as_bool(settings.get("send_recovery_notification", True)) and flash_enabled:
                 self._notify_tray("网络恢复", f"{name} {address}\n已恢复正常".strip())
             self.logger.info("本机告警恢复：%s（%s）", name, address)
+
+    def _show_platform_message(self, title: str, text: str) -> None:
+        self.logger.error("%s：%s", title, text)
+        self._notify_tray(title, text)
 
     def _notify_tray(self, title: str, message: str) -> None:
         notify = getattr(self.tray, "notify", None)
@@ -362,8 +391,18 @@ class MonitorRuntime:
         self.logger.info("配置已更新")
         self.broadcast({"type": "state_changed", "reason": "config", "active_alerts": active_alerts})
 
+    def _configure_maintenance(self, targets: list[dict[str, Any]], settings: dict[str, Any]) -> None:
+        windows, problems = parse_windows(settings.get("maintenance_windows"))
+        self._calendar = Calendar(windows)
+        if self.maintenance is None:
+            return
+        for problem in problems:
+            self.logger.warning("%s", problem)
+        self.maintenance.configure(targets, windows, grace_seconds(settings.get("maintenance_grace_seconds")))
+
     def _apply_saved_config(self, targets: list[dict[str, Any]], settings: dict[str, Any]) -> None:
         """Called under the lock: push saved config to the engines and prune stale state."""
+        self._configure_maintenance(targets, settings)
         self.monitor.update_targets(targets)
         self.alert_engine.settings = settings
         update_notifier = getattr(self.notifier, "update_settings", None)

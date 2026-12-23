@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import html
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
+from app.core.availability import Shares, mean_summary, percent_text
 from app.utils.database import MonitorDatabase
 from app.version import APP_AUTHOR, APP_COPYRIGHT, APP_NAME, APP_VERSION
 
@@ -139,15 +140,15 @@ def build_ops_report_data(
     # Full-window SQL aggregates; the previous per-target get_target_history
     # (limit=5000) silently truncated a 30-day report of a 60s-interval target
     # to its last ~3.5 days.
-    stats_by_key = database.get_targets_window_stats(targets, hours=hours)
+    now = datetime.now().replace(microsecond=0)
+    stats_by_key, shares_by_key = database.get_report_stats(targets, start=now - timedelta(hours=hours), end=now)
 
     for target in targets:
         key = MonitorDatabase.target_key(target)
         stats = stats_by_key.get(key) or {
             "total": 0, "up": 0, "down": 0, "latency_sum": 0.0, "latency_count": 0, "transitions": [],
         }
-        total, up, down = stats["total"], stats["up"], stats["down"]
-        avail = round(up / total * 100, 2) if total else None
+        total, down = stats["total"], stats["down"]
         avg_lat = round(stats["latency_sum"] / stats["latency_count"], 1) if stats["latency_count"] else None
 
         # Pair down -> up intervals into structured incident records.
@@ -186,41 +187,52 @@ def build_ops_report_data(
             "address": target["address"],
             "check_type": str(target["check_type"]).upper(),
             "group": str(target.get("group") or "默认"),
+            "enabled": bool(target.get("enabled", True)),
             "samples": total,
-            "availability": avail,
+            **shares_by_key.get(key, Shares()).summary(),
             "avg_latency": avg_lat,
             "outages": outage_count,
             "down_samples": down,
         })
 
     incidents.sort(key=lambda item: item["started_at"], reverse=True)
-    known_avails = [t["availability"] for t in target_summaries if t["availability"] is not None]
     # Deliberately the plain mean of per-target availabilities: every device
     # counts equally, regardless of its check interval (a sample-weighted
     # figure would be dominated by short-interval targets). Labelled as such.
-    overall_avail = round(sum(known_avails) / len(known_avails), 2) if known_avails else None
+    # Nobody expects results of a disabled target, so its unknown time says nothing.
+    overall = mean_summary([row for row in target_summaries if row["enabled"]])
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "days": int(days),
         "total_targets": len(targets),
-        "overall_availability": overall_avail,
+        "overall_availability": overall["availability"],
+        "overall": overall,
         "total_incidents": len(incidents),
         "targets": sorted(target_summaries, key=lambda x: (-x["outages"], x["availability"] if x["availability"] is not None else 101)),
         "incidents": incidents,
     }
 
 
+_SHARE_COLUMNS = (
+    ("availability", "可用率"), ("clear_availability", "扣除维护后"), ("coverage", "覆盖率"),
+    ("unknown_share", "未知占比"), ("maintenance_share", "维护占比"),
+)
+
+
 def render_html_ops_report(data: dict[str, Any]) -> str:
     """Render a self-contained printable HTML operations report."""
     esc = html.escape
-    overall = f"{data['overall_availability']:.2f}%" if data.get("overall_availability") is not None else "--"
+    means = data.get("overall") or {"availability": data.get("overall_availability")}
+    overall = percent_text(means.get("availability"))
+    others = "｜".join(f"{label} {percent_text(means.get(name))}" for name, label in _SHARE_COLUMNS[1:])
+    share_heads = "".join(f"<th>{label}</th>" for _name, label in _SHARE_COLUMNS)
     target_row_list: list[str] = []
     for t in data.get("targets", []):
-        avail_str = "--" if t["availability"] is None else f"{t['availability']:.2f}%"
+        shares = "".join(f"<td>{percent_text(t.get(name))}</td>" for name, _label in _SHARE_COLUMNS)
         lat_str = "--" if t["avg_latency"] is None else f"{t['avg_latency']:.1f} ms"
         target_row_list.append(
-            f"<tr><td>{esc(t['name'])}</td><td>{esc(t['group'])}</td><td>{esc(t['address'])}</td>"
-            f"<td>{esc(t['check_type'])}</td><td>{avail_str}</td><td>{lat_str}</td><td>{t['outages']}</td></tr>"
+            f"<tr><td>{esc(t['name'])}{'' if t.get('enabled', True) else '（已停用）'}</td><td>{esc(t['group'])}</td><td>{esc(t['address'])}</td>"
+            f"<td>{esc(t['check_type'])}</td>{shares}<td>{lat_str}</td><td>{t['outages']}</td></tr>"
         )
     target_rows = "\n".join(target_row_list)
 
@@ -268,10 +280,11 @@ def render_html_ops_report(data: dict[str, Any]) -> str:
     <div class="kpi"><div class="label">各设备平均可用率</div><div class="val" style="color:#16854B;">{overall}</div></div>
     <div class="kpi"><div class="label">累计故障事件数</div><div class="val" style="color:{'#D14343' if data['total_incidents'] else '#16854B'};">{data['total_incidents']}</div></div>
   </div>
-  <div class="sub">注：“各设备平均可用率”为每台设备可用率的简单平均，每台设备权重相同，与检测间隔和采样次数无关。</div>
+  <div class="sub">各设备平均：{others}</div>
+  <div class="sub">注：可用率 = 正常时长 ÷（正常时长 + 故障时长）。每次检测代表到下一次检测前的时长，最长 2 个检测周期；其余时间和无法判断的时间计入“未知”。平均值为各启用设备的简单平均，每台设备权重相同。</div>
   <h2>目标可用率与延迟汇总</h2>
   <table>
-    <thead><tr><th>名称</th><th>分组</th><th>地址</th><th>类型</th><th>可用率</th><th>平均延迟</th><th>故障次数</th></tr></thead>
+    <thead><tr><th>名称</th><th>分组</th><th>地址</th><th>类型</th>{share_heads}<th>平均延迟</th><th>故障次数</th></tr></thead>
     <tbody>{target_rows}</tbody>
   </table>
   <h2>故障事件复盘清单</h2>

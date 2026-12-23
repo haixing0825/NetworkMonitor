@@ -176,9 +176,11 @@ class LocalTargetsDetailTests(LocalApiHarness):
     def test_mute_for_minutes_cancel_and_reject_past_or_bad_times(self) -> None:
         key = "核心SW|10.0.0.1|snmp"
         self.assertEqual(self.client.post(f"/api/local/targets/{key}/mute", json={"minutes": 30}, headers=self.hdrs).status_code, 200)
-        self.assertTrue(self.stored("核心SW").get("muted_until"))
+        self.assertEqual([w["ref"] for w in self.rt.get_state_snapshot()["settings"]["maintenance_windows"]], [key])
+        self.assertTrue(self.client.get("/api/local/targets").json()[0]["muted"])
         self.assertEqual(self.client.post(f"/api/local/targets/{key}/mute", json={"minutes": 0}, headers=self.hdrs).status_code, 200)
-        self.assertFalse(self.stored("核心SW").get("muted_until"))
+        self.assertEqual(self.rt.get_state_snapshot()["settings"]["maintenance_windows"], [])
+        self.assertFalse(self.client.get("/api/local/targets").json()[0]["muted"])
         for body in ({"until_iso": "2000-01-01T00:00:00"}, {"until_iso": "soon"}, {}):
             self.assertEqual(self.client.post(f"/api/local/targets/{key}/mute", json=body, headers=self.hdrs).status_code, 400, body)
 

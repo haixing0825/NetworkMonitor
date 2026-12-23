@@ -5,13 +5,15 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
-from typing import Any, Callable
+from typing import Any
 
 from app.core import http_check, ping_check, snmp_check, tcp_check
 from app.core.alert import AlertEngine
 from app.core.daily_report import build_daily_report
+from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import ResultGate, Ticket
 from app.core.result_kinds import INTERNAL, ensure_kind, make_result
 from app.utils.database import MonitorDatabase
@@ -96,6 +98,7 @@ class MonitorEngine:
         event_queue: queue.Queue[dict[str, Any]],
         logger: logging.Logger,
         config_backup_callback: Any | None = None,
+        maintenance: MaintenanceKeeper | None = None,
     ) -> None:
         self.targets = targets
         self.database = database
@@ -124,6 +127,7 @@ class MonitorEngine:
         # Scheduler liveness for the platform-health page; ``clock`` is injectable for tests.
         self.clock: Callable[[], float] = time.time
         self._heartbeat: float | None = None
+        self.heartbeats = 0  # for the watchdog: moves with every round, whatever the clock does
         # Keys that came due but were skipped (still in flight) or failed to submit; kept until they run.
         self._backlog: set[str] = set()
         # Keys whose running check will not count: due again as soon as it is out of the way.
@@ -153,6 +157,31 @@ class MonitorEngine:
         self._platform_send_requested = False
         # Held while a scheduled config backup runs (single-flight).
         self._backup_running = threading.Lock()
+        self._maintenance: MaintenanceKeeper | None = None
+        if maintenance is not None:
+            self.use_maintenance(maintenance)
+        if isinstance(alert_engine, AlertEngine):
+            alert_engine.recheck = self.recheck
+
+    def use_maintenance(self, keeper: MaintenanceKeeper) -> None:
+        """The scheduler tells it the time, does the checks it asks for, and its writes in the pool."""
+        def run_save(job: Callable[[], None]) -> None:
+            try:
+                self._executor.submit(job)
+            except RuntimeError:  # shutting down: ``shutdown`` stores the rest
+                pass
+
+        keeper.recheck, keeper.run_save, self._maintenance = self.recheck, run_save, keeper
+
+    def recheck(self, keys: Iterable[str]) -> None:
+        """Check these targets now instead of when it is their turn; one that is being checked, again after that."""
+        with self._lock:
+            for key in keys:
+                if key in self._inflight:
+                    self._recheck.add(key)
+                else:
+                    self._next_run.pop(key, None)
+        self._wake_event.set()
 
     def start(self) -> bool:
         """Start the scheduler, never reviving an older still-stopping thread."""
@@ -196,6 +225,8 @@ class MonitorEngine:
         self.stop()
         self._call_alert_engine("stop_platform_events")
         self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._maintenance is not None:
+            self._maintenance.flush()
         self._platform_executor.shutdown(wait=False, cancel_futures=True)
 
     def _call_alert_engine(self, name: str, *args: Any) -> None:
@@ -276,6 +307,12 @@ class MonitorEngine:
     @property
     def is_running(self) -> bool:
         return bool(self._thread and self._thread.is_alive() and self._stop_event and not self._stop_event.is_set())
+
+    @property
+    def should_run(self) -> bool:
+        """Started and not stopped, even if the scheduler thread is no longer alive. Takes no lock."""
+        stop_event = self._stop_event
+        return stop_event is not None and not stop_event.is_set()
 
     @property
     def last_inspection_run_id(self) -> str | None:
@@ -458,6 +495,7 @@ class MonitorEngine:
                 self._stand_still()  # before the heartbeat, which is how others see the sleep
             last_wall = curr_wall
             self._heartbeat = self.clock()
+            self.heartbeats += 1
 
             if now >= self._next_cleanup:
                 self._next_cleanup = now + CLEANUP_INTERVAL_SECONDS
@@ -469,6 +507,8 @@ class MonitorEngine:
             if now >= resume_grace_until:
                 self._tick_platform_if_due(now)
             if now >= resume_grace_until and not self._paused:
+                if self._maintenance is not None:
+                    self._maintenance.tick()
                 with self._lock:
                     due_targets = []
                     for target in self.targets:
@@ -564,6 +604,19 @@ class MonitorEngine:
         self._report_suppressed_on = now.date()
         self._backup_suppressed_on = now.date()
 
+    def _report_shares(self) -> dict[str, Any]:
+        """The figures of the last 24 hours; the report goes out without them rather than not at all."""
+        targets = [target for target in self.targets if target.get("enabled", True)]
+        try:
+            now = datetime.now().replace(microsecond=0)
+            shares = self.database.get_time_shares(targets, start=now - timedelta(hours=24), end=now)
+            keeper = self._maintenance
+            return {"shares": list(shares.values()),
+                    "in_maintenance": sum(keeper.hit(target) is not None for target in targets) if keeper is not None else 0}
+        except Exception:
+            self.logger.exception("统计近 24 小时可用率失败，报告中省略")
+            return {}
+
     def _send_daily_report(self) -> None:
         """Build and send the daily WeCom report; never raise into the scheduler."""
         try:
@@ -582,7 +635,8 @@ class MonitorEngine:
             first_failures = self.database.get_first_failures(date.today())
             claimed = self._report_claimed_at or datetime.now()
             paused_note = self.paused_summary_for_date(claimed.date(), now=claimed)
-            report = build_daily_report(snapshot, first_failures, settings, now=datetime.now(), paused_note=paused_note)
+            report = build_daily_report(
+                snapshot, first_failures, settings, now=datetime.now(), paused_note=paused_note, **self._report_shares())
             delivered = bool(self.alert_engine.notifier.send_markdown(report))
             if delivered:
                 # Credit the day the send was claimed for, not the day it
@@ -718,6 +772,8 @@ class MonitorEngine:
 
     def _stand_still(self) -> None:
         """Monitoring pauses, stops or goes on after that: results of checks begun before do not count."""
+        if self._maintenance is not None:
+            self._maintenance.rebase()
         self._call_alert_engine("restart_platform_wait")
         if getattr(self.alert_engine, "gate", None) is not self.gate:  # else that has advanced it
             self.gate.advance()

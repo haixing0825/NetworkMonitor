@@ -15,7 +15,8 @@ import queue
 import tempfile
 import threading
 import uuid
-from datetime import datetime
+from bisect import bisect_right
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Iterator, Optional
 from urllib.parse import quote
@@ -44,6 +45,8 @@ from app.core.ops_reports import (
     render_html_ops_report,
     save_baseline,
 )
+from app.core.availability import NO_DATA, local_spans
+from app.core.maintenance import absorb_muted_until, group_ref, parse_windows, window_to_dict
 from app.core import port_scan
 from app.core.snmp_profiles import (
     VENDOR_PROFILES,
@@ -63,8 +66,10 @@ from app.utils.config import (
     import_config_bundle,
     migrate_targets_list,
 )
+from app.utils.csv_cells import safe_row
 from app.utils.database import MonitorDatabase
 from app.utils.netutil import is_safe_host_argument
+from app.web.routers.maintenance import stored_windows
 from app.web.diag_stream import DiagCapacityError, LiveDiagManager
 from app.web.routers.settings_system import validate_settings
 
@@ -92,7 +97,7 @@ def _csv_stream(headers: list[str], rows: list[tuple[Any, ...]]) -> Iterator[byt
     buffer.write("﻿")
     writer.writerow(headers)
     for start in range(0, max(len(rows), 1), 2000):
-        writer.writerows(rows[start:start + 2000])
+        writer.writerows(map(safe_row, rows[start:start + 2000]))
         yield buffer.getvalue().encode("utf-8")
         buffer.seek(0)
         buffer.truncate()
@@ -558,8 +563,20 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
     # -- data exports, incident reviews, config bundle -------------------------
     @router.get("/data/export-history.csv")
     def export_history() -> StreamingResponse:
-        headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情"]
-        return StreamingResponse(_csv_stream(headers, database.export_rows()), media_type="text/csv; charset=utf-8",
+        headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情", "维护期间"]
+        spans = {
+            key: [(start.isoformat(), end.isoformat()) for start, end in local_spans(stored, datetime.min, datetime.max)]
+            for key, stored in database.load_maintenance_spans("", "~").items()}
+
+        starts = {key: [start for start, _end in own] for key, own in spans.items()}
+
+        def rows() -> Any:
+            for record in database.export_rows():
+                key = f"{record[0]}|{record[1]}|{record[2]}"
+                last = bisect_right(starts.get(key, ()), record[6]) - 1
+                yield (*record, "是" if last >= 0 and record[6] < spans[key][last][1] else "")
+
+        return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
                                  headers=_attachment("monitor_report.csv"))
 
     @router.get("/data/export-today-inspection.csv")
@@ -593,6 +610,28 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
     @router.get("/data/incidents")
     def incidents(days: int = Query(30)) -> dict[str, Any]:
         return report_data(days)
+
+    @router.get("/data/export-availability.csv")
+    def export_availability(days: int = Query(30)) -> StreamingResponse:
+        if days not in (1, *REPORT_DAYS):
+            raise _bad("days 只能是 1、7 或 30。")
+        targets, now = snapshot()["targets"], datetime.now().replace(microsecond=0)
+        start = now - timedelta(days=days)
+        shares = database.get_time_shares(targets, start=start, end=now)
+
+        def rows() -> Any:
+            for target in targets:
+                own = shares[database.target_key(target)]
+                figures = own.summary()
+                yield (target.get("name", ""), target.get("address", ""), str(target.get("check_type", "")).upper(),
+                       group_ref(target), (now - timedelta(seconds=own.total)).isoformat(sep=" ") if own.total else "",
+                       *(NO_DATA if figures[name] is None else f"{figures[name]:.2f}" for name in (
+                           "coverage", "unknown_share", "maintenance_share", "availability", "clear_availability")))
+
+        headers = ["名称", "地址", "类型", "分组", "统计起点", "覆盖率(%)", "未知占比(%)", "维护占比(%)",
+                   "已观测可用率(%)", "扣除维护后可用率(%)"]
+        return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
+                                 headers=_attachment(f"network_monitor_availability_{days}d_{now.strftime('%Y%m%d')}.csv"))
 
     @router.put("/data/incidents/{incident_key:path}/review")
     def review_incident(incident_key: str, body: JsonBody) -> dict[str, Any]:
@@ -663,6 +702,12 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
                 and not is_loopback_host(host):
             new_settings["web_dashboard_enabled"] = False
             warnings.append("配置包中的局域网只读大屏对外开放但没有访问密码，已自动关闭，请设置密码后再启用。")
+        windows = new_settings.get("maintenance_windows")
+        new_targets, windows, _changed = absorb_muted_until(
+            new_targets, windows if isinstance(windows, list) else [], datetime.now(timezone.utc))
+        usable, problems = parse_windows(windows)
+        new_settings["maintenance_windows"] = [window_to_dict(window) for window in usable]
+        warnings += problems
         try:
             new_settings = validate_settings(new_settings)
         except ValueError as error:
@@ -670,6 +715,9 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         normalized = [normalize_target(t) for t in migrate_targets_list(new_targets)]
         snapshot = runtime.get_state_snapshot()
         warnings += _secrets_cleared_by(snapshot["settings"], snapshot["targets"], new_settings, normalized)
+        lost = [window for window in stored_windows(snapshot["settings"]) if window not in usable]
+        if lost:
+            warnings.append(f"当前的 {len(lost)} 个维护窗口不在配置包中，恢复后会失效")
         if not dry_run:
             with edit_lock:
                 runtime.save_targets_and_settings(normalized, new_settings)

@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 from typing import Any
 
+from app.core.availability import Shares, combined, describe
 from app.core.assets import collect_warranty_warnings
 
 _MAX_EXCEPTIONS = 20
@@ -52,6 +53,8 @@ def build_daily_report(
     now: datetime | None = None,
     *,
     paused_note: str = "",
+    shares: list[Shares] | None = None,
+    in_maintenance: int = 0,
 ) -> str:
     """Return a WeCom Markdown string summarising the day's monitoring state.
 
@@ -62,6 +65,8 @@ def build_daily_report(
         now: report generation time (defaults to datetime.now())
         paused_note: human-readable pause periods for the day; shown at the top
             so readers know the numbers do not cover the paused time
+        shares: how the last 24 hours divide, one for each target (None: not shown)
+        in_maintenance: how many targets are in maintenance now
     """
     ts = now or datetime.now()
     date_str = ts.strftime("%Y-%m-%d")
@@ -94,6 +99,10 @@ def build_daily_report(
         f"> **日期**：{date_str}｜**统计截至**：{time_str}",
         f"> **监控目标**：{total} 个｜**正常**：{up}｜**异常**：{down}｜**未知/过期**：{unknown}",
     ]
+    if in_maintenance:
+        lines.append(f"> **维护中**：{in_maintenance} 个（照常检测，不发告警）")
+    if shares is not None:
+        lines.append(f"> **近 24 小时**：{describe(combined(shares))}")
     if paused_note:
         lines.insert(1, f'> <font color="warning">**监控暂停**：{paused_note}（暂停期间未检测、未告警）</font>')
 

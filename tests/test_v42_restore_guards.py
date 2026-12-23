@@ -462,12 +462,28 @@ class ReviewedGuardTests(_Guarded):
         self._single_file()
         whole = self.db.read_bytes()
         size = len(whole) // 20 // 4096 * 4096
+        without_schema = 0
         for part in range(2, 20):
             with self.subTest(part=part):
                 self.db.write_bytes(whole)
                 self._zero(len(whole) * part // 20 // 4096 * 4096, size)
                 choice = upgrade_guard.default_restore(self.root)
-                self.assertIsNone(choice.blocked, choice.blocked)
+                if self._schema_is_readable():
+                    self.assertIsNone(choice.blocked, choice.blocked)
+                else:  # nothing in it can be read, its identity neither
+                    without_schema += 1
+                    self.assertIn("无法确认它的来源", str(choice.blocked))
+        self.assertLessEqual(without_schema, 1)
+
+    def _schema_is_readable(self) -> bool:
+        """The list of tables does not fit into the first page; the rest of it is somewhere in the file."""
+        con = sqlite3.connect(self.db)
+        try:
+            return bool(con.execute("SELECT name FROM sqlite_master").fetchall())
+        except sqlite3.DatabaseError:
+            return False
+        finally:
+            con.close()
 
     def _damage_an_index(self) -> None:
         self._single_file()

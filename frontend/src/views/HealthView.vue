@@ -4,6 +4,7 @@ import { api, isReadonlyMode } from "../api/client";
 import { useMonitorStore } from "../stores/monitor";
 import type { PlatformHealth } from "../types/monitor";
 import { KIND_LABELS } from "../utils/kinds";
+import NotificationList from "../components/health/NotificationList.vue";
 import NmSettingsGroup from "../components/ui/NmSettingsGroup.vue";
 import NmSettingsRow from "../components/ui/NmSettingsRow.vue";
 
@@ -95,6 +96,8 @@ const kindRows = computed(() => Object.keys(KIND_LABELS).map((kind) => ({
           <span class="num" :class="{ bad: health.notifications.count_24h > 0 }">{{ health.notifications.count_24h }}</span>
         </NmSettingsRow>
       </NmSettingsGroup>
+
+      <NotificationList :refresh="health" />
 
       <NmSettingsGroup title="采集结果分类">
         <NmSettingsRow v-for="row in kindRows" :key="row.kind" :title="row.label">

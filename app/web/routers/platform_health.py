@@ -8,9 +8,10 @@ import shutil
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 
 from app.core.result_kinds import KIND_LABELS
+from app.integrations.notifiers import MESSAGE_KINDS
 from app.utils.upgrade_guard import default_restore, is_config_only
 
 RECENT_EVENT_LIMIT = 20
@@ -87,5 +88,14 @@ def build_platform_health_router(runtime: Any) -> APIRouter:
                 "recent": runtime.database.list_platform_events(closed_only=True, limit=RECENT_EVENT_LIMIT),
             },
         }
+
+    @router.get("/notifications")
+    def notifications(
+        failed_only: bool = Query(False), limit: int = Query(100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        """What was sent through which channel, the newest first."""
+        rows = runtime.database.list_notifications(limit, failed_only=failed_only)
+        return {"notifications": [
+            {**row, "kind_label": MESSAGE_KINDS.get(row["kind"], MESSAGE_KINDS["other"])} for row in rows]}
 
     return router

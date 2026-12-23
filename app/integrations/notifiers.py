@@ -12,7 +12,7 @@ import threading
 import urllib.parse
 from collections import deque
 from datetime import datetime, timedelta
-from typing import Any, Iterable
+from typing import Any, Iterable, Protocol
 
 import requests
 
@@ -273,14 +273,45 @@ class CustomWebhookNotifier:
             return False
 
 
+MESSAGE_KINDS = {
+    "alert": "故障告警", "recovery": "恢复通知", "follow_up": "维护后补报", "correlation": "关联告警", "warning": "性能预警",
+    "platform_open": "平台事件", "platform_close": "平台恢复", "report": "报告", "other": "其他",
+}
+
+
+def describe_message(content: str) -> tuple[str, str]:
+    """What kind of message this is (a key of MESSAGE_KINDS), and what it is about."""
+    meta = extract_message_meta(content)
+    title = meta["title"]
+    for prefix, kind in (("【平台事件】", "platform_open"), ("【平台恢复】", "platform_close")):
+        if title.startswith(prefix):
+            return kind, title.removeprefix(prefix)[:200]
+    kind = "other"
+    for word, found in (("报告", "report"), ("关联告警", "correlation"), ("预警", "warning"), ("恢复", "recovery"), ("告警", "alert")):
+        if word in title:
+            kind = found
+            break
+    if kind == "alert" and "维护已结束" in content:
+        kind = "follow_up"
+    return kind, (meta["target"] or title)[:200]
+
+
+class NotificationLog(Protocol):
+    """Where deliveries are recorded: the database."""
+    def add_notifications(self, rows: list[dict[str, Any]]) -> None: ...
+    def notification_failures(self) -> tuple[int, dict[str, Any] | None]: ...
+    def notification_channels(self) -> list[dict[str, Any]]: ...
+
+
 class MultiChannelNotifier:
     """Dispatches notifications across all enabled webhook channels with uniform API."""
 
-    def __init__(self, settings: dict[str, Any], logger: logging.Logger) -> None:
+    def __init__(self, settings: dict[str, Any], logger: logging.Logger, *, log: NotificationLog | None = None) -> None:
         self.logger = logger
         self._settings: dict[str, Any] = {}
-        self.failures: deque[dict[str, str]] = deque(maxlen=50)
-        self._failures_lock = threading.Lock()
+        self._log = log
+        self._unlogged: deque[dict[str, Any]] = deque(maxlen=200)  # not in the log (yet)
+        self._log_lock = threading.Lock()
         self.update_settings(settings)
 
     @property
@@ -337,16 +368,19 @@ class MultiChannelNotifier:
             self.logger.warning("未配置任何已启用的 Webhook 通知渠道，跳过发送")
             return False
         any_ok = False
+        kind, subject = describe_message(content)
+        rows: list[dict[str, Any]] = []
         for name, adapter in adapters:
             try:
                 ok = bool(adapter.send_markdown(content))
                 error = "发送失败"
             except Exception as exc:
                 ok, error = False, str(exc) or type(exc).__name__
-            if ok:
-                any_ok = True
-            else:
-                self._record_failure(name, error)
+            any_ok = any_ok or ok
+            # Shown on the health page: never keep a URL (webhook tokens live in it).
+            rows.append({"sent_at": datetime.now().isoformat(timespec="seconds"), "kind": kind, "subject": subject,
+                         "channel": name, "ok": ok, "error": "" if ok else scrub_error(error, self._secret_values())})
+        self._record(rows)
         return any_ok
 
     def _secret_values(self) -> list[str]:
@@ -359,18 +393,41 @@ class MultiChannelNotifier:
                 values.append(line.split(":", 1)[1].strip())
         return [v for v in values if v.strip()]
 
-    def _record_failure(self, channel: str, error: str) -> None:
-        # Stored text is shown on the health page: never keep a URL (webhook tokens live in it).
-        safe = scrub_error(error, self._secret_values())
-        with self._failures_lock:
-            self.failures.append({"time": datetime.now().isoformat(timespec="seconds"), "channel": channel, "error": safe})
+    def _record(self, rows: list[dict[str, Any]]) -> None:
+        with self._log_lock:
+            self._unlogged.extend(rows)
+            if self._log is None:
+                return
+            try:
+                self._log.add_notifications(list(self._unlogged))
+                self._unlogged.clear()
+            except Exception:
+                self.logger.exception("保存通知投递记录失败，下次发送时重试")
 
     def failure_summary(self) -> dict[str, Any]:
-        """Failures in the last 24 hours and the most recent one (any age, still in the buffer)."""
-        with self._failures_lock:
-            items = list(self.failures)
+        """Failures in the last 24 hours, the most recent one of them, and how each channel does."""
+        count, last, channels = 0, None, {}
+        with self._log_lock:
+            waiting = list(self._unlogged)
+        if self._log is not None:
+            try:
+                count, last = self._log.notification_failures()
+                channels = {row["channel"]: row for row in self._log.notification_channels()}
+            except Exception:
+                self.logger.exception("读取通知投递记录失败")
+                count, last, channels = 0, None, {}
         cutoff = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
-        return {"count_24h": sum(1 for item in items if item["time"] >= cutoff), "last": dict(items[-1]) if items else None}
+        for row in waiting:
+            channel = channels.setdefault(row["channel"], {"channel": row["channel"], "last_ok": None, "last_failed": None})
+            channel["failing"] = not row["ok"]
+            channel["last_ok" if row["ok"] else "last_failed"] = row["sent_at"]
+            if not row["ok"] and row["sent_at"] >= cutoff:
+                count, last = count + 1, row
+        return {
+            "count_24h": count,
+            "last": {"time": last["sent_at"], "channel": last["channel"], "error": last["error"]} if last else None,
+            "channels": list(channels.values()),
+        }
 
 
 def test_single_channel(channel: str, settings: dict[str, Any], logger: logging.Logger) -> tuple[bool, str]:

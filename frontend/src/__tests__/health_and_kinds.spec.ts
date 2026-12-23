@@ -109,15 +109,18 @@ describe("health view", () => {
 
   it("polls every 10 s and stops when unmounted", async () => {
     vi.useFakeTimers();
-    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse(health()));
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      jsonResponse(String(input).includes("/notifications") ? { notifications: [] } : health()));
+    const polls = () => spy.mock.calls.filter(([url]) => String(url).endsWith("/platform-health")).length;
     const wrapper = mount(HealthView);
     await vi.advanceTimersByTimeAsync(0);
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(polls()).toBe(1);
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(spy).toHaveBeenCalledTimes(2);
+    expect(polls()).toBe(2);
     wrapper.unmount();
+    const all = spy.mock.calls.length;
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenCalledTimes(all);
   });
 
   it("does not stack polls while a request is pending", async () => {

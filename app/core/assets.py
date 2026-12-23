@@ -6,6 +6,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from app.utils.csv_cells import safe_row
+
 ASSET_FIELDS = ("asset_tag", "location", "owner", "warranty_until")
 
 _DEVICE_ROLE_LABELS = {"switch": "交换机", "server": "服务器", "other": "其他"}
@@ -125,7 +127,7 @@ def export_asset_ledger_csv(
                 status_text = _STATUS_LABELS.get(status_by_key.get(key, "unknown"), "未知")
             days = warranty_days_left(target.get("warranty_until"), today=ref)
             days_text = "" if days is None else (f"已过保{abs(days)}天" if days < 0 else f"{days}天")
-            writer.writerow(
+            writer.writerow(safe_row(
                 [
                     str(target.get("name") or ""),
                     str(target.get("group") or "默认"),
@@ -141,5 +143,5 @@ def export_asset_ledger_csv(
                     days_text,
                     str(target.get("notes") or "").replace("\r\n", " ").replace("\n", " "),
                 ]
-            )
+            ))
     return len(targets)

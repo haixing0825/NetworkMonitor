@@ -277,6 +277,8 @@ class PlatformEventEngine:
         self.settings = settings
         self._clock = clock
         self._stamp = stamp
+        self._quiet: frozenset[str] = frozenset()  # monitored, but in maintenance
+        self._worked: dict[str, float] = {}  # when a quiet check was last seen working
         self._notices = NoticeQueue()
         self._told = Told()
         # What a notice being sent says: checks not called working, and entries of those that are.
@@ -321,13 +323,22 @@ class PlatformEventEngine:
             value = default
         return min(high, max(low, value))
 
-    def set_enabled_checks(self, keys: Iterable[str]) -> None:
+    def set_enabled_checks(self, keys: Iterable[str], quiet: frozenset[str] = frozenset()) -> None:
         """Declare what is monitored. A check that is not (disabled, deleted, or replaced under
         another key) is taken out of everything at once: what waits to be sent, what is being
-        sent and the open events. If it comes back it starts anew."""
-        enabled = frozenset(keys)
+        sent and the open events. If it comes back it starts anew.
+
+        The same goes for the ``quiet`` ones, which are in maintenance. But what the operator was told
+        about them stays known, so that they are reported as working again when that is over; and one
+        that still fails then may join a fault that began meanwhile, unless ``saw_working`` says no."""
+        monitored = frozenset(keys)
+        enabled = monitored - quiet
         with self._lock:
             now = self._clock()
+            for key in self._quiet & enabled:
+                self._before[key] = self._worked.pop(key, float("-inf"))
+            self._quiet = quiet & monitored
+            self._worked = {key: when for key, when in self._worked.items() if key in self._quiet}
             self._enabled = enabled
             for key in enabled:
                 self._before.setdefault(key, now)
@@ -336,10 +347,10 @@ class PlatformEventEngine:
                 for key in [key for key in state if key not in enabled]:
                     del state[key]
             self._fresh &= enabled
-            self._told.keep_only(enabled)
+            self._told.keep_only(monitored)
             self._window = collections.deque(record for record in self._window if record[3] in enabled)
             names = frozenset(map(_name_of_key, enabled))
-            self._forget_sending(enabled)
+            self._forget_sending(monitored)
             for event in self._open.values():
                 if event.rule_key.startswith("unknown:") and event.rule_key != GLOBAL_RULE:
                     if event.rule_key[len("unknown:"):] not in enabled:
@@ -348,6 +359,12 @@ class PlatformEventEngine:
                     self._after_forgetting(event, now)
             for recovery in self._notices.recoveries():
                 self._shrink_recovery(recovery, enabled, names)
+
+    def saw_working(self, key: str) -> None:
+        """A good result of a quiet check."""
+        with self._lock:
+            if key in self._quiet:
+                self._worked[key] = self._clock()
 
     def _forget_sending(self, enabled: frozenset[str]) -> None:
         for event_id, claimed in self._claimed.items():
@@ -659,7 +676,7 @@ class PlatformEventEngine:
             if delivered:
                 self._told.take_out(working)
                 self._told.add({key: name for key, name in broken.items()
-                                if self._enabled is None or key in self._enabled})
+                                if self._enabled is None or key in self._enabled or key in self._quiet})
             if action == "close":
                 if self._notices.is_sending_rule(REST_RULE, event_id):
                     self._rest_due_at = float("-inf") if delivered else self._clock() + NOTIFY_RETRY_SECONDS
