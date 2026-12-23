@@ -32,6 +32,7 @@ from app.core.maintenance import Calendar, parse_windows, to_utc_text
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import Ticket, held
 from app.core.sound import play_alert_beep
+from app.core.watchdog import SchedulerWatchdog
 from app.integrations.notifiers import scrub_error
 from app.utils.database import MonitorDatabase
 
@@ -98,6 +99,7 @@ class MonitorRuntime:
         self._subscribers: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._sub_ids = itertools.count(1)
         self._stop = threading.Event()
+        self._watchdog = SchedulerWatchdog(monitor, lambda content: self.notifier.send_markdown(content), self._show_platform_message, logger)
         self._thread: threading.Thread | None = None
         self._tray_dirty = True
         self._last_tray_refresh = float("-inf")
@@ -109,9 +111,12 @@ class MonitorRuntime:
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="monitor-runtime", daemon=True)
         self._thread.start()
+        if hasattr(self.monitor, "heartbeats"):  # the window self-test has no scheduler
+            self._watchdog.start()
 
     def shutdown(self) -> None:
         self._stop.set()
+        self._watchdog.stop()
         thread = self._thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
@@ -316,6 +321,10 @@ class MonitorRuntime:
             if as_bool(settings.get("send_recovery_notification", True)) and flash_enabled:
                 self._notify_tray("网络恢复", f"{name} {address}\n已恢复正常".strip())
             self.logger.info("本机告警恢复：%s（%s）", name, address)
+
+    def _show_platform_message(self, title: str, text: str) -> None:
+        self.logger.error("%s：%s", title, text)
+        self._notify_tray(title, text)
 
     def _notify_tray(self, title: str, message: str) -> None:
         notify = getattr(self.tray, "notify", None)

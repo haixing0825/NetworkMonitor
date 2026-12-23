@@ -127,6 +127,7 @@ class MonitorEngine:
         # Scheduler liveness for the platform-health page; ``clock`` is injectable for tests.
         self.clock: Callable[[], float] = time.time
         self._heartbeat: float | None = None
+        self.heartbeats = 0  # for the watchdog: moves with every round, whatever the clock does
         # Keys that came due but were skipped (still in flight) or failed to submit; kept until they run.
         self._backlog: set[str] = set()
         # Keys whose running check will not count: due again as soon as it is out of the way.
@@ -306,6 +307,12 @@ class MonitorEngine:
     @property
     def is_running(self) -> bool:
         return bool(self._thread and self._thread.is_alive() and self._stop_event and not self._stop_event.is_set())
+
+    @property
+    def should_run(self) -> bool:
+        """Started and not stopped, even if the scheduler thread is no longer alive. Takes no lock."""
+        stop_event = self._stop_event
+        return stop_event is not None and not stop_event.is_set()
 
     @property
     def last_inspection_run_id(self) -> str | None:
@@ -488,6 +495,7 @@ class MonitorEngine:
                 self._stand_still()  # before the heartbeat, which is how others see the sleep
             last_wall = curr_wall
             self._heartbeat = self.clock()
+            self.heartbeats += 1
 
             if now >= self._next_cleanup:
                 self._next_cleanup = now + CLEANUP_INTERVAL_SECONDS
