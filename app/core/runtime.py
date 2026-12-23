@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
-from app.core.maintenance import Calendar, parse_windows, to_utc_text
+from app.core.maintenance import Calendar, grace_seconds, parse_windows, to_utc_text
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import Ticket, held
 from app.core.sound import play_alert_beep
@@ -171,7 +171,7 @@ class MonitorRuntime:
 
     def maintenance_of(self, target: dict[str, Any]) -> dict[str, Any] | None:
         """The maintenance a target is in now: until when (UTC; None: no end in sight), and why."""
-        hit = self._calendar.hit(target, datetime.now(timezone.utc))
+        hit = self._calendar.hit(target, datetime.now(timezone.utc).replace(microsecond=0))
         if hit is None:
             return None
         return {"until": to_utc_text(hit.until) if hit.until is not None else None, "scope": hit.scope, "label": hit.label}
@@ -398,7 +398,7 @@ class MonitorRuntime:
             return
         for problem in problems:
             self.logger.warning("%s", problem)
-        self.maintenance.configure(targets, windows, int(settings.get("maintenance_grace_seconds", 90) or 0))
+        self.maintenance.configure(targets, windows, grace_seconds(settings.get("maintenance_grace_seconds")))
 
     def _apply_saved_config(self, targets: list[dict[str, Any]], settings: dict[str, Any]) -> None:
         """Called under the lock: push saved config to the engines and prune stale state."""

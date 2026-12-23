@@ -31,6 +31,12 @@ _PLATFORM_ROWS_KEPT = 1000
 _PLATFORM_TOLD = "platform_told"  # app_state: checks reported as broken, not yet as working again
 
 
+# Follow-ups after maintenance that come in numbers are told together, once no more of them came for
+# a moment, and none waits longer than the second value.
+_TOGETHER_AFTER_SECONDS, _TOGETHER_AT_MOST_SECONDS = 5.0, 30.0
+_TOGETHER_NAME_BYTES = 2800  # in one message; WeCom takes 4096 bytes
+
+
 def _number(value: Any) -> float:
     return float(value) if isinstance(value, (int, float)) and 0 <= value < 1e9 else 0.0
 
@@ -203,6 +209,11 @@ class AlertEngine:
         self._slow_streaks: dict[str, int] = {}
         self._recent_failures: collections.deque[tuple[float, str, str]] = collections.deque()
         self._last_correlation_alert: datetime | None = None
+        self._clock = platform_clock
+        self._recent_follow_ups: dict[str, float] = {}
+        # Follow-ups to be told together: since when, and the target. Whatever gets lost here comes
+        # back with the next failure, since the keeper has them until they are delivered.
+        self._together: dict[str, tuple[float, dict[str, Any]]] = {}
         self._latest_status_by_name: dict[str, str] = {}
         self._targets_by_name: dict[str, dict[str, Any]] = {}
         # Checks whose baseline hold was logged in the current baseline:all episode.
@@ -345,16 +356,19 @@ class AlertEngine:
         """
         self._follow_maintenance()
         if not evaluate:
+            self._together = {}
             self.platform_events.restart_wait()
         with self._platform_io_lock:
             self._write_platform_state()
         self._platform_step(self.platform_events.tick if evaluate else self.platform_events.drop_unmonitored,
                             progress=True)
+        self._send_follow_ups_together()
         self._send_platform_notices()
 
     def restart_platform_wait(self) -> None:
         """Monitoring stands still: results collected before now have no effect any more."""
         self.gate.advance()
+        self._together = {}
         self.platform_events.restart_wait()
 
     def stop_platform_events(self) -> None:
@@ -685,9 +699,7 @@ class AlertEngine:
 
         if action == "correlation":
             delivered = self.notifier.send_markdown(content)
-            if delivered:
-                self._settle_follow_up(target)
-            else:
+            if not delivered:
                 with self._lock:
                     self._last_correlation_alert = None  # nobody knows yet
             return "correlation" if delivered else None
@@ -778,6 +790,53 @@ class AlertEngine:
         if self.maintenance is not None:
             self.maintenance.settle(self._key(target), "webhook")
 
+    def _send_follow_ups_together(self) -> None:
+        """One message for many targets that maintenance is over for and that still fail. Only those
+        that it names have been told."""
+        with self._lock:
+            since = [moment for moment, _target in self._together.values()]
+        if not since or self._clock() - max(since) < _TOGETHER_AFTER_SECONDS \
+                and self._clock() - min(since) < _TOGETHER_AT_MOST_SECONDS:
+            return
+        while told := self._claim_follow_ups():
+            delivered = self.notifier.send_markdown(self._together_message([str(target["name"]) for target in told]))
+            with self._lock:
+                for target in told:
+                    state = self._states[self._key(target)]
+                    if state["notifying"] != "alert":
+                        continue
+                    state["notifying"] = None
+                    if delivered:
+                        self._settle_follow_up(target)
+                        state.update({"alerted": True, "last_alert": datetime.now()})
+                    self._unsaved.add(self._key(target))
+                if not delivered:
+                    self._together = {}
+                self._persist_unsaved_locked()
+
+    def _claim_follow_ups(self) -> list[dict[str, Any]]:
+        """Those of ``_together`` that are still to be told, as many as one message can name."""
+        waiting_for_baselines = {key for key, (_moment, target) in list(self._together.items())
+                                 if self.platform_events.holds_device_alert(target)}
+        told: list[dict[str, Any]] = []
+        size = 0
+        with self._lock:
+            for key, (_moment, checked) in list(self._together.items()):
+                target = self._with_current_switches(checked)
+                name = str(target["name"])
+                phase = self.maintenance.phase(target) if self.maintenance is not None else None
+                if key not in waiting_for_baselines and phase is not None and phase.name == "due" \
+                        and target.get("alert_enabled", True) and not is_target_muted(target) \
+                        and self._latest_status_by_name.get(name) == "down" and not self._states[key]["notifying"] \
+                        and not find_down_ancestor(target, self._latest_status_by_name, self._targets_by_name):
+                    size += len(name.encode("utf-8", "replace")) + 3
+                    if told and size > _TOGETHER_NAME_BYTES:
+                        break
+                    self._states[key]["notifying"] = "alert"
+                    told.append(target)
+                self._together.pop(key, None)
+        return told
+
     def _persist_unsaved_locked(self) -> None:
         while self._unsaved:
             key = self._unsaved.pop()
@@ -858,7 +917,16 @@ class AlertEngine:
         due = last_alert is None or now - last_alert >= cooldown
         if (follow_up or state["failures"] >= threshold and due) and not state["notifying"]:
             corr_threshold = max(0, int(self.settings.get("correlation_alert_threshold", 0) or 0))
-            if corr_threshold >= 2:
+            if follow_up and corr_threshold >= 2:
+                moment = self._clock()
+                self._recent_follow_ups = {other: at for other, at in self._recent_follow_ups.items()
+                                           if moment - at <= _CORRELATION_WINDOW_SECONDS}
+                self._recent_follow_ups[key] = moment
+                if len(self._recent_follow_ups) >= corr_threshold:
+                    self._together.setdefault(key, (moment, target))
+                    self._unsaved.add(key)
+                    return None, ""
+            elif corr_threshold >= 2:
                 mono_now = time.monotonic()
                 while self._recent_failures and mono_now - self._recent_failures[0][0] > _CORRELATION_WINDOW_SECONDS:
                     self._recent_failures.popleft()
@@ -872,8 +940,6 @@ class AlertEngine:
                         self._last_correlation_alert = now
                         return "correlation", self._correlation_message(distinct_names, result.get("check_time", ""))
                     # Suppress individual storm alert within active correlation cooldown.
-                    if follow_up:
-                        self._settle_follow_up(target)
                     return None, ""
 
             state["notifying"] = "alert"
@@ -935,6 +1001,15 @@ class AlertEngine:
             f"{still}"
             f"{silent}"
             f"> **时间**：{stamp}"
+        )
+
+    @staticmethod
+    def _together_message(names: list[str]) -> str:
+        return (
+            "# <font color=\"warning\">网哨告警</font>\n"
+            f"> **说明**：维护已结束，以下 **{len(names)}** 台设备仍未恢复\n"
+            f"> **故障对象**：{'、'.join(names)}\n"
+            f"> **时间**：{datetime.now().isoformat(timespec='seconds')}"
         )
 
     @staticmethod

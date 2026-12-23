@@ -210,9 +210,24 @@ class RestartTests(KeeperCase):
         self._restart(10.5)
         self.assertEqual(self._phase(), "grace")
         self._to(11.5)
-        self.assertEqual((self._phase(), self.asked), ("due", [(11.5, [K1])]))
-        self._restart(400)  # far too late, but nobody has been told yet
-        self.assertEqual((self._phase(), self.asked), ("due", [(400, [K1, K2])]))
+        self.assertEqual(self._phase(), "grace")  # anew since the restart
+        self._to(12)
+        self.assertEqual((self._phase(), self.asked), ("due", [(12, [K1])]))
+        self._restart(400)  # far too late, but nobody has been told yet; first see how things are now
+        self.assertEqual((self._phase(), self.asked), ("grace", []))
+        self._to(401.5)
+        self.assertEqual((self._phase(), self.asked), ("due", [(401.5, [K1])]))
+
+    def test_no_follow_up_is_due_before_the_first_tick(self) -> None:
+        self._set(window(0, 10))
+        for minute in (0, 10, 12):
+            self._to(minute)
+        self.assertEqual(self._phase(), "due")
+        self.keeper.flush()
+        self.keeper = self._start()
+        self.assertEqual((self._phase(), K1 in self.keeper.quiet_keys()), ("grace", True))
+        self.keeper.tick()
+        self.assertEqual((self._phase(), K1 in self.keeper.quiet_keys()), ("grace", True))
 
     def test_clock_set_back(self) -> None:
         self._set(window(0, 60))

@@ -17,6 +17,7 @@ from typing import Any
 SCOPES = ("target", "group", "global")
 REPEATS = ("once", "daily", "weekly")
 DEFAULT_GROUP = "默认"
+DEFAULT_GRACE_SECONDS = 90
 MAX_NOTE_CHARS = 200
 _DAY = timedelta(days=1)
 # More windows than this in a row, each beginning before the last one ends: no end in sight.
@@ -36,6 +37,14 @@ def group_ref(target: dict[str, Any]) -> str:
     return str(target.get("group") or "").strip() or DEFAULT_GROUP
 
 
+def grace_seconds(raw: object) -> int:
+    """How long a target may take to come back after maintenance; the default for a damaged setting."""
+    try:
+        return min(max(int(raw), 0), 3600)  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_GRACE_SECONDS
+
+
 def to_utc_text(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -48,9 +57,10 @@ def parse_utc(raw: object) -> datetime | None:
         moment = datetime.fromisoformat(raw.strip())
     except ValueError:
         return None
-    if moment.tzinfo is None or not 2000 <= moment.year <= 2100:
+    if moment.tzinfo is None or not 1999 <= moment.year <= 2101:
         return None
-    return moment.astimezone(timezone.utc).replace(microsecond=0)
+    moment = moment.astimezone(timezone.utc).replace(microsecond=0)
+    return moment if 2000 <= moment.year <= 2100 else None
 
 
 def _wall(moment: datetime, zone: tzinfo | None) -> datetime:
@@ -142,6 +152,10 @@ def parse_window(raw: object) -> Window:
         if until <= start:
             raise WindowError("重复截止时间必须晚于首次开始时间。")
     note = str(raw.get("note") or "").strip()
+    try:
+        note.encode("utf-8")
+    except UnicodeEncodeError:
+        raise WindowError("维护说明中有无法保存的字符。") from None
     if len(note) > MAX_NOTE_CHARS:
         raise WindowError(f"维护说明不能超过 {MAX_NOTE_CHARS} 个字。")
     return Window(ident, scope, ref, start, end, repeat, days, until, note, raw.get("quick") is True)
@@ -230,9 +244,21 @@ class Calendar:
     def __init__(self, windows: list[Window], zone: tzinfo | None = None) -> None:
         self.windows = tuple(windows)
         self._zone = zone  # None: that of this computer
+        # The last moment asked about, and the answers for it by the windows of a target.
+        self._known: tuple[datetime | None, dict[tuple[int, ...], Hit | None]] = (None, {})
 
     def hit(self, target: dict[str, Any], now: datetime) -> Hit | None:
-        windows = [window for window in self.windows if window.covers(target)]
+        """All targets with the same windows share the answer for one moment."""
+        windows = tuple(window for window in self.windows if window.covers(target))
+        moment, known = self._known
+        if moment != now:
+            self._known = moment, known = now, {}
+        ids = tuple(id(window) for window in windows)
+        if ids not in known:
+            known[ids] = self._hit(windows, now)
+        return known[ids]
+
+    def _hit(self, windows: tuple[Window, ...], now: datetime) -> Hit | None:
         active = [(window, end) for window in windows if (end := self._end_at(window, now)) is not None]
         if not active:
             return None

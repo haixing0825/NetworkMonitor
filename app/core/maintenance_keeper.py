@@ -87,6 +87,7 @@ class MaintenanceKeeper:
         self._running = {key: (start, parse_utc(end)) for key, (start, end) in running.items()}
         for key, (ended, due) in follow_ups.items():
             self._follow_ups[key] = _FollowUp(ended, parse_utc(due) or now())
+        self._rebase = bool(self._follow_ups)  # nobody knows how the targets are now
 
     def configure(self, targets: list[dict[str, Any]], windows: list[Window], grace_seconds: int) -> None:
         with self._lock:
@@ -119,7 +120,7 @@ class MaintenanceKeeper:
             follow_up = self._follow_ups.get(key)
             if follow_up is None or consumer not in follow_up.waiting:
                 return None
-            return Phase("grace" if now < follow_up.due else "due", follow_up.due, follow_up.ended)
+            return Phase("grace" if self._rebase or now < follow_up.due else "due", follow_up.due, follow_up.ended)
 
     def quiet_keys(self) -> frozenset[str]:
         """The targets in maintenance or in its grace period; the same object while nothing changes."""
@@ -136,7 +137,7 @@ class MaintenanceKeeper:
                 keys = {key for key, target in self._targets.items()
                         if key in self._running or self._calendar.hit(target, now) is not None}
             for key, follow_up in self._follow_ups.items():
-                if now < follow_up.due and CONSUMERS[0] in follow_up.waiting:
+                if (self._rebase or now < follow_up.due) and CONSUMERS[0] in follow_up.waiting:
                     keys.add(key)
                     until = min(until, follow_up.due)
             if keys != self._quiet_before:

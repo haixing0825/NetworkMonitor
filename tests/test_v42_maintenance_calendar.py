@@ -5,9 +5,10 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest import mock
 from zoneinfo import ZoneInfo
 
-from app.core.maintenance import Calendar, WindowError, parse_window, parse_windows, window_to_dict
+from app.core.maintenance import Calendar, Window, WindowError, parse_window, parse_windows, window_to_dict
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SWITCH = {"name": "SW1", "address": "10.0.0.1", "check_type": "ping", "group": "机房"}
@@ -150,6 +151,16 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(problems), 3)
         self.assertEqual(parse_windows(None), ([], []))
         self.assertEqual(len(parse_windows({"id": 1})[1]), 1)
+
+
+class ManyTargetsTests(unittest.TestCase):
+    def test_one_moment_is_worked_out_once(self) -> None:
+        cal = calendar(*(raw("2026-12-20T23:30", "2026-12-21T01:00", "daily", id=str(n)) for n in range(5)))
+        targets = [{"name": f"T{n}", "address": "x", "check_type": "ping", "group": "机房"} for n in range(50)]
+        with mock.patch.object(Window, "occurrences", autospec=True, side_effect=Window.occurrences) as worked:
+            hits = {cal.hit(target, at("2026-12-24T00:10")) for target in targets}
+            self.assertEqual((len(hits), worked.call_count <= 20), (1, True))
+            self.assertIsNone(cal.hit(targets[0], at("2026-12-24T03:00")))
 
 
 if __name__ == "__main__":

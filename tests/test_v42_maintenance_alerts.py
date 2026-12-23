@@ -169,20 +169,107 @@ class MaintenanceAlertTests(MaintenanceLive):
         end()
         self.assertEqual(self._counts(), (0, 0, 0))
 
-    def test_correlation_after_a_window(self) -> None:
-        self._set(correlation_alert_threshold=2)
+    def _six(self, **settings: Any) -> list[dict[str, Any]]:
+        """Six targets that are still down at the end of a window."""
+        six = [{**A, "name": f"设备{n}", "address": f"http://10.0.1.{n}/"} for n in range(6)]
+        self._set(correlation_alert_threshold=3, cooldown_minutes=60, **settings)
+        self.runtime.update_targets(six)
+        self.clock = 0.0
+        self.engine._clock = lambda: self.clock
         self._windows((0, 60))
-        self._at(1, "timeout")
+        self._to(1)
         self._to(60)
-        self._at(62, "timeout")
+        for target in six:
+            self._at(62, "timeout", target)
+        return six
+
+    def _pass(self, seconds: float) -> None:
+        self.clock += seconds
+        self.engine.tick_platform_events()
+
+    def _waiting(self) -> int:
+        self.keeper.tick()
+        return len(self.db.load_maintenance_follow_ups())
+
+    def test_many_follow_ups_are_told_together_and_name_everyone(self) -> None:
+        six = self._six()
+        self.assertEqual((len(self.channel.sent), self._waiting()), (2, 4))  # the first ones on their own
+        self._pass(1)
+        self.assertEqual(len(self.channel.sent), 2)  # more may follow
+        self._pass(5)
+        self.assertEqual((len(self.channel.sent), self._waiting()), (3, 0))
+        for target in six:
+            self.assertEqual(self._told(target["name"]), 1, self.channel.sent)
+        self.assertEqual((self._told("维护已结束"), self._told("关联告警")), (3, 0))
+        for target in six:  # known now: the cooldown applies, and the recovery is told
+            self._at(63, "timeout", target)
+        self._pass(30)
+        self.assertEqual(len(self.channel.sent), 3)
+        for target in six:
+            self._at(64, "ok", target)
+        self.assertEqual(self._told(RECOVERY), 6)
+
+    def test_many_follow_ups_not_delivered(self) -> None:
+        six = self._six()
         with mock.patch.object(self.channel, "send_markdown", return_value=False):
-            self._at(62, "timeout", B)
-        self.assertEqual([KEY_A in self.db.load_maintenance_follow_ups(), KEY_B in self.db.load_maintenance_follow_ups()],
-                         [False, True])  # A was told on its own
-        self._at(63, "timeout", B)
-        self._to(63.1)
-        self.assertEqual((self._told(FOLLOW_UP), self._told("关联告警")), (1, 1))
-        self.assertEqual(self.db.load_maintenance_follow_ups(), {})
+            self._pass(5)
+        self.assertEqual(self._waiting(), 4)
+        for target in six:
+            self._at(63, "timeout", target)
+        self._pass(5)
+        self.assertEqual((len(self.channel.sent), self._waiting()), (3, 0))
+
+    def test_what_changes_before_many_are_told(self) -> None:
+        six = self._six()
+        self._at(62.1, "ok", six[2])
+        self.runtime.update_targets([*six[:3], {**six[3], "alert_enabled": False}, *six[4:]])
+        self._windows((0, 60), (62, 70), scope="target", ref=target_ref(six[4]))
+        self._pass(5)
+        self.assertEqual([self._told(target["name"]) for target in six], [1, 1, 0, 0, 0, 1])
+
+    def test_paused_before_many_are_told(self) -> None:
+        self._six()
+        self.engine.tick_platform_events(evaluate=False)
+        self._pass(60)
+        self.assertEqual((len(self.channel.sent), self._waiting()), (2, 4))
+
+    def test_more_names_than_fit_into_one_message(self) -> None:
+        many = [{**A, "name": f"很长的设备名称-{n:03d}-" + "楼" * 20, "address": f"http://10.0.2.{n}/"} for n in range(100)]
+        self._set(correlation_alert_threshold=3)
+        self.runtime.update_targets(many)
+        self.engine._clock = lambda: 0.0
+        self._windows((0, 60))
+        for minute in (1, 60, 62):
+            self._to(minute)
+        for target in many:
+            self.engine.process(target, _res("timeout"))
+        self.engine._clock = lambda: 5.0
+        self.engine.tick_platform_events()
+        self.assertEqual({self._told(target["name"]) for target in many}, {1})
+        self.assertLess(max(len(str(text).encode()) for text in self.channel.sent), 4096)
+
+    def test_restart_with_a_parent_that_is_still_down(self) -> None:
+        child = {**B, "parent": A["name"]}
+        self.runtime.update_targets([dict(A), child])
+        self._windows((0, 60))
+        for minute in (1, 60, 62):
+            self._at(minute, "timeout")
+            self._at(minute, "timeout", child)
+        self.assertEqual((self._told(FOLLOW_UP), self._waiting()), (1, 1))
+        self.keeper = MaintenanceKeeper(self.db, logging.getLogger("test"), now=lambda: self.now)
+        self.engine.maintenance = self.runtime.maintenance = self.keeper
+        self.engine._latest_status_by_name.clear()
+        self.runtime.update_settings(self.runtime.get_state_snapshot()["settings"])
+        for minute in (90, 92):
+            self._at(minute, "timeout", child)  # its result comes first
+            self._at(minute, "timeout")
+        self.assertEqual((self._told(FOLLOW_UP), self._waiting()), (1, 1))
+
+    def test_damaged_grace_period(self) -> None:
+        for raw, grace in (("abc", 90), ("90.5", 90), ([1], 90), (float("inf"), 90), (None, 90), ("", 90), (-5, 0), (1e9, 3600), (0, 0)):
+            with self.subTest(raw=raw):
+                self._set(maintenance_grace_seconds=raw)
+                self.assertEqual(self.keeper._grace_seconds, grace)
 
     def test_alerts_switched_off_for_the_target(self) -> None:
         self.runtime.update_targets([{**A, "alert_enabled": False}, dict(B)])
