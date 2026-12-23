@@ -6,12 +6,15 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from app.core.availability import CYCLES_PER_RESULT, Shares, local_spans, measure
+from app.core.identity import Known, Plan, Triple
 from app.core.result_kinds import KIND_LABELS, ensure_kind
+from app.utils import identity_store
 from app.version import APP_VERSION
 
 SCHEMA_VERSION = 4
@@ -86,6 +89,8 @@ def apply_schema(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE check_history ADD COLUMN detail TEXT")
     if "metrics_json" not in columns:
         connection.execute("ALTER TABLE check_history ADD COLUMN metrics_json TEXT")
+    if "check_id" not in columns:
+        connection.execute("ALTER TABLE check_history ADD COLUMN check_id TEXT")  # see app.core.identity
     if "check_interval" not in columns:
         # How long a result may stand for: with the interval of its own time, not with today's.
         connection.execute("ALTER TABLE check_history ADD COLUMN check_interval INTEGER")
@@ -219,6 +224,7 @@ def apply_schema(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute("CREATE INDEX IF NOT EXISTS idx_notification_log_time ON notification_log(sent_at)")
+    identity_store.create_tables(connection)
     now = datetime.now().isoformat(timespec="seconds")
     connection.executemany(
         """INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
@@ -529,6 +535,25 @@ class MonitorDatabase:
             connection.commit()
         finally:
             connection.close()
+
+    def load_identity(self) -> Known:
+        with closing(self._connect()) as connection:
+            return identity_store.load(connection)
+
+    def last_seen(self, triple: Triple) -> str | None:
+        """When a result under this key was last stored."""
+        with closing(self._connect()) as connection:
+            return identity_store.last_seen(connection, triple)
+
+    def apply_identity(self, plan: Plan) -> None:
+        """Store who is who, and let what is kept by key follow the targets with a new one; all or nothing."""
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            identity_store.apply(connection, plan)
+
+    def list_assets(self) -> list[dict[str, Any]]:
+        with closing(self._connect()) as connection:
+            return identity_store.assets(connection)
 
     def save_maintenance(
         self, spans: list[tuple[str, str, str, bool]], follow_ups: list[tuple[str, str, str]], done: list[str],
