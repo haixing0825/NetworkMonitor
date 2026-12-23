@@ -20,6 +20,15 @@ def schema_state() -> dict[str, str]:
     return {"schema_version": str(SCHEMA_VERSION), "last_app_version": APP_VERSION}
 
 
+# app_state key: a random id that says which database this is, whatever its rows are. A new database
+# gets one when it is created; an upgrade gives the database it produces a new one and records it.
+DATABASE_IDENTITY_KEY = "database_identity"
+
+
+def new_database_identity() -> str:
+    return uuid.uuid4().hex
+
+
 def _decode_metrics(raw: Any) -> dict[str, Any]:
     if not raw:
         return {}
@@ -172,6 +181,8 @@ def apply_schema(connection: sqlite3.Connection) -> None:
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
         [(key, value, now) for key, value in schema_state().items()],
     )
+    connection.execute("INSERT OR IGNORE INTO app_state (key, value, updated_at) VALUES (?, ?, ?)",
+                       (DATABASE_IDENTITY_KEY, new_database_identity(), now))
     current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     if current_version < SCHEMA_VERSION:
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

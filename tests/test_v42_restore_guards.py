@@ -664,14 +664,17 @@ class BoundBackupTests(_Guarded):
         self._assert_refused(str(b))
 
     def _forget_digest(self, path: Path) -> None:
+        """The record as the first development version wrote it."""
         state = json.loads(path.read_text("utf-8"))
-        state.pop("manifest_sha256", None)
-        path.write_text(json.dumps(state), encoding="utf-8")
+        for key in ("manifest_sha256", "database_identity"):
+            state.pop(key, None)
+        path.write_text(json.dumps({**state, "format": 1}), encoding="utf-8")
 
     def test_records_from_before_the_digest(self) -> None:
         self._upgrade()
         self._forget_digest(self.record)
-        self.assertEqual(self._restore()[0], 0)  # the source fingerprint still binds a full backup
+        self._assert_refused(str(self._backups()[0]))  # nothing proves where the live database comes from
+        self.assertEqual(self._restore(self._backups()[0])[0], 0)
         self._reset()
         _, b = self._two_config_backups()
         self._forget_digest(self.record)

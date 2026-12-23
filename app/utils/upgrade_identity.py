@@ -1,7 +1,10 @@
 """What the live data is, compared with what an upgrade or a restore left behind.
 
 A version number alone says little: an old or another database of the right version can be put
-in place by hand. Every decision that would replace live data asks this module; it only reads.
+in place by hand, and rows, ids and times can look alike. A database is known by the random
+identity its upgrade wrote into it (``app_state.database_identity``), which stays when rows come
+and go. A full copy of a database has the same identity and counts as that database; whether it
+is the newer or the older copy cannot be told. Every decision that would replace live data asks this module; it only reads.
 """
 from __future__ import annotations
 
@@ -13,17 +16,17 @@ from pathlib import Path
 from typing import Any
 
 from app.utils.config import (
+    CONFIG_VERSION,
     CONFIG_VERSION_HINT,
     ConfigVersionError,
     migrate_settings_dict,
     parse_config_version,
 )
-from app.utils.upgrade_record import UpgradeBlocked
+from app.utils.database import DATABASE_IDENTITY_KEY, SCHEMA_VERSION
+from app.utils.upgrade_record import COMPONENT_CONFIG, COMPONENT_DATABASE, UpgradeBlocked, is_identity
 
-# What a backup holds, as declared in its manifest's "components".
-COMPONENT_CONFIG = "config"
-COMPONENT_DATABASE = "database"
 _SETTINGS = "config/settings.json"
+_SQLITE_MAGIC = b"SQLite format 3\0"
 
 
 def _fmt_ver(v: int | None) -> str:
@@ -71,14 +74,17 @@ def _read_config_version(settings: Path) -> int | None:
         raise UpgradeBlocked(f"配置文件 {settings} 的 {exc}", CONFIG_VERSION_HINT) from exc
 
 
+def _open_readonly(db: Path) -> sqlite3.Connection:
+    # Without a WAL file there is no WAL content to read; immutable=1 keeps sqlite from
+    # creating -wal/-shm side files. With a WAL present, mode=ro is needed to see its content.
+    mode = "mode=ro" if db.with_name(db.name + "-wal").exists() else "immutable=1"
+    return sqlite3.connect(db.resolve().as_uri() + "?" + mode, uri=True)
+
+
 def _read_db_version(db: Path) -> int | None:
     if not db.is_file():
         return None
-    # Without a WAL file there is no WAL content to read; immutable=1 keeps sqlite from
-    # creating -wal/-shm side files. With a WAL present, mode=ro is needed to see its content.
-    wal = db.with_name(db.name + "-wal")
-    mode = "mode=ro" if wal.exists() else "immutable=1"
-    con = sqlite3.connect(db.resolve().as_uri() + "?" + mode, uri=True)
+    con = _open_readonly(db)
     try:
         has_tables = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
         if not has_tables:
@@ -92,6 +98,14 @@ def backup_components(manifest: dict) -> list[str] | None:
     """The declared scope of a backup manifest, or None when it declares none (older manifests)."""
     components = manifest.get("components")
     return [str(item) for item in components] if isinstance(components, list) else None
+
+
+def backup_scope(manifest: dict) -> list[str]:
+    """The declared scope, else what the files amount to."""
+    files = manifest.get("files") or {}
+    return backup_components(manifest) or [
+        *([COMPONENT_CONFIG] if any(rel.startswith("config/") for rel in files) else []),
+        *([COMPONENT_DATABASE] if "monitor.db" in files else [])]
 
 
 def is_config_only(manifest: dict) -> bool:
@@ -127,8 +141,7 @@ def _goes_on(db: Path, backup_db: Path) -> bool:
     has nothing to lose either. Raises sqlite3.DatabaseError when ``db`` is damaged.
     """
     def query(path: Path, sql: str, params: tuple = ()) -> Any:
-        wal = path.with_name(path.name + "-wal").exists()
-        con = sqlite3.connect(path.resolve().as_uri() + ("?mode=ro" if wal else "?immutable=1"), uri=True)
+        con = _open_readonly(path)
         try:
             return con.execute(sql, params).fetchone()
         finally:
@@ -198,94 +211,158 @@ class Origin:
 
     * an upgrade still under way: nothing has used the data since, so it is exactly what the
       upgrade found or wrote;
-    * a finished upgrade: the app has used the data since. It has the versions the upgrade
-      produced, and the database goes on from the backed-up history;
-    * a restore under way: each part is as before the restore, or as in the backup.
+    * a finished upgrade: the app has used the data since. The database is the one the upgrade
+      produced: it has the identity the upgrade gave it, and does not contradict the backup;
+    * a restore under way: every file is as it was when the restore began (``before``), or as in
+      the backup. Nothing may have used the data since.
+
+    No proof means no: a record without an identity, or a database whose identity cannot be read,
+    takes naming the backup.
     """
     finished: bool = False
     restoring: bool = False
     schema_to: int | None = None
     config_to: int | None = None
+    identity: str | None = None
     journal: dict[str, Any] | None = None
+    before: dict[str, Any] | None = None
 
     @classmethod
     def of_upgrade(cls, state: dict[str, Any], *, finished: bool) -> Origin:
-        return cls(finished=finished, schema_to=state.get("schema_to"), config_to=state.get("config_to"), journal=state)
+        """``state`` is a journal or a "completed" record."""
+        return cls(finished=finished, schema_to=state.get("schema_to"), config_to=state.get("config_to"),
+                   identity=recorded_identity(state), journal=state)
+
+    @classmethod
+    def of_restore(cls, marker: dict[str, Any]) -> Origin:
+        return cls(restoring=True, before=marker.get("before") or {})
+
+
+def recorded_identity(state: dict[str, Any]) -> str | None:
+    """The identity of the database an upgrade produced, from its journal or record."""
+    return state.get("database_identity") or (state.get("migrated_db") or {}).get("identity")
 
 
 def overwrite_problem(root: Path, backup: Path, manifest: dict[str, Any], origin: Origin) -> str | None:
     """Why restoring ``backup`` could replace data that ``origin`` does not account for, else None.
 
-    Judged separately for the database and the config, each only if the backup holds it.
-    Missing or damaged data is no obstacle: that is when a restore is needed most. A single
-    config file other than settings.json carries no version, so after a finished upgrade a
-    changed one counts as edited in the app. Damage only excuses what it makes unreadable: a
-    database that can be read and does not match is foreign, however broken the rest of it is.
+    Judged separately for the database and the config, each only if the backup holds it, and
+    every part that does not match is named. Missing data is no obstacle, nor is a file that is
+    no database at all (the restore sets it aside). A config file carries no identity: after a
+    finished upgrade settings.json is known by its version, and a changed file counts as edited
+    in the app.
     """
     files = manifest.get("files")
     held = files if isinstance(files, dict) else {}
-    if "monitor.db" in held and (problem := _database_problem(root, backup, held["monitor.db"], manifest, origin)):
-        return problem
-    return _config_problem(root, backup, held, manifest, origin)
+    problems = [_database_problem(root, backup, held["monitor.db"], origin)] if "monitor.db" in held else []
+    problems.append(_config_problem(root, backup, held, origin))
+    return "；".join(problem for problem in problems if problem) or None
 
 
-def _history_problem(db: Path, backup: Path) -> str | None:
-    """Why ``db`` is not what became of the backed-up database; None if it is, or is too damaged to tell.
-    Raises BackupUnreadable."""
+def read_identity(db: Path) -> str | None:
+    """The identity stored in ``db``; None when it has none. Raises sqlite3.Error."""
+    con = _open_readonly(db)
     try:
-        if _goes_on(db, backup / "monitor.db"):
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_state'").fetchone():
             return None
-    except (sqlite3.OperationalError, OSError) as exc:
-        return f"无法读取当前数据库 {db}（{exc}）"
-    except sqlite3.DatabaseError:
-        return None  # damaged
-    return "当前数据库中没有升级前备份里最近的检测记录，不是由那份数据升级而来"
+        row = con.execute("SELECT value FROM app_state WHERE key = ?", (DATABASE_IDENTITY_KEY,)).fetchone()
+    finally:
+        con.close()
+    return row[0] if row and is_identity(row[0]) else None
 
 
-def _database_problem(root: Path, backup: Path, info: dict, manifest: dict, origin: Origin) -> str | None:
+def is_no_database(db: Path) -> bool:
+    """The file is there, but it is not (or no longer) an SQLite file at all."""
+    try:
+        with db.open("rb") as file:
+            head = file.read(len(_SQLITE_MAGIC))
+    except OSError:
+        return False
+    return bool(head) and head != _SQLITE_MAGIC
+
+
+def fingerprint(path: Path) -> dict[str, Any] | None:
+    """What a file holds; None when there is none. A database includes its WAL."""
+    if not path.exists():
+        return None
+    found: dict[str, Any] = {"bytes": path.stat().st_size, "sha256": _sha256(path)}
+    wal = path.with_name(path.name + "-wal")
+    if _size(wal) > 0:
+        found["wal"] = {"bytes": wal.stat().st_size, "sha256": _sha256(wal)}
+    return found
+
+
+def _is_unchanged(path: Path, before: dict[str, Any] | None) -> bool:
+    """``path`` still is what ``fingerprint`` saw. Without its WAL as well: the restore removes that
+    right before it replaces the database."""
+    if not before or _size(path) != before["bytes"]:
+        return False
+    wal, had = path.with_name(path.name + "-wal"), before.get("wal")
+    if _size(wal) > 0 and (not had or _size(wal) != had["bytes"] or _sha256(wal) != had["sha256"]):
+        return False
+    return _sha256(path) == before["sha256"]
+
+
+def _database_problem(root: Path, backup: Path, info: dict, origin: Origin) -> str | None:
     db = Path(root) / "data" / "monitor.db"
     try:
         live = _read_db_version(db)
+        if live is None and not origin.restoring:
+            return None
+        if origin.finished:
+            return _finished_problem(db, backup, live, origin)
+        if not db.exists() or _is_exactly(db, info):
+            return None
+        if origin.restoring:
+            if _is_unchanged(db, (origin.before or {}).get("monitor.db")):
+                return None
+            newer = "，来自更新版本的网哨" if (live or 0) > SCHEMA_VERSION else ""
+            return (f"当前数据库 monitor.db（{_fmt_ver(live)}{newer}）在上次恢复中断之后又有新的写入，或已被替换，"
+                    "不是由那份数据升级而来")
+        if _is_exactly(db, (origin.journal or {}).get("migrated_db")):
+            return None
     except (sqlite3.OperationalError, OSError) as exc:
         return f"无法读取当前数据库 {db}（{exc}）"
-    except sqlite3.DatabaseError:
-        return None  # damaged
-    if live is None:
-        return None
-    if origin.finished:
-        if origin.schema_to is not None and live != origin.schema_to:
-            return f"当前数据库是 {_fmt_ver(live)}，而上次升级的结果是 {_fmt_ver(origin.schema_to)}，可能被手动替换过"
-        return _history_problem(db, backup)
-    try:
-        if origin.restoring:
-            if _is_exactly(db, info):
-                return None
-            if live > (manifest.get("schema_version") or 0):  # not replaced yet
-                return _history_problem(db, backup)
-            return f"当前数据库（{_fmt_ver(live)}）在上次恢复之后又有新的写入，或被替换过、已损坏"
-        journal = origin.journal or {}
-        if _is_exactly(db, info) or _is_exactly(db, journal.get("migrated_db")):
+    except sqlite3.DatabaseError as exc:
+        if not origin.restoring and is_no_database(db):
             return None
-    except OSError as exc:
-        return f"无法读取当前数据库 {db}（{exc}）"
-    return f"当前数据库（{_fmt_ver(live)}）在上次升级中断之后又有新的写入，或被替换过、已损坏"
+        return f"当前数据库 {db} 已损坏（{exc}），无法确认它的来源"
+    return f"当前数据库 monitor.db（{_fmt_ver(live)}）在上次升级中断之后又有新的写入，或被替换过、已损坏"
 
 
-def _config_problem(root: Path, backup: Path, held: dict, manifest: dict, origin: Origin) -> str | None:
+def _finished_problem(db: Path, backup: Path, live: int | None, origin: Origin) -> str | None:
+    if origin.schema_to is not None and live != origin.schema_to:
+        return (f"当前数据库 monitor.db 是 {_fmt_ver(live)}，而上次升级的结果是 {_fmt_ver(origin.schema_to)}，"
+                "可能被手动替换过")
+    if origin.identity is None:
+        return "升级记录缺失，或由较早的开发版本写入，其中没有数据库身份标识，无法确认当前数据库 monitor.db 的来源"
+    found = read_identity(db)
+    if found != origin.identity:
+        return (f"当前数据库 monitor.db {'没有有效的身份标识' if found is None else '的身份标识与上次升级的记录不符'}，"
+                "不是由那份数据升级而来")
+    try:
+        if _goes_on(db, backup / "monitor.db"):
+            return None
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.DatabaseError:
+        return None  # the damage is elsewhere; the identity has told
+    return "当前数据库 monitor.db 中没有升级前备份里最近的检测记录，不是由那份数据升级而来"
+
+
+def _config_problem(root: Path, backup: Path, held: dict, origin: Origin) -> str | None:
     settings = Path(root) / _SETTINGS
     try:
         if _SETTINGS in held and settings.exists():
             settings.read_bytes()  # not readable is not the same as damaged
-        if not origin.finished and not origin.restoring:
+        if origin.restoring:
+            return _cut_config_problem(root, held, origin.before or {})
+        if not origin.finished:
             changed = [rel for rel in _changed_configs(root, backup, origin.journal or {}, added=False)
                        if _is_json(Path(root) / rel)]
             return f"配置文件在上次升级中断之后被修改过：{'、'.join(changed)}" if changed else None
         if _SETTINGS not in held or (live := _read_config_version(settings)) is None:
             return None
-        if origin.restoring:
-            if live > (manifest.get("config_version") or 0) or _sha256(settings) == held[_SETTINGS].get("sha256"):
-                return None
-            return f"配置文件 {settings} 在上次恢复之后被修改过"
     except UpgradeBlocked as exc:
         return exc.reason
     except OSError as exc:
@@ -294,6 +371,20 @@ def _config_problem(root: Path, backup: Path, held: dict, manifest: dict, origin
         return (f"当前配置 {settings} 是 {_fmt_ver(live)}，而上次升级的结果是 {_fmt_ver(origin.config_to)}，"
                 "可能被手动替换过")
     return None
+
+
+def _cut_config_problem(root: Path, held: dict, before: dict[str, Any]) -> str | None:
+    changed = []
+    for rel, info in sorted(held.items()):
+        path = Path(root) / rel
+        if not rel.startswith("config/") or not path.exists() or _is_unchanged(path, info) \
+                or _is_unchanged(path, before.get(rel)):
+            continue
+        newer = ""
+        if rel == _SETTINGS and (version := _read_config_version(path) or 0) > CONFIG_VERSION:
+            newer = f"（{_fmt_ver(version)}，来自更新版本的网哨）"
+        changed.append(rel + newer)
+    return f"配置文件在上次恢复中断之后被修改过：{'、'.join(changed)}" if changed else None
 
 
 def _is_json(path: Path) -> bool:

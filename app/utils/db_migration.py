@@ -18,7 +18,13 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from app.utils.database import SCHEMA_VERSION, apply_schema, schema_state
+from app.utils.database import (
+    DATABASE_IDENTITY_KEY,
+    SCHEMA_VERSION,
+    apply_schema,
+    new_database_identity,
+    schema_state,
+)
 from app.utils.fs_retry import fsync_directory, replace_with_retry
 from app.utils.upgrade_guard import MIGRATING_SUFFIX, UpgradeBlocked, _sha256
 
@@ -51,6 +57,14 @@ def table_counts(connection: sqlite3.Connection) -> dict[str, int]:
     return counts
 
 
+def _stamp_identity(copy: sqlite3.Connection) -> str:
+    """Tell the database this migration produces from every other one, also from an earlier result."""
+    identity = new_database_identity()
+    copy.execute("UPDATE app_state SET value = ? WHERE key = ?", (identity, DATABASE_IDENTITY_KEY))
+    copy.commit()
+    return identity
+
+
 def _user_version(connection: sqlite3.Connection) -> int:
     return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
@@ -67,7 +81,7 @@ def _verify(before: dict[str, int], source: sqlite3.Connection, copy: sqlite3.Co
     expected = dict(before)
     if "app_state" in expected:
         keys = {str(row[0]) for row in source.execute("SELECT key FROM app_state")}
-        expected["app_state"] = len(keys | schema_state().keys())
+        expected["app_state"] = len(keys | schema_state().keys() | {DATABASE_IDENTITY_KEY})
     actual = table_counts(copy)
     for table, count in expected.items():
         if actual.get(table) != count:
@@ -94,8 +108,8 @@ def migrate_database_via_copy(
     """Upgrade ``db_path`` to SCHEMA_VERSION; a no-op when it is already current.
 
     ``before_swap`` receives the verified copy's fingerprint (bytes, sha256,
-    user_version) just before the swap, so a run killed right after it can tell
-    that the new database is this upgrade's own result.
+    user_version, database identity) just before the swap, so a run killed right after it
+    can tell that the new database is this upgrade's own result.
     """
     db_path = Path(db_path)
     copy_path = db_path.with_name(db_path.name + MIGRATING_SUFFIX)
@@ -133,6 +147,7 @@ def migrate_database_via_copy(
 
         phase = time.monotonic()
         apply_schema(copy)
+        identity = _stamp_identity(copy)
         _logger.info("副本表结构升级完成，耗时 %.2f 秒", time.monotonic() - phase)
         _fault("migrated")
 
@@ -149,7 +164,7 @@ def migrate_database_via_copy(
         phase = time.monotonic()
         if before_swap is not None:
             before_swap({"bytes": copy_path.stat().st_size, "sha256": _sha256(copy_path),
-                         "user_version": SCHEMA_VERSION})
+                         "user_version": SCHEMA_VERSION, "identity": identity})
         _remove_drained_side_files(db_path)
         replace_with_retry(copy_path, db_path)
         fsync_directory(db_path.parent)  # before the journal says so

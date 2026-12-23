@@ -503,13 +503,17 @@ class RecordDurabilityTests(_Install):
 class BackupsWithoutARecordTests(_Install):
     """Backups written before the record existed."""
 
-    def test_single_backup_is_used_as_before(self) -> None:
+    def test_single_backup_has_to_be_named(self) -> None:
         self._v3_db()
         self._old_config()
         original = self._db_state()
-        ensure_upgrade_safe(self.root)
+        backup = ensure_upgrade_safe(self.root)
         self.record.unlink(missing_ok=True)
-        self.assertEqual(self._restore()[0], 0)
+        before = self._db_state()
+        code, text = self._restore()  # nothing proves that the live database came from it
+        self.assertEqual((code, self._db_state()), (3, before))
+        self.assertIn(f'--restore-pre-upgrade "{backup}"', text)
+        self.assertEqual(self._restore(backup)[0], 0)
         self.assertEqual(self._db_state(), original)
 
     def test_ambiguous_backups_that_would_replace_the_database_need_an_explicit_choice(self) -> None:
