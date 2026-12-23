@@ -223,6 +223,8 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         up = sum(1 for r in records if r["status"] == "up")
         down = sum(1 for r in records if r["status"] == "down")
         latencies = [float(r["latency"]) for r in records if r.get("latency") is not None]
+        now = datetime.now().replace(microsecond=0)
+        shares = runtime.database.get_time_shares([target], start=now - timedelta(hours=hours), end=now)[target_key(target)]
         snmp: dict[str, Any] | None = None
         if snmp_live and target.get("check_type") == "snmp":
             snmp = snmp_check.inspect_device(
@@ -245,7 +247,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
                 "total": len(records),
                 "up": up,
                 "down": down,
-                "availability": round(up / len(records) * 100, 1) if records else None,
+                **shares.summary(),
                 "avg_latency": round(sum(latencies) / len(latencies), 1) if latencies else None,
             },
             "history": downsample_history(records),

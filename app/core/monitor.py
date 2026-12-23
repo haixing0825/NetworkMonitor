@@ -596,6 +596,19 @@ class MonitorEngine:
         self._report_suppressed_on = now.date()
         self._backup_suppressed_on = now.date()
 
+    def _report_shares(self) -> dict[str, Any]:
+        """The figures of the last 24 hours; the report goes out without them rather than not at all."""
+        targets = [target for target in self.targets if target.get("enabled", True)]
+        try:
+            now = datetime.now().replace(microsecond=0)
+            shares = self.database.get_time_shares(targets, start=now - timedelta(hours=24), end=now)
+            keeper = self._maintenance
+            return {"shares": list(shares.values()),
+                    "in_maintenance": sum(keeper.hit(target) is not None for target in targets) if keeper is not None else 0}
+        except Exception:
+            self.logger.exception("统计近 24 小时可用率失败，报告中省略")
+            return {}
+
     def _send_daily_report(self) -> None:
         """Build and send the daily WeCom report; never raise into the scheduler."""
         try:
@@ -614,7 +627,8 @@ class MonitorEngine:
             first_failures = self.database.get_first_failures(date.today())
             claimed = self._report_claimed_at or datetime.now()
             paused_note = self.paused_summary_for_date(claimed.date(), now=claimed)
-            report = build_daily_report(snapshot, first_failures, settings, now=datetime.now(), paused_note=paused_note)
+            report = build_daily_report(
+                snapshot, first_failures, settings, now=datetime.now(), paused_note=paused_note, **self._report_shares())
             delivered = bool(self.alert_engine.notifier.send_markdown(report))
             if delivered:
                 # Credit the day the send was claimed for, not the day it

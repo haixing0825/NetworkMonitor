@@ -15,7 +15,7 @@ import queue
 import tempfile
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Iterator, Optional
 from urllib.parse import quote
@@ -44,7 +44,8 @@ from app.core.ops_reports import (
     render_html_ops_report,
     save_baseline,
 )
-from app.core.maintenance import absorb_muted_until, parse_windows, window_to_dict
+from app.core.availability import NO_DATA, local_spans
+from app.core.maintenance import absorb_muted_until, group_ref, parse_windows, window_to_dict
 from app.core import port_scan
 from app.core.snmp_profiles import (
     VENDOR_PROFILES,
@@ -559,8 +560,17 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
     # -- data exports, incident reviews, config bundle -------------------------
     @router.get("/data/export-history.csv")
     def export_history() -> StreamingResponse:
-        headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情"]
-        return StreamingResponse(_csv_stream(headers, database.export_rows()), media_type="text/csv; charset=utf-8",
+        headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情", "维护期间"]
+        spans = {
+            key: [(start.isoformat(), end.isoformat()) for start, end in local_spans(stored, datetime.min, datetime.max)]
+            for key, stored in database.load_maintenance_spans("", "~").items()}
+
+        def rows() -> Any:
+            for record in database.export_rows():
+                own = spans.get(f"{record[0]}|{record[1]}|{record[2]}", ())
+                yield (*record, "是" if any(start <= record[6] < end for start, end in own) else "")
+
+        return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
                                  headers=_attachment("monitor_report.csv"))
 
     @router.get("/data/export-today-inspection.csv")
@@ -594,6 +604,28 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
     @router.get("/data/incidents")
     def incidents(days: int = Query(30)) -> dict[str, Any]:
         return report_data(days)
+
+    @router.get("/data/export-availability.csv")
+    def export_availability(days: int = Query(30)) -> StreamingResponse:
+        if days not in (1, *REPORT_DAYS):
+            raise _bad("days 只能是 1、7 或 30。")
+        targets, now = snapshot()["targets"], datetime.now().replace(microsecond=0)
+        start = now - timedelta(days=days)
+        shares = database.get_time_shares(targets, start=start, end=now)
+
+        def rows() -> Any:
+            for target in targets:
+                own = shares[database.target_key(target)]
+                figures = own.summary()
+                yield (target.get("name", ""), target.get("address", ""), str(target.get("check_type", "")).upper(),
+                       group_ref(target), (now - timedelta(seconds=own.total)).isoformat(sep=" ") if own.total else "",
+                       *(NO_DATA if figures[name] is None else f"{figures[name]:.2f}" for name in (
+                           "coverage", "unknown_share", "maintenance_share", "availability", "clear_availability")))
+
+        headers = ["名称", "地址", "类型", "分组", "统计起点", "覆盖率(%)", "未知占比(%)", "维护占比(%)",
+                   "已观测可用率(%)", "扣除维护后可用率(%)"]
+        return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
+                                 headers=_attachment(f"network_monitor_availability_{days}d_{now.strftime('%Y%m%d')}.csv"))
 
     @router.put("/data/incidents/{incident_key:path}/review")
     def review_incident(incident_key: str, body: JsonBody) -> dict[str, Any]:

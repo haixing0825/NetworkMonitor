@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from app.core.availability import CYCLES_PER_RESULT, Shares, local_spans, measure
 from app.core.result_kinds import KIND_LABELS, ensure_kind
 from app.version import APP_VERSION
 
@@ -1206,18 +1207,48 @@ class MonitorDatabase:
         finally:
             connection.close()
 
-    def get_targets_window_stats(
-        self, targets: list[dict[str, Any]], *, hours: int,
-    ) -> dict[str, dict[str, Any]]:
-        """Return full-window availability counts and status-change rows keyed by target key.
+    def get_report_stats(
+        self, targets: list[dict[str, Any]], *, start: datetime, end: datetime,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Shares]]:
+        """Counts, latency and status changes, and how the time divides, by target key.
 
-        Unlike get_target_history this is not row-limited, so a 30-day report
-        covers all 30 days, and only state changes leave SQLite.
+        Not row-limited, so a 30-day report covers all 30 days; each row is read once, and only sums
+        and status changes leave SQLite.
         """
-        since = (datetime.now() - timedelta(hours=max(1, int(hours)))).isoformat(timespec="seconds")
+        stats: dict[str, dict[str, Any]] = {}
+        return stats, self.get_time_shares(targets, start=start, end=end, stats=stats)
+
+    def get_time_shares(
+        self, targets: list[dict[str, Any]], *, start: datetime, end: datetime, stats: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Shares]:
+        """How the time of a period (local, like ``check_time``) divides, by target key.
+
+        For a target that was first checked during the period, it begins with that check.
+        Only sums leave SQLite. ``stats``: filled with the window stats of the period as well.
+        """
+        stored = self.load_maintenance_spans(*(
+            moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for moment in (start, end)))
         connection = self._connect()
         try:
-            return {self.target_key(t): _target_window_stats(connection, t, since) for t in targets}
+            shares: dict[str, Shares] = {}
+            for target in targets:
+                key = self.target_key(target)
+                copied = stats is not None
+                if stats is not None:
+                    _copy_target_rows(connection, target, start)
+                    stats[key] = _target_window_stats(connection, target, start.isoformat(timespec="seconds"), copied=True)
+                first = connection.execute(
+                    f"SELECT MIN(check_time) FROM check_history WHERE {_ONE_TARGET}", _one_target(target)).fetchone()[0]
+                if first is None:
+                    shares[key] = Shares()
+                    continue
+                begin = max(start, datetime.fromisoformat(str(first)))
+                shares[key] = measure(
+                    # Maintenance is short: the index finds its rows faster than a look at the whole copy.
+                    lambda since, until, target=target, whole=(begin, end), copied=copied: _known_seconds(
+                        connection, target, since, until, copied=copied and (since, until) == whole),
+                    local_spans(stored.get(key, ()), begin, end), begin, end)
+            return shares
         finally:
             connection.close()
 
@@ -1260,18 +1291,78 @@ class MonitorDatabase:
 _HAS_WINDOW_FUNCTIONS = sqlite3.sqlite_version_info >= (3, 25, 0)
 
 
+_ONE_TARGET = "target_name = ? AND target_addr = ? AND check_type = ?"
+
+
+def _one_target(target: dict[str, Any]) -> tuple[str, str, str]:
+    return target["name"], target["address"], str(target["check_type"]).lower()
+
+
+_SECONDS = "unixepoch(check_time)" if sqlite3.sqlite_version_info >= (3, 38) else "CAST(strftime('%s', check_time) AS INTEGER)"
+
+
+def _seconds_per_result(target: dict[str, Any]) -> int:
+    try:
+        return CYCLES_PER_RESULT * max(1, int(target.get("interval") or 60))
+    except (TypeError, ValueError):
+        return CYCLES_PER_RESULT * 60
+
+
+def _copy_target_rows(connection: sqlite3.Connection, target: dict[str, Any], start: datetime) -> None:
+    """The rows of one target since shortly before ``start``, in memory: a report asks for them three
+    times, and in the history they are spread over the whole file."""
+    connection.execute("PRAGMA temp_store = MEMORY")
+    connection.execute("CREATE TEMP TABLE IF NOT EXISTS copied (id INTEGER PRIMARY KEY, status, latency, error_msg, check_time, begin)")
+    connection.execute("DELETE FROM copied")
+    connection.execute(
+        f"""INSERT INTO copied SELECT id, status, latency, CASE WHEN status = 'up' THEN '' ELSE error_msg END, check_time, {_SECONDS}
+        FROM check_history WHERE {_ONE_TARGET} AND check_time > ?""",
+        (*_one_target(target), (start - timedelta(seconds=_seconds_per_result(target))).isoformat(timespec="seconds")))
+
+
+def _known_seconds(
+    connection: sqlite3.Connection, target: dict[str, Any], start: datetime, end: datetime, *, copied: bool = False,
+) -> tuple[float, float]:
+    """The seconds (up, down) between two local times; see ``app.core.availability``."""
+    cap = _seconds_per_result(target)
+    epoch = datetime(1970, 1, 1)
+    since, until = ((moment - epoch).total_seconds() for moment in (start, end))
+    rows = "SELECT id, status, check_time, begin FROM copied WHERE check_time > ? AND check_time < ?" if copied else \
+        f"""SELECT id, status, check_time, {_SECONDS} AS begin FROM check_history
+        WHERE {_ONE_TARGET} AND check_time > ? AND check_time < ?"""
+    params = (*(() if copied else _one_target(target)), (start - timedelta(seconds=cap)).isoformat(timespec="seconds"),
+              end.isoformat(timespec="microseconds"))
+    known = {"up": 0.0, "down": 0.0}
+    if _HAS_WINDOW_FUNCTIONS:
+        for status, total in connection.execute(
+                f"""SELECT status, SUM(seconds) FROM (
+                    SELECT status, MIN(COALESCE(LEAD(begin) OVER (ORDER BY check_time, id), ?), begin + ?, ?) - MAX(begin, ?) AS seconds
+                    FROM ({rows})
+                ) WHERE seconds > 0 GROUP BY status""", (until, cap, until, since, *params)):
+            known[str(status)] = float(total)
+        return known["up"], known["down"]
+    previous: tuple[str, float] | None = None  # SQLite < 3.25 (2018)
+    for status, begin in [*connection.execute(f"SELECT status, begin FROM ({rows}) ORDER BY check_time, id", params), ("", until)]:
+        if previous is not None:
+            known[previous[0]] = known.get(previous[0], 0.0) + max(
+                0.0, min(begin, previous[1] + cap, until) - max(previous[1], since))
+        previous = str(status), begin
+    return known["up"], known["down"]
+
+
 def _target_window_stats(
-    connection: sqlite3.Connection, target: dict[str, Any], since: str,
+    connection: sqlite3.Connection, target: dict[str, Any], since: str, *, copied: bool = False,
 ) -> dict[str, Any]:
     """Aggregate availability counts and status-change rows for one target over a window."""
-    params = (target["name"], target["address"], str(target["check_type"]).lower(), since)
-    where = "target_name = ? AND target_addr = ? AND check_type = ? AND check_time >= ?"
+    params = (since,) if copied else (*_one_target(target), since)
+    where = "check_time >= ?" if copied else f"{_ONE_TARGET} AND check_time >= ?"
+    table = "copied" if copied else "check_history"
     total, up, down, latency_sum, latency_count = connection.execute(
         f"""SELECT COUNT(*),
             SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END),
             SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END),
             SUM(latency), COUNT(latency)
-        FROM check_history WHERE {where}""",
+        FROM {table} WHERE {where}""",
         params,
     ).fetchone()
     if _HAS_WINDOW_FUNCTIONS:
@@ -1279,7 +1370,7 @@ def _target_window_stats(
             f"""SELECT status, check_time, error_msg FROM (
                 SELECT status, check_time, error_msg,
                     LAG(status) OVER (ORDER BY check_time, id) AS prev_status
-                FROM check_history WHERE {where}
+                FROM {table} WHERE {where}
             ) WHERE prev_status IS NULL OR prev_status != status""",
             params,
         ).fetchall()
@@ -1287,7 +1378,7 @@ def _target_window_stats(
         rows = []
         previous: str | None = None
         for row in connection.execute(
-            f"SELECT status, check_time, error_msg FROM check_history WHERE {where} ORDER BY check_time, id",
+            f"SELECT status, check_time, error_msg FROM {table} WHERE {where} ORDER BY check_time, id",
             params,
         ):
             if row[0] != previous:
