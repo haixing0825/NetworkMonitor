@@ -28,6 +28,8 @@ from datetime import datetime
 from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
+from app.core.maintenance import parse_windows
+from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import Ticket, held
 from app.core.sound import play_alert_beep
 from app.integrations.notifiers import scrub_error
@@ -61,7 +63,9 @@ class MonitorRuntime:
         on_settings_saved: Callable[[dict[str, Any]], None] | None = None,
         on_show_window: Callable[[], None] | None = None,
         on_exit: Callable[[], None] | None = None,
+        maintenance: MaintenanceKeeper | None = None,
     ) -> None:
+        self.maintenance = maintenance
         self.config = config
         self.database = database
         self.monitor = monitor
@@ -89,6 +93,7 @@ class MonitorRuntime:
         self._inspection_state: dict[str, Any] = {"status": "idle"}
         self._policy = DesktopAlertPolicy(self._settings)
         self._policy.sync_targets(self._targets)
+        self._configure_maintenance(self._targets, self._settings)
 
         self._subscribers: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._sub_ids = itertools.count(1)
@@ -250,18 +255,24 @@ class MonitorRuntime:
                 self._storage_errors = {k: v for k, v in self._storage_errors.items() if k != key}
             transition: str | None = None
             try:
-                transition = self._policy.process(current, result)
+                phase = self.maintenance.phase(current, "desktop") if self.maintenance is not None else None
+                transition = self._policy.process(current, result, phase)
+                if self.maintenance is not None and phase is not None and phase.name != "active" \
+                        and (transition == "alert" or result.get("status") == "up"):
+                    self.maintenance.settle(key, "desktop")
             except Exception:
                 self.logger.exception("处理本机声光告警状态失败：%s", current.get("name", "未知"))
             settings = self._settings
             if transition == "alert":
                 self._active_alerts = {**self._active_alerts, key: str(current.get("name") or "未知目标")}
             was_alerting = False
-            if transition == "recovery":
+            if transition in ("recovery", "cleared"):
                 was_alerting = key in self._active_alerts
                 self._active_alerts = {k: v for k, v in self._active_alerts.items() if k != key}
             active_alerts = dict(self._active_alerts)
             self._tray_dirty = True
+        if transition == "cleared":
+            transition = None
         if transition:
             self._deliver_alert(transition, current, result, settings, was_alerting)
         self.broadcast({
@@ -362,8 +373,17 @@ class MonitorRuntime:
         self.logger.info("配置已更新")
         self.broadcast({"type": "state_changed", "reason": "config", "active_alerts": active_alerts})
 
+    def _configure_maintenance(self, targets: list[dict[str, Any]], settings: dict[str, Any]) -> None:
+        if self.maintenance is None:
+            return
+        windows, problems = parse_windows(settings.get("maintenance_windows"))
+        for problem in problems:
+            self.logger.warning("%s", problem)
+        self.maintenance.configure(targets, windows, int(settings.get("maintenance_grace_seconds", 90) or 0))
+
     def _apply_saved_config(self, targets: list[dict[str, Any]], settings: dict[str, Any]) -> None:
         """Called under the lock: push saved config to the engines and prune stale state."""
+        self._configure_maintenance(targets, settings)
         self.monitor.update_targets(targets)
         self.alert_engine.settings = settings
         update_notifier = getattr(self.notifier, "update_settings", None)

@@ -486,9 +486,9 @@ class RacingTests(_Live):
         stop, accepted = threading.Event(), []
         real = self.engine._reserve_notification
 
-        def reserve(target: dict, result: dict) -> tuple:
+        def reserve(target: dict, result: dict, **more: Any) -> tuple:
             accepted.append((result["epoch"], self.engine.platform_epoch()))
-            return real(target, result)
+            return real(target, result, **more)
 
         def check(*_a: Any, **_k: Any) -> dict[str, Any]:
             return {**_res("timeout"), "epoch": self.engine.platform_epoch()}

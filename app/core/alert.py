@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from app.core.desktop_alert import as_bool
+from app.core.maintenance import is_target_muted
+from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.ops_reports import find_down_ancestor
 from app.core.platform_events import BASELINE_RULE, WINDOW_SECONDS, PlatformEvent, PlatformEventEngine
 from app.core.platform_notices import RECOVERY_KEEP_SECONDS
@@ -35,21 +37,6 @@ def _number(value: Any) -> float:
 
 def _names_by_key(value: Any) -> dict[str, str]:
     return {str(key): str(name) for key, name in value.items()} if isinstance(value, dict) else {}
-
-
-def is_target_muted(target: dict[str, Any], now: datetime | None = None) -> bool:
-    """Return True if a target is currently inside a temporary maintenance mute window."""
-    raw = str(target.get("muted_until") or "").strip()
-    if not raw:
-        return False
-    try:
-        until = datetime.fromisoformat(raw)
-        if until.tzinfo is not None:
-            until = until.replace(tzinfo=None)
-    except ValueError:
-        return False
-    current = now or datetime.now()
-    return current < until
 
 
 def evaluate_performance_warnings(
@@ -180,7 +167,9 @@ class AlertEngine:
         *,
         event_queue: queue.Queue[dict[str, Any]] | None = None,
         platform_clock: Callable[[], float] = time.monotonic,
+        maintenance: MaintenanceKeeper | None = None,
     ) -> None:
+        self.maintenance = maintenance
         self.platform_events = PlatformEventEngine(
             settings, clock=platform_clock, stamp=lambda: datetime.now().isoformat(timespec="seconds"))
         self._platform_dispatch: Callable[[], bool] | None = None
@@ -664,6 +653,11 @@ class AlertEngine:
 
         if action == "correlation":
             delivered = self.notifier.send_markdown(content)
+            if delivered:
+                self._settle_follow_up(target)
+            else:
+                with self._lock:
+                    self._last_correlation_alert = None  # nobody knows yet
             return "correlation" if delivered else None
 
         delivered = self.notifier.send_markdown(content)
@@ -674,6 +668,7 @@ class AlertEngine:
                 return None
             state["notifying"] = None
             if delivered and action == "alert":
+                self._settle_follow_up(target)
                 state["alerted"] = True
                 state["last_alert"] = datetime.now()
             elif delivered and action == "recovery":
@@ -725,9 +720,17 @@ class AlertEngine:
             first = key not in self._baseline_hold_logged
             self._baseline_hold_logged.add(key)
             return "baseline", t_name if first else ""
-        if is_target_muted(target):
+        phase = self.maintenance.phase(target) if self.maintenance is not None else None
+        failed = result.get("status") != "up"
+        if is_target_muted(target) or phase is not None and (phase.name == "active" or phase.name == "grace" and failed):
             return "muted", ""
-        return self._reserve_notification(target, result)
+        if phase is not None and not failed and self.maintenance is not None:
+            self.maintenance.settle(self._key(target), "webhook")
+        return self._reserve_notification(target, result, follow_up=phase is not None and phase.name == "due")
+
+    def _settle_follow_up(self, target: dict[str, Any]) -> None:
+        if self.maintenance is not None:
+            self.maintenance.settle(self._key(target), "webhook")
 
     def _persist_unsaved_locked(self) -> None:
         while self._unsaved:
@@ -766,8 +769,14 @@ class AlertEngine:
             return None
         return "warning"
 
-    def _reserve_notification(self, target: dict[str, Any], result: dict[str, Any]) -> tuple[str | None, str]:
-        """Atomically update health state and reserve one notification, if due."""
+    def _reserve_notification(
+        self, target: dict[str, Any], result: dict[str, Any], *, follow_up: bool = False,
+    ) -> tuple[str | None, str]:
+        """Atomically update health state and reserve one notification, if due.
+
+        ``follow_up``: maintenance is over and the target had time to come back, so a failure is told
+        now, whatever the threshold and the cooldown say.
+        """
         if not target.get("alert_enabled", True):
             return None, ""
         if result["status"] == "unknown":
@@ -801,7 +810,7 @@ class AlertEngine:
         now = datetime.now()
         last_alert = state["last_alert"]
         due = last_alert is None or now - last_alert >= cooldown
-        if state["failures"] >= threshold and due and not state["notifying"]:
+        if (follow_up or state["failures"] >= threshold and due) and not state["notifying"]:
             corr_threshold = max(0, int(self.settings.get("correlation_alert_threshold", 0) or 0))
             if corr_threshold >= 2:
                 mono_now = time.monotonic()
@@ -817,23 +826,26 @@ class AlertEngine:
                         self._last_correlation_alert = now
                         return "correlation", self._correlation_message(distinct_names, result.get("check_time", ""))
                     # Suppress individual storm alert within active correlation cooldown.
+                    if follow_up:
+                        self._settle_follow_up(target)
                     return None, ""
 
             state["notifying"] = "alert"
             self._unsaved.add(key)
-            return "alert", self._failure_message(target, result, state["failures"])
+            return "alert", self._failure_message(target, result, None if follow_up else state["failures"])
         self._unsaved.add(key)
         return None, ""
 
     @staticmethod
-    def _failure_message(target: dict[str, Any], result: dict[str, Any], failures: int) -> str:
+    def _failure_message(target: dict[str, Any], result: dict[str, Any], failures: int | None) -> str:
+        """``failures`` None: the first notice after maintenance, which did not count them."""
         detail_line = f"> **详情**：{result['detail']}\n" if result.get("detail") else ""
         return (
             "# <font color=\"warning\">网哨告警</font>\n"
             f"> **故障对象**：{target['name']}\n"
             f"> **地址**：{target['address']}\n"
             f"> **检测类型**：{target['check_type'].upper()}\n"
-            f"> **连续失败**：{failures} 次\n"
+            + ("> **说明**：维护已结束，设备仍未恢复\n" if failures is None else f"> **连续失败**：{failures} 次\n") +
             f"> **错误信息**：{result.get('error_msg') or '连接失败'}\n"
             f"{detail_line}"
             f"> **时间**：{result['check_time']}"

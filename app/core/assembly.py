@@ -8,6 +8,7 @@ from typing import Any
 
 from app.core.alert import AlertEngine
 from app.core.config_backup import backup_targets_batch, summarize_backup_results
+from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.monitor import MonitorEngine
 from app.core.runtime import MonitorRuntime
 from app.core.snmp_profiles import load_custom_profiles, set_custom_profiles
@@ -51,7 +52,9 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     targets, settings = config.absorb_old_mutes(config.load_targets(), settings)
     event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     notifier = MultiChannelNotifier(settings, logger)
-    alert_engine = AlertEngine(settings, notifier, logger, state_store=database, event_queue=event_queue)
+    maintenance = MaintenanceKeeper(database, logger)
+    alert_engine = AlertEngine(
+        settings, notifier, logger, state_store=database, event_queue=event_queue, maintenance=maintenance)
 
     def run_scheduled_config_backup() -> None:
         creds = {c["id"]: c for c in load_ssh_credentials(config.ssh_credentials_path)}
@@ -79,6 +82,6 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     )
     runtime = MonitorRuntime(
         config=config, database=database, monitor=monitor, alert_engine=alert_engine, notifier=notifier,
-        event_queue=event_queue, logger=logger, targets=targets, settings=settings,
+        event_queue=event_queue, logger=logger, targets=targets, settings=settings, maintenance=maintenance,
     )
     return MonitorCore(config, settings, targets, logger, database, event_queue, notifier, monitor, runtime)

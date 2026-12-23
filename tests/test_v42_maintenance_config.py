@@ -41,7 +41,7 @@ class AbsorbTests(unittest.TestCase):
             self.assertEqual(self._one(raw)[0]["end_utc"], "2026-12-23T06:00:00Z", raw)
 
     def test_expired_and_broken_values_are_dropped(self) -> None:
-        for raw in ("2020-01-01T00:00:00", "soon", "", None, 5, "9999-12-31T00:00:00"):
+        for raw in ("2020-01-01T00:00:00", "soon", "", None, 5):
             self.assertEqual(self._one(raw), [], raw)
 
     def test_again_gives_the_same_window_once(self) -> None:

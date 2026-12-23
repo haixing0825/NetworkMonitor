@@ -7,7 +7,12 @@ threshold and recovery behavior safe to test without a display or speakers.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from app.core.maintenance import is_target_muted
+
+if TYPE_CHECKING:
+    from app.core.maintenance_keeper import Phase
 
 
 def as_bool(value: object, default: bool = True) -> bool:
@@ -53,8 +58,12 @@ class DesktopAlertPolicy:
             str(target.get(field, "")) for field in ("name", "address", "check_type")
         )
 
-    def process(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
+    def process(self, target: dict[str, Any], result: dict[str, Any], phase: Phase | None = None) -> str | None:
         """Return ``alert`` / ``recovery`` once per incident, otherwise ``None``.
+
+        ``phase`` is what maintenance means for the target now (``MaintenanceKeeper.phase``), the
+        same answer that the webhook gets. ``cleared``: an alarm from before ended during
+        maintenance; it is over, but nobody is to be disturbed.
 
         The existing per-target alert switch controls both the enterprise
         WeCom route and this desktop route.  A hand-edited target may also use
@@ -70,11 +79,17 @@ class DesktopAlertPolicy:
             # R2.1: unknown neither opens nor closes an incident.
             return None
         state = self._states.setdefault(key, {"failures": 0, "outage_open": False})
+        quiet = is_target_muted(target) or phase is not None and phase.name == "active"
         if status == "up":
             was_open = bool(state["outage_open"])
             state["failures"] = 0
             state["outage_open"] = False
-            return "recovery" if was_open else None
+            return ("cleared" if quiet else "recovery") if was_open else None
+        if quiet or phase is not None and phase.name == "grace":
+            return None
+        if phase is not None:  # due: it had its time to come back
+            state["outage_open"] = True
+            return "alert"
 
         state["failures"] = int(state["failures"]) + 1
         if bool(state["outage_open"]):

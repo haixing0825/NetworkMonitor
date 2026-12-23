@@ -171,9 +171,17 @@ def parse_muted_until(raw: object) -> datetime | None:
     if not isinstance(raw, str):
         return None
     try:
-        return parse_utc(datetime.fromisoformat(raw.strip()).astimezone().isoformat())
+        moment = datetime.fromisoformat(raw.strip())
+        return parse_utc(moment.replace(year=min(moment.year, 2099)).astimezone().isoformat())
     except (ValueError, OverflowError, OSError):
         return None
+
+
+def is_target_muted(target: dict[str, Any], now: datetime | None = None) -> bool:
+    """An old per-device mute that is not over. They become windows when the configuration is loaded
+    or imported; this covers a target that brings one along on another way."""
+    until = parse_muted_until(target.get("muted_until"))
+    return until is not None and (now or datetime.now(timezone.utc)) < until
 
 
 def absorb_muted_until(

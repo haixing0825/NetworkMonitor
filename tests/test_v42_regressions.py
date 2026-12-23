@@ -94,7 +94,6 @@ class ReproducedGapTests(unittest.TestCase):
         results = [policy.process(target, {"status": "unknown"}) for _ in range(3)]
         self.assertEqual(results, [None, None, None])
 
-    @unittest.expectedFailure  # fixed in batch 2
     def test_g2_desktop_policy_respects_mute(self) -> None:
         policy = DesktopAlertPolicy({"failure_threshold": 3})
         muted_until = (datetime.now() + timedelta(hours=1)).isoformat(timespec="seconds")
