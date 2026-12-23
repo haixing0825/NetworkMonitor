@@ -90,7 +90,7 @@ class PlatformHealthApiTests(unittest.TestCase):
         self.assertGreater(body["disk"]["total_bytes"], 0)
         self.assertEqual(Path(body["disk"]["path"]), self.root / "data")
         self.assertIsNone(body["latest_backup"])
-        self.assertEqual(body["notifications"], {"count_24h": 0, "last": None})
+        self.assertEqual(body["notifications"], {"count_24h": 0, "last": None, "channels": []})
         self.assertEqual(body["platform_events"], {"open": [], "recent": []})
 
     def test_collection_counts_and_unknown_list(self) -> None:

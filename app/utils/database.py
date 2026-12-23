@@ -607,6 +607,18 @@ class MonitorDatabase:
             connection.close()
         return [{"id": row[0], **dict(zip(self._NOTIFICATION_FIELDS, row[1:], strict=True)), "ok": bool(row[5])} for row in rows]
 
+    def notification_channels(self) -> list[dict[str, Any]]:
+        """For each channel: when it last worked and last failed, and whether the last message failed."""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT channel, MAX(CASE WHEN ok = 1 THEN sent_at END), MAX(CASE WHEN ok = 0 THEN sent_at END), "
+                "MAX(CASE WHEN ok = 1 THEN id ELSE 0 END) < MAX(CASE WHEN ok = 0 THEN id ELSE 0 END) "
+                "FROM notification_log GROUP BY channel ORDER BY channel").fetchall()
+        finally:
+            connection.close()
+        return [{"channel": row[0], "last_ok": row[1], "last_failed": row[2], "failing": bool(row[3])} for row in rows]
+
     def notification_failures(self, hours: int = 24) -> tuple[int, dict[str, Any] | None]:
         """How many deliveries failed within the last hours, and the newest of them."""
         since = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")

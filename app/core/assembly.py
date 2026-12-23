@@ -51,7 +51,7 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
 
     targets, settings = config.absorb_old_mutes(config.load_targets(), settings)
     event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
-    notifier = MultiChannelNotifier(settings, logger)
+    notifier = MultiChannelNotifier(settings, logger, log=database)
     maintenance = MaintenanceKeeper(database, logger)
     alert_engine = AlertEngine(
         settings, notifier, logger, state_store=database, event_queue=event_queue, maintenance=maintenance)
