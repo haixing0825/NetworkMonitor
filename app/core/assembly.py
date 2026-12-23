@@ -48,7 +48,7 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     if removed:
         logger.info("已清理 %d 条过期检测历史", removed)
 
-    targets = config.load_targets()
+    targets, settings = config.absorb_old_mutes(config.load_targets(), settings)
     event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     notifier = MultiChannelNotifier(settings, logger)
     alert_engine = AlertEngine(settings, notifier, logger, state_store=database, event_queue=event_queue)

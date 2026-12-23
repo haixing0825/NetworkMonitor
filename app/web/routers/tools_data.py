@@ -15,7 +15,7 @@ import queue
 import tempfile
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Iterator, Optional
 from urllib.parse import quote
@@ -44,6 +44,7 @@ from app.core.ops_reports import (
     render_html_ops_report,
     save_baseline,
 )
+from app.core.maintenance import absorb_muted_until, parse_windows, window_to_dict
 from app.core import port_scan
 from app.core.snmp_profiles import (
     VENDOR_PROFILES,
@@ -663,6 +664,12 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
                 and not is_loopback_host(host):
             new_settings["web_dashboard_enabled"] = False
             warnings.append("配置包中的局域网只读大屏对外开放但没有访问密码，已自动关闭，请设置密码后再启用。")
+        windows = new_settings.get("maintenance_windows")
+        new_targets, windows, _changed = absorb_muted_until(
+            new_targets, windows if isinstance(windows, list) else [], datetime.now(timezone.utc))
+        usable, problems = parse_windows(windows)
+        new_settings["maintenance_windows"] = [window_to_dict(window) for window in usable]
+        warnings += problems
         try:
             new_settings = validate_settings(new_settings)
         except ValueError as error:

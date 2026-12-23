@@ -8,6 +8,7 @@ one that begins at 23:30 always does, also when daylight saving time begins or e
 """
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -163,6 +164,39 @@ def parse_windows(raw: object) -> tuple[list[Window], list[str]]:
         except WindowError as error:
             problems.append(f"第 {number} 个维护窗口已忽略：{error}")
     return list(windows.values()), problems
+
+
+def parse_muted_until(raw: object) -> datetime | None:
+    """The end of an old per-device mute; without a time zone it is meant in local time."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        return parse_utc(datetime.fromisoformat(raw.strip()).astimezone().isoformat())
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def absorb_muted_until(
+    targets: list[dict[str, Any]], windows: list[dict[str, Any]], now: datetime,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Turn the ``muted_until`` of v4.1.1 targets into windows; the flag says whether there was any.
+
+    Doing it again with the same targets adds nothing: the id is made of the target and the old value.
+    """
+    if not any("muted_until" in target for target in targets):
+        return targets, windows, False
+    known = {window.get("id") for window in windows if isinstance(window, dict)}
+    kept, added = [], []
+    for target in targets:
+        raw = target.get("muted_until")
+        kept.append({key: value for key, value in target.items() if key != "muted_until"})
+        end = parse_muted_until(raw)
+        ident = hashlib.sha256(f"{target_ref(target)}\n{raw}".encode()).hexdigest()[:16]
+        if end is None or end <= now or ident in known:
+            continue
+        known.add(ident)
+        added.append(window_to_dict(Window(ident, "target", target_ref(target), now, end, quick=True)))
+    return kept, [*windows, *added], True
 
 
 @dataclass(frozen=True)

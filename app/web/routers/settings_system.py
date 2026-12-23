@@ -27,7 +27,7 @@ CHANNELS = ("wechat", "dingtalk", "feishu", "custom")
 CLIENT_KINDS = ("ssh", "rdp", "browser")
 MAX_LAYOUT_NODES = 5000
 # Bookkeeping keys the UI must never write.
-_INTERNAL_SETTING_KEYS = frozenset({"config_version", "shortcut_offered"})
+_INTERNAL_SETTING_KEYS = frozenset({"config_version", "shortcut_offered", "maintenance_windows"})
 EDITABLE_SETTING_KEYS = frozenset(DEFAULT_SETTINGS) - _INTERNAL_SETTING_KEYS
 # (key, minimum, maximum, label); None means unbounded on that side.
 _INT_RULES: tuple[tuple[str, int | None, int | None, str], ...] = (
@@ -42,6 +42,7 @@ _INT_RULES: tuple[tuple[str, int | None, int | None, str], ...] = (
     ("unknown_escalate_cycles", 2, 60, "未知升级连续次数"),
     ("unknown_escalate_percent", 5, 100, "未知升级占比(%)"),
     ("aggregate_min_checks", 2, 50, "共同异常最少检查项"),
+    ("maintenance_grace_seconds", 0, 3600, "维护结束后的宽限（秒）"),
     ("snmp_cpu_threshold", 0, 100, "SNMP CPU 阈值"),
     ("snmp_mem_threshold", 0, 100, "SNMP 内存阈值"),
     ("snmp_disk_threshold", 0, 100, "SNMP 磁盘阈值"),
