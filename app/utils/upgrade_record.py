@@ -163,6 +163,7 @@ def check_journal(journal: dict[str, Any]) -> dict[str, Any]:
     migrated = journal.get("migrated_db")
     has_identity = isinstance(migrated, dict) and "identity" in migrated
     fmt = _format_of({"format": 1, **journal}, *(("migrated_db",) if has_identity else ()))
+    _require("format" not in journal or fmt >= 2, "format")
     _require(journal.get("phase") in PHASES, "phase")
     _require(is_backup_name(journal.get("backup")), "backup")
     _require(isinstance(journal.get("source"), dict), "source")
@@ -170,7 +171,8 @@ def check_journal(journal: dict[str, Any]) -> dict[str, Any]:
     _require(journal.get("migrated_config") is None or _is_hex(journal["migrated_config"], 64), "migrated_config")
     if migrated is not None or (_steps(journal)[0] and journal["phase"] != PHASE_BACKED_UP):
         # The new database's fingerprint is written before it is swapped in.
-        _require(is_fingerprint(migrated) and (fmt < 2 or is_identity(migrated.get("identity"))), "migrated_db")
+        _require(is_fingerprint(migrated) and migrated.get("user_version") == journal["schema_to"]
+                 and (fmt < 2 or is_identity(migrated.get("identity"))), "migrated_db")
     return journal
 
 

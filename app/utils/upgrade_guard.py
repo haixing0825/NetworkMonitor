@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from app.utils.config import CONFIG_VERSION
+from app.utils.config import CONFIG_VERSION, CONFIG_VERSION_HINT
 from app.utils.database import SCHEMA_VERSION
 from app.utils.fs_retry import fsync_directory, fsync_file, replace_with_retry, unlink_with_retry
 from app.utils.upgrade_identity import (
@@ -132,6 +132,11 @@ def _read_versions(root: Path) -> tuple[int | None, int | None, bool]:
             f"当前程序只支持到配置 v{CONFIG_VERSION} / 数据库 v{SCHEMA_VERSION}。",
             "请安装对应的新版本，或按回退指南恢复升级前备份后再使用本版本。",
         )
+
+    if min(config_from or 0, db_from or 0) < 0:  # no version of the app writes that
+        raise UpgradeBlocked(
+            f"数据的版本号无效（配置 {_fmt_ver(config_from)} / 数据库 {_fmt_ver(db_from)}）", CONFIG_VERSION_HINT
+            if (config_from or 0) < 0 else "数据库文件可能已损坏，原文件未做任何修改。请从备份恢复，或将其移走后重新启动。")
 
     needs_upgrade = (config_from is not None and config_from < CONFIG_VERSION) or \
         (db_from is not None and db_from < SCHEMA_VERSION)
@@ -549,6 +554,8 @@ def _verify_journal_backup(backup: Path, journal: dict) -> None:
             raise _restore_blocked("备份清单与升级记录中的原库指纹不一致")
         if any(journal[key] != manifest.get(of) for key, of in _MANIFEST_VERSIONS.items()):
             raise _restore_blocked("备份清单中的版本与升级记录不一致")
+        if journal.get("format", 1) >= 2 and journal["components"] != backup_scope(manifest):
+            raise _restore_blocked("备份清单的范围与升级记录不一致")
         if journal.get("manifest_sha256") not in (None, manifest_digest(manifest)):
             raise _restore_blocked("备份清单不是本次升级写下的那一份")
         if "monitor.db" in journal["source"]:
@@ -1046,8 +1053,7 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
                     raise OSError(f"备份中的 {rel} 在恢复过程中发生了变化")
             record_path(root).parent.mkdir(parents=True, exist_ok=True)
             db_target = targets.get("monitor.db")  # in data/, unlike config/*.json
-            if db_target is not None:
-                _fold_wal(db_target)
+            set_aside = db_target is not None and (not _fold_wal(db_target) or is_no_database(db_target))
             before = {rel: fingerprint(target) for rel, target in targets.items()}
             write_state(restore_marker_path(root), {**record, "state": RESTORING, "before": before})
             # From here to the "restored" record a cut leaves a mix: startup refuses it until
@@ -1055,7 +1061,7 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
             write_state(record_path(root), {**record, "state": RESTORING, "before": before})
             for rel, temp in staged.items():
                 if targets[rel] == db_target:
-                    if is_no_database(db_target):
+                    if set_aside:
                         _set_aside(db_target)
                     # Left behind, a -journal would be "undone" in the restored database.
                     for suffix in ("-journal", "-wal", "-shm"):
@@ -1085,12 +1091,15 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
         ) from exc
 
 
-def _fold_wal(db: Path) -> None:
+def _fold_wal(db: Path) -> bool:
     """Committed rows that are only in the WAL go into the database, so that a restore cut between
     removing the one and replacing the other loses none of them; a write that was cut off is undone
-    from its -journal for the same reason. A damaged database stays as it is."""
-    if not db.is_file() or not any(_size(db.with_name(db.name + suffix)) for suffix in ("-wal", "-journal")):
-        return
+    from its -journal for the same reason. False if that is not possible (damage, a full disk):
+    then the files must be kept."""
+    if not any(_size(db.with_name(db.name + suffix)) for suffix in ("-wal", "-journal")):
+        return True
+    if not db.is_file():
+        return False  # a restore was cut while it set the files aside
     try:
         _checkpoint_source(db)
     except (sqlite3.DatabaseError, ValueError) as exc:
@@ -1098,17 +1107,19 @@ def _fold_wal(db: Path) -> None:
         if code is None or code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise UpgradeBlocked(f"恢复失败：当前数据库正被占用（{exc}）",
                                  "请确认网哨和其他使用该数据库的程序都已退出，再重新执行恢复。当前数据未做任何修改。") from exc
-        _logger.warning("无法合并数据库的 -wal 或 -journal 文件，按原样处理：%s", exc)
+        _logger.warning("无法合并数据库的 -wal 或 -journal 文件，将另存原来的数据库：%s", exc)
+        return False
+    return True
 
 
 def _set_aside(db: Path) -> None:
-    """A file that is no database cannot be judged, so it is kept under another name."""
+    """Keep a database that cannot be read, or not completely, under another name."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    for suffix in ("-journal", "-wal", ""):
+    for suffix in ("", "-wal", "-journal"):  # the database first: what is left then belongs to it
         source = db.with_name(db.name + suffix)
         if _size(source) > 0:
             replace_with_retry(source, db.with_name(f"{db.name}.damaged-{stamp}{suffix}"))
-    _logger.warning("原来的 %s 不是有效的数据库文件，已另存为 %s.damaged-%s", db, db.name, stamp)
+    _logger.warning("原来的 %s 无法完整读取，已另存为 %s.damaged-%s", db, db.name, stamp)
 
 
 def _restore_record(root: Path, backup_dir: Path) -> dict:
@@ -1195,6 +1206,8 @@ def _backup_for(root: Path, backup: Path, state: dict) -> RestoreChoice:
             or digest not in (None, manifest_digest(manifest)) \
             or (state.get("before") is not None and set(state["before"]) != set(files)):
         return refuse("的清单与升级记录不一致，可能被替换过")
+    if state.get("format", 1) >= 2 and state["components"] != backup_scope(manifest):
+        return refuse("的范围与升级记录不一致")
     if any(key in state and state[key] != manifest.get(of) for key, of in _MANIFEST_VERSIONS.items()):
         return refuse("的版本与升级记录不一致")
     for rel, info in files.items():

@@ -235,7 +235,7 @@ class Origin:
 
     @classmethod
     def of_restore(cls, marker: dict[str, Any]) -> Origin:
-        return cls(restoring=True, before=marker.get("before") or {})
+        return cls(restoring=True, before=marker.get("before"))
 
 
 def recorded_identity(state: dict[str, Any]) -> str | None:
@@ -305,29 +305,44 @@ def _is_unchanged(path: Path, before: dict[str, Any] | None) -> bool:
 
 def _database_problem(root: Path, backup: Path, info: dict, origin: Origin) -> str | None:
     db = Path(root) / "data" / "monitor.db"
+    if origin.restoring:
+        return _cut_database_problem(db, info, origin.before)
     try:
         live = _read_db_version(db)
-        if live is None and not origin.restoring:
+        if live is None:
             return None
         if origin.finished:
             return _finished_problem(db, backup, live, origin)
         if not db.exists() or _is_exactly(db, info):
             return None
-        if origin.restoring:
-            if _is_unchanged(db, (origin.before or {}).get("monitor.db")):
-                return None
-            newer = "，来自更新版本的网哨" if (live or 0) > SCHEMA_VERSION else ""
-            return (f"当前数据库 monitor.db（{_fmt_ver(live)}{newer}）在上次恢复中断之后又有新的写入，或已被替换，"
-                    "不是由那份数据升级而来")
         if _is_exactly(db, (origin.journal or {}).get("migrated_db")):
             return None
     except (sqlite3.OperationalError, OSError) as exc:
         return f"无法读取当前数据库 {db}（{exc}）"
     except sqlite3.DatabaseError as exc:
-        if not origin.restoring and is_no_database(db):
+        if is_no_database(db):
             return None
         return f"当前数据库 {db} 已损坏（{exc}），无法确认它的来源"
     return f"当前数据库 monitor.db（{_fmt_ver(live)}）在上次升级中断之后又有新的写入，或被替换过、已损坏"
+
+
+def _cut_database_problem(db: Path, info: dict, before: dict[str, Any] | None) -> str | None:
+    """Bytes decide, so that a database that was damaged all along is no obstacle."""
+    try:
+        if not db.exists() or _is_exactly(db, info) or _is_unchanged(db, (before or {}).get("monitor.db")):
+            return None
+    except OSError as exc:
+        return f"无法读取当前数据库 {db}（{exc}）"
+    try:
+        live = _read_db_version(db)
+        version = _fmt_ver(live) + ("，来自更新版本的网哨" if (live or 0) > SCHEMA_VERSION else "")
+    except (sqlite3.Error, OSError):
+        version = "已损坏，无法读取版本"
+    if before is None:
+        return (f"上次恢复由较早的开发版本开始，没有记录当时的数据，无法确认当前数据库 monitor.db（{version}）"
+                "在中断之后有没有变化")
+    return (f"当前数据库 monitor.db（{version}）在上次恢复中断之后又有新的写入，或已被替换，"
+            "不是由那份数据升级而来")
 
 
 def _finished_problem(db: Path, backup: Path, live: int | None, origin: Origin) -> str | None:
@@ -356,7 +371,7 @@ def _config_problem(root: Path, backup: Path, held: dict, origin: Origin) -> str
         if _SETTINGS in held and settings.exists():
             settings.read_bytes()  # not readable is not the same as damaged
         if origin.restoring:
-            return _cut_config_problem(root, held, origin.before or {})
+            return _cut_config_problem(root, held, origin.before)
         if not origin.finished:
             changed = [rel for rel in _changed_configs(root, backup, origin.journal or {}, added=False)
                        if _is_json(Path(root) / rel)]
@@ -373,7 +388,8 @@ def _config_problem(root: Path, backup: Path, held: dict, origin: Origin) -> str
     return None
 
 
-def _cut_config_problem(root: Path, held: dict, before: dict[str, Any]) -> str | None:
+def _cut_config_problem(root: Path, held: dict, before: dict[str, Any] | None) -> str | None:
+    origin_known, before = before is not None, before or {}
     changed = []
     for rel, info in sorted(held.items()):
         path = Path(root) / rel
@@ -381,10 +397,18 @@ def _cut_config_problem(root: Path, held: dict, before: dict[str, Any]) -> str |
                 or _is_unchanged(path, before.get(rel)):
             continue
         newer = ""
-        if rel == _SETTINGS and (version := _read_config_version(path) or 0) > CONFIG_VERSION:
-            newer = f"（{_fmt_ver(version)}，来自更新版本的网哨）"
+        if rel == _SETTINGS:
+            try:
+                version = _read_config_version(path) or 0
+            except UpgradeBlocked:
+                version, newer = 0, "（版本号无法识别）"
+            if version > CONFIG_VERSION:
+                newer = f"（{_fmt_ver(version)}，来自更新版本的网哨）"
         changed.append(rel + newer)
-    return f"配置文件在上次恢复中断之后被修改过：{'、'.join(changed)}" if changed else None
+    if not changed:
+        return None
+    return f"{'配置文件在上次恢复中断之后被修改过' if origin_known else '无法确认配置文件在上次恢复中断之后有没有变化'}：" \
+           f"{'、'.join(changed)}"
 
 
 def _is_json(path: Path) -> bool:

@@ -5,6 +5,7 @@ to replace, and a record that lacks what it must hold proves nothing.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -259,6 +260,46 @@ class ChangedAfterACutRestoreTests(_Origin):
         self._upgrade(rows=rows)
         self._fail_replace(number)
 
+    def test_untouched_damaged_database_does_not_stop_the_second_try(self) -> None:
+        def garbage() -> None:
+            self.db.write_bytes(b"no database at all" * 100)
+
+        def torn() -> None:
+            with self.db.open("r+b") as stream:
+                stream.seek(100)
+                stream.write(b"\xff" * 3000)
+
+        for damage in (garbage, torn):
+            for number in (1, 2, 3):
+                with self.subTest(damage=damage.__name__, number=number):
+                    self._reset()
+                    self._upgrade()
+                    damage()
+                    with mock.patch.object(self, "_restore", lambda real=self._restore: real(
+                            self._backups()[0])):
+                        self._fail_replace(number)
+                    self.assertEqual(self._restore()[0], 0)
+                    self.assertEqual(self._db_state()[1:], (3, 20))
+
+    def test_rows_that_cannot_be_folded_in_are_kept_aside(self) -> None:
+        full = sqlite3.OperationalError("database or disk is full")
+        full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        self._upgrade()
+        self._leave_a_wal()
+        with mock.patch("app.utils.upgrade_guard._checkpoint_source", side_effect=full):
+            self._fail_replace(3)
+            self.assertEqual(self._restore()[0], 0)
+        self.assertEqual(self._db_state()[1:], (3, 20))
+        (kept,) = [p for p in self.db.parent.glob("monitor.db.damaged-*") if not p.name.endswith("-wal")]
+        with contextlib.closing(sqlite3.connect(kept)) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM check_history").fetchone()[0], 21)
+
+    def test_every_part_is_named_even_if_one_cannot_be_read(self) -> None:
+        self._start()
+        self.settings.write_text(json.dumps({"config_version": "v5"}), encoding="utf-8")
+        (self.root / "config" / "targets.json").write_text('[{"name": "x"}]', encoding="utf-8")
+        self._assert_kept("settings.json", "targets.json")
+
     def test_newer_versions_put_to_use_since(self) -> None:
         self._start()
         self._write_row()
@@ -427,6 +468,32 @@ class IncompleteRecordTests(_Origin):
         state = json.loads(path.read_text("utf-8"))
         change(state)
         path.write_text(json.dumps(state), encoding="utf-8")
+
+    def test_negative_versions_are_refused_before_anything_is_written(self) -> None:
+        for part in ("config", "database"):
+            with self.subTest(part=part):
+                self._reset()
+                self._v3_db()
+                self._old_config()
+                if part == "config":
+                    self.settings.write_text(json.dumps({"config_version": -1}), encoding="utf-8")
+                else:
+                    self._sql("PRAGMA user_version = -1")
+                before = self._files()
+                with self.assertRaises(UpgradeBlocked) as caught:
+                    ensure_upgrade_safe(self.root)
+                self.assertIn("-1", caught.exception.reason)
+                self.assertEqual(self._files(), before)
+
+    def test_journal_parts_that_contradict(self) -> None:
+        for change in (lambda s: s["migrated_db"].update(user_version=5), lambda s: s.update(format=1),
+                       lambda s: s.update(components=["database"])):
+            self._reset()
+            self._v3_db()
+            self._old_config("A")
+            self._kill_at("db_swapped")
+            self._edit(self.journal, change)
+            self._assert_refused("upgrade-")
 
     def test_reviewed_case(self) -> None:
         self._upgrade()
