@@ -187,6 +187,7 @@ def build_ops_report_data(
             "address": target["address"],
             "check_type": str(target["check_type"]).upper(),
             "group": str(target.get("group") or "默认"),
+            "enabled": bool(target.get("enabled", True)),
             "samples": total,
             **shares_by_key.get(key, Shares()).summary(),
             "avg_latency": avg_lat,
@@ -198,7 +199,8 @@ def build_ops_report_data(
     # Deliberately the plain mean of per-target availabilities: every device
     # counts equally, regardless of its check interval (a sample-weighted
     # figure would be dominated by short-interval targets). Labelled as such.
-    overall = mean_summary(target_summaries)
+    # Nobody expects results of a disabled target, so its unknown time says nothing.
+    overall = mean_summary([row for row in target_summaries if row["enabled"]])
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "days": int(days),
@@ -229,7 +231,7 @@ def render_html_ops_report(data: dict[str, Any]) -> str:
         shares = "".join(f"<td>{percent_text(t.get(name))}</td>" for name, _label in _SHARE_COLUMNS)
         lat_str = "--" if t["avg_latency"] is None else f"{t['avg_latency']:.1f} ms"
         target_row_list.append(
-            f"<tr><td>{esc(t['name'])}</td><td>{esc(t['group'])}</td><td>{esc(t['address'])}</td>"
+            f"<tr><td>{esc(t['name'])}{'' if t.get('enabled', True) else '（已停用）'}</td><td>{esc(t['group'])}</td><td>{esc(t['address'])}</td>"
             f"<td>{esc(t['check_type'])}</td>{shares}<td>{lat_str}</td><td>{t['outages']}</td></tr>"
         )
     target_rows = "\n".join(target_row_list)
@@ -279,7 +281,7 @@ def render_html_ops_report(data: dict[str, Any]) -> str:
     <div class="kpi"><div class="label">累计故障事件数</div><div class="val" style="color:{'#D14343' if data['total_incidents'] else '#16854B'};">{data['total_incidents']}</div></div>
   </div>
   <div class="sub">各设备平均：{others}</div>
-  <div class="sub">注：可用率 = 正常时长 ÷（正常时长 + 故障时长）。每次检测代表到下一次检测前的时长，最长 2 个检测周期；其余时间和无法判断的时间计入“未知”。平均值为各设备的简单平均，每台设备权重相同。</div>
+  <div class="sub">注：可用率 = 正常时长 ÷（正常时长 + 故障时长）。每次检测代表到下一次检测前的时长，最长 2 个检测周期；其余时间和无法判断的时间计入“未知”。平均值为各启用设备的简单平均，每台设备权重相同。</div>
   <h2>目标可用率与延迟汇总</h2>
   <table>
     <thead><tr><th>名称</th><th>分组</th><th>地址</th><th>类型</th>{share_heads}<th>平均延迟</th><th>故障次数</th></tr></thead>

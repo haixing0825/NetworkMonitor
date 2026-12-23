@@ -1,6 +1,7 @@
 """Availability by time, not by number of results (V4.2 R3.3).
 
-A result stands for the time until the next one, at most two check cycles; what is left is unknown,
+A result stands for the time until the next one, at most two check cycles (of the interval the
+target had then); what is left is unknown,
 as is the time covered by an unknown result. So a check that could not be carried out is neither
 "up" nor "down", and a gap (the program was off or paused) does not look like an outage.
 
@@ -23,11 +24,13 @@ NO_DATA = "数据不足"
 Span = tuple[datetime, datetime]
 
 
+def _rounded(percent: float) -> float:
+    value = round(percent, 2)
+    return 99.99 if value == 100 and percent < 100 else value  # an outage never disappears by rounding
+
+
 def _percent(part: float, whole: float) -> float | None:
-    if whole <= 0:
-        return None
-    value = round(part / whole * 100, 2)
-    return 99.99 if value == 100 and part < whole else value  # an outage never disappears by rounding
+    return _rounded(part / whole * 100) if whole > 0 else None
 
 
 @dataclass(frozen=True)
@@ -124,5 +127,5 @@ def mean_summary(rows: list[dict[str, Any]]) -> dict[str, float | None]:
     means: dict[str, float | None] = {}
     for name in Shares().summary():
         values = [row[name] for row in rows if row.get(name) is not None]
-        means[name] = round(sum(values) / len(values), 2) if values else None
+        means[name] = _rounded(sum(values) / len(values)) if values else None
     return means

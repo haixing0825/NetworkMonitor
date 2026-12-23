@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from app.core.availability import NO_DATA, Shares, describe, percent_text
+from app.core.availability import NO_DATA, Shares, describe, mean_summary, percent_text
 from app.core.daily_report import build_daily_report
 from app.core.maintenance import to_utc_text
 from app.core.ops_reports import build_ops_report_data, render_html_ops_report
@@ -46,6 +46,26 @@ class ShareCase(unittest.TestCase):
                 minute += step
         connection.commit()
         connection.close()
+
+    def _saved(self, target: dict[str, Any], *results: tuple[float, str]) -> None:
+        """Through the real writer, with the interval the target has then."""
+        for minute, status in results:
+            self.db.save_result(target, {"status": status, "check_time": self._at(minute).isoformat()})
+
+    def test_a_new_interval_leaves_the_past_alone(self) -> None:
+        self._saved(SW1, *((minute, "up") for minute in range(10)), (10, "down"))  # then the program was off
+        before = self.db.get_time_shares([SW1], start=self._at(0), end=self._at(100))[KEY]
+        slow = {**SW1, "interval": 3600}
+        after = self.db.get_time_shares([slow], start=self._at(0), end=self._at(100))[KEY]
+        self.assertEqual((before.up, before.down, after), (600, 120, before))
+        self._saved(slow, (30, "up"))
+        for target in (slow, {**SW1, "interval": 5}):
+            shares = self.db.get_time_shares([target], start=self._at(0), end=self._at(100))[KEY]
+            self.assertEqual((shares.up, shares.down), (600 + 70 * 60, 120))
+        # A period, and a report, that begin in the middle of a long cycle
+        for shares in (self.db.get_time_shares([SW1], start=self._at(90), end=self._at(100)),
+                       self.db.get_report_stats([SW1], start=self._at(90), end=self._at(100))[1]):
+            self.assertEqual((shares[KEY].up, shares[KEY].total), (600, 600))
 
     def _maintenance(self, *spans: tuple[float, float], key: str = KEY) -> None:
         self.db.save_maintenance([(key, to_utc_text(self._at(a).astimezone()), to_utc_text(self._at(b).astimezone()), False)
@@ -117,6 +137,19 @@ class ShareTests(ShareCase):
         with mock.patch.object(database_module, "_HAS_WINDOW_FUNCTIONS", False):
             self.assertEqual(self._shares(), expected)
 
+    def test_disabled_targets_do_not_count_in_the_mean(self) -> None:
+        off = {**SW1, "name": "旧SW", "enabled": False}
+        self._results((0, 100, "up"))
+        self._results((0, 10, "up"), target=off)
+        data = build_ops_report_data(self.db, [SW1, off], days=7)
+        self.assertEqual((data["overall"]["coverage"], [t["enabled"] for t in data["targets"]]), (100.0, [True, False]))
+        self.assertIn("旧SW（已停用）", render_html_ops_report(data))
+
+    def test_an_outage_does_not_disappear_in_the_mean(self) -> None:
+        rows = [{"availability": 99.99}, *({"availability": 100.0} for _ in range(99))]
+        self.assertEqual(mean_summary(rows)["availability"], 99.99)
+        self.assertEqual(mean_summary(rows[1:])["availability"], 100.0)
+
     def test_window_stats_do_not_load_rows(self) -> None:
         self._results((0, 100, "up"))
         self._maintenance((10, 20))
@@ -175,7 +208,7 @@ class ExportTests(ToolsDataHarness):
 
     def setUp(self) -> None:
         super().setUp()
-        now = datetime.now().replace(microsecond=0) - timedelta(minutes=1)
+        now = datetime.now().replace(microsecond=0) - timedelta(seconds=30)
         self.core = self.target("核心SW")
         self.db.save_result(self.core, {"status": "up", "check_time": (now - timedelta(minutes=2)).isoformat()})
         self.db.save_result(self.core, {"status": "up", "check_time": (now - timedelta(minutes=1)).isoformat()})

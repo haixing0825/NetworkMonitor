@@ -86,6 +86,9 @@ def apply_schema(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE check_history ADD COLUMN detail TEXT")
     if "metrics_json" not in columns:
         connection.execute("ALTER TABLE check_history ADD COLUMN metrics_json TEXT")
+    if "check_interval" not in columns:
+        # How long a result may stand for: with the interval of its own time, not with today's.
+        connection.execute("ALTER TABLE check_history ADD COLUMN check_interval INTEGER")
     if "error_kind" not in columns:
         connection.execute("ALTER TABLE check_history ADD COLUMN error_kind TEXT")
 
@@ -673,12 +676,12 @@ class MonitorDatabase:
             connection.execute(
                 """INSERT INTO check_history
                 (target_name, target_addr, check_type, status, latency, error_msg, check_time, detail, metrics_json,
-                 error_kind)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 error_kind, check_interval)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     target["name"], target["address"], target["check_type"], result["status"],
                     result.get("latency"), result.get("error_msg", ""), result["check_time"],
-                    result.get("detail", ""), metrics_json, result.get("error_kind") or None,
+                    result.get("detail", ""), metrics_json, result.get("error_kind") or None, _interval(target),
                 ),
             )
             connection.commit()
@@ -1303,52 +1306,58 @@ def _one_target(target: dict[str, Any]) -> tuple[str, str, str]:
 _SECONDS = "unixepoch(check_time)" if sqlite3.sqlite_version_info >= (3, 38) else "CAST(strftime('%s', check_time) AS INTEGER)"
 
 
-def _seconds_per_result(target: dict[str, Any]) -> int:
+def _interval(target: dict[str, Any]) -> int:
     try:
-        return CYCLES_PER_RESULT * max(1, int(target.get("interval") or 60))
-    except (TypeError, ValueError):
-        return CYCLES_PER_RESULT * 60
+        return max(1, int(target.get("interval") or 60))
+    except (TypeError, ValueError, OverflowError):
+        return 60
+
+
+# From the result that was the last one at the beginning of a period.
+_SINCE = f"check_time >= COALESCE((SELECT MAX(check_time) FROM check_history WHERE {_ONE_TARGET} AND check_time <= ?), '')"
+# How long a result stands for at most; results from before V4.2 do not know their interval.
+_CAP = f"{CYCLES_PER_RESULT} * COALESCE(check_interval, ?) AS cap"
 
 
 def _copy_target_rows(connection: sqlite3.Connection, target: dict[str, Any], start: datetime) -> None:
-    """The rows of one target since shortly before ``start``, in memory: a report asks for them three
+    """The rows of one target from the last one before ``start``, in memory: a report asks for them three
     times, and in the history they are spread over the whole file."""
     connection.execute("PRAGMA temp_store = MEMORY")
-    connection.execute("CREATE TEMP TABLE IF NOT EXISTS copied (id INTEGER PRIMARY KEY, status, latency, error_msg, check_time, begin)")
+    connection.execute("CREATE TEMP TABLE IF NOT EXISTS copied (id INTEGER PRIMARY KEY, status, latency, error_msg, check_time, begin, cap)")
     connection.execute("DELETE FROM copied")
     connection.execute(
-        f"""INSERT INTO copied SELECT id, status, latency, CASE WHEN status = 'up' THEN '' ELSE error_msg END, check_time, {_SECONDS}
-        FROM check_history WHERE {_ONE_TARGET} AND check_time > ?""",
-        (*_one_target(target), (start - timedelta(seconds=_seconds_per_result(target))).isoformat(timespec="seconds")))
+        f"""INSERT INTO copied SELECT id, status, latency, CASE WHEN status = 'up' THEN '' ELSE error_msg END, check_time, {_SECONDS}, {_CAP}
+        FROM check_history WHERE {_ONE_TARGET} AND {_SINCE}""",
+        (_interval(target), *_one_target(target), *_one_target(target), start.isoformat(timespec="seconds")))
 
 
 def _known_seconds(
     connection: sqlite3.Connection, target: dict[str, Any], start: datetime, end: datetime, *, copied: bool = False,
 ) -> tuple[float, float]:
     """The seconds (up, down) between two local times; see ``app.core.availability``."""
-    cap = _seconds_per_result(target)
     epoch = datetime(1970, 1, 1)
     since, until = ((moment - epoch).total_seconds() for moment in (start, end))
-    rows = "SELECT id, status, check_time, begin FROM copied WHERE check_time > ? AND check_time < ?" if copied else \
-        f"""SELECT id, status, check_time, {_SECONDS} AS begin FROM check_history
-        WHERE {_ONE_TARGET} AND check_time > ? AND check_time < ?"""
-    params = (*(() if copied else _one_target(target)), (start - timedelta(seconds=cap)).isoformat(timespec="seconds"),
-              end.isoformat(timespec="microseconds"))
+    params: tuple[Any, ...] = (end.isoformat(timespec="microseconds"),)
+    rows = "SELECT id, status, check_time, begin, cap FROM copied WHERE check_time < ?"
+    if not copied:
+        rows = f"""SELECT id, status, check_time, {_SECONDS} AS begin, {_CAP} FROM check_history
+            WHERE {_ONE_TARGET} AND {_SINCE} AND check_time < ?"""
+        params = (_interval(target), *_one_target(target), *_one_target(target), start.isoformat(timespec="seconds"), *params)
     known = {"up": 0.0, "down": 0.0}
     if _HAS_WINDOW_FUNCTIONS:
         for status, total in connection.execute(
                 f"""SELECT status, SUM(seconds) FROM (
-                    SELECT status, MIN(COALESCE(LEAD(begin) OVER (ORDER BY check_time, id), ?), begin + ?, ?) - MAX(begin, ?) AS seconds
+                    SELECT status, MIN(COALESCE(LEAD(begin) OVER (ORDER BY check_time, id), ?), begin + cap, ?) - MAX(begin, ?) AS seconds
                     FROM ({rows})
-                ) WHERE seconds > 0 GROUP BY status""", (until, cap, until, since, *params)):
+                ) WHERE seconds > 0 GROUP BY status""", (until, until, since, *params)):
             known[str(status)] = float(total)
         return known["up"], known["down"]
-    previous: tuple[str, float] | None = None  # SQLite < 3.25 (2018)
-    for status, begin in [*connection.execute(f"SELECT status, begin FROM ({rows}) ORDER BY check_time, id", params), ("", until)]:
+    previous: tuple[str, float, float] | None = None  # SQLite < 3.25 (2018)
+    for status, begin, cap in [*connection.execute(f"SELECT status, begin, cap FROM ({rows}) ORDER BY check_time, id", params), ("", until, 0)]:
         if previous is not None:
             known[previous[0]] = known.get(previous[0], 0.0) + max(
-                0.0, min(begin, previous[1] + cap, until) - max(previous[1], since))
-        previous = str(status), begin
+                0.0, min(begin, previous[1] + previous[2], until) - max(previous[1], since))
+        previous = str(status), begin, cap
     return known["up"], known["down"]
 
 
