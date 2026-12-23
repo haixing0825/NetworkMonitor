@@ -24,11 +24,11 @@ import logging
 import queue
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
-from app.core.maintenance import parse_windows
+from app.core.maintenance import Calendar, parse_windows, to_utc_text
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import Ticket, held
 from app.core.sound import play_alert_beep
@@ -160,7 +160,16 @@ class MonitorRuntime:
             "monitoring_running": snap["monitoring_running"],
             "paused": snap["paused"],
             "paused_at": snap["paused_at"],
+            "maintenance": {
+                target_key(target): found for target in snap["targets"] if (found := self.maintenance_of(target)) is not None},
         }
+
+    def maintenance_of(self, target: dict[str, Any]) -> dict[str, Any] | None:
+        """The maintenance a target is in now: until when (UTC; None: no end in sight), and why."""
+        hit = self._calendar.hit(target, datetime.now(timezone.utc))
+        if hit is None:
+            return None
+        return {"until": to_utc_text(hit.until) if hit.until is not None else None, "scope": hit.scope, "label": hit.label}
 
     def get_live_result(self, key: str) -> dict[str, Any] | None:
         """Result held only in memory because the database write failed."""
@@ -374,9 +383,10 @@ class MonitorRuntime:
         self.broadcast({"type": "state_changed", "reason": "config", "active_alerts": active_alerts})
 
     def _configure_maintenance(self, targets: list[dict[str, Any]], settings: dict[str, Any]) -> None:
+        windows, problems = parse_windows(settings.get("maintenance_windows"))
+        self._calendar = Calendar(windows)
         if self.maintenance is None:
             return
-        windows, problems = parse_windows(settings.get("maintenance_windows"))
         for problem in problems:
             self.logger.warning("%s", problem)
         self.maintenance.configure(targets, windows, int(settings.get("maintenance_grace_seconds", 90) or 0))

@@ -9,18 +9,20 @@ from the UI cannot overwrite each other.
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timedelta
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query
 
 from app.core import snmp_check
-from app.core.alert import is_target_muted
+from app.core.maintenance import Window
 from app.core.assets import validate_warranty_date, warranty_days_left
 from app.core.target_probe import extract_snmp_sys_name, probe_target_once
 from app.core.target_schema import normalize_target, parse_batch_targets, validate_target
 from app.utils.database import MonitorDatabase, downsample_history, extract_status_transitions
 from app.web.derived_state import annotate_rows
+from app.web.routers.maintenance import moved_windows, stored_windows, with_windows
 from app.web.security_shared import mask_target_secrets, restore_target_secrets
 
 DETAIL_HOURS = (1, 6, 24)
@@ -28,7 +30,7 @@ MAX_MUTE_MINUTES = 30 * 24 * 60
 MAX_BATCH_TEXT_CHARS = 100_000
 QUICK_META_FIELDS = ("snmp_critical_ports", "notes", "asset_tag", "location", "owner", "warranty_until")
 # Fields a browser draft may set; live-state fields it echoes back are dropped.
-TARGET_FIELDS = frozenset(normalize_target({})) | {"muted_until"}
+TARGET_FIELDS = frozenset(normalize_target({}))
 LIVE_FIELDS = (
     "status", "stale", "latency", "error_msg", "detail", "check_time", "metrics",
     "error_kind", "error_kind_label", "error_kind_hint",
@@ -63,12 +65,21 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
                 return index
         raise HTTPException(status_code=404, detail="监控目标不存在或已被删除。")
 
+    def save(targets: list[dict[str, Any]], old_key: str, new_key: str | None) -> None:
+        """Its own maintenance windows follow a target that changes its key, and go with it."""
+        settings = moved_windows(runtime.get_state_snapshot()["settings"], old_key, new_key) if new_key != old_key else None
+        if settings is None:
+            runtime.update_targets(targets)
+        else:
+            runtime.save_targets_and_settings(targets, settings)
+
     def row(target: dict[str, Any], live: dict[str, Any] | None) -> dict[str, Any]:
         enabled = bool(target.get("enabled", True))
         out = mask_target_secrets(target)
         out["key"] = target_key(target)
         out["baseline"] = bool(target.get("baseline", False))
-        out["muted"] = is_target_muted(target)
+        out["maintenance"] = maintenance = runtime.maintenance_of(target)
+        out["muted"] = maintenance is not None
         live = live or {}
         out["status"] = str(live.get("status") or ("unknown" if enabled else "disabled"))
         out["stale"] = bool(live.get("stale", True))
@@ -165,15 +176,13 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
     @router.post("/targets/{key:path}/mute")
     def mute_target(key: str, body: OptionalJsonBody = None) -> dict[str, Any]:
         body = body or {}
-        now = datetime.now()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
         until: datetime | None
         if "until_iso" in body:
             try:
-                until = datetime.fromisoformat(str(body["until_iso"]))
-            except ValueError:
+                until = datetime.fromisoformat(str(body["until_iso"])).astimezone(timezone.utc)
+            except (ValueError, OverflowError):
                 raise HTTPException(status_code=400, detail="静默截止时间格式无效。") from None
-            if until.tzinfo is not None:
-                until = until.astimezone().replace(tzinfo=None)
             if until <= now:
                 raise HTTPException(status_code=400, detail="静默截止时间必须晚于现在。")
         elif "minutes" in body:
@@ -187,13 +196,14 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         else:
             raise HTTPException(status_code=400, detail="请提供 minutes 或 until_iso。")
         with edit_lock:
-            targets = [dict(t) for t in current_targets()]
-            target = targets[find(targets, key)]
-            if until is None:
-                target.pop("muted_until", None)
-            else:
-                target["muted_until"] = until.isoformat(timespec="seconds")
-            runtime.update_targets(targets)
+            state = runtime.get_state_snapshot()
+            target = state["targets"][find(state["targets"], key)]
+            # A quick window of its own; 0 minutes ends that one, not a maintenance of its group.
+            windows = [window for window in stored_windows(state["settings"])
+                       if not (window.quick and window.scope == "target" and window.ref == key)]
+            if until is not None:
+                windows.append(Window(uuid.uuid4().hex[:16], "target", key, now, until, quick=True))
+            runtime.update_settings(with_windows(state["settings"], windows))
         return {"target": row(target, runtime.get_live_result(key))}
 
     @router.patch("/targets/{key:path}/quick-meta")
@@ -269,7 +279,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
                 updated = validate_target(merged, existing_names=others)
             except ValueError as error:
                 raise _bad_request(error) from None
-            runtime.update_targets([updated if pos == index else t for pos, t in enumerate(targets)])
+            save([updated if pos == index else t for pos, t in enumerate(targets)], key, target_key(updated))
         return {"target": row(updated, None)}
 
     @router.delete("/targets/{key:path}")
@@ -277,7 +287,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         with edit_lock:
             targets = current_targets()
             index = find(targets, key)
-            runtime.update_targets([t for pos, t in enumerate(targets) if pos != index])
+            save([t for pos, t in enumerate(targets) if pos != index], key, None)
         return {"deleted": key}
 
     return router

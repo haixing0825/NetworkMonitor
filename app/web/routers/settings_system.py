@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import math
 import sys
+import threading
 from pathlib import Path
 from typing import Annotated, Any, Optional
 from urllib.parse import urlparse
@@ -110,8 +111,9 @@ def validate_settings(draft: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def build_settings_system_router(runtime: Any) -> APIRouter:
+def build_settings_system_router(runtime: Any, edit_lock: threading.Lock | None = None) -> APIRouter:
     router = APIRouter()
+    edit_lock = edit_lock or threading.Lock()
     logger = logging.getLogger("network_monitor.web")
 
     def current_settings() -> dict[str, Any]:
@@ -128,18 +130,19 @@ def build_settings_system_router(runtime: Any) -> APIRouter:
     def put_settings(request: Request, body: JsonBody) -> dict[str, Any]:
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="设置格式无效。")
-        existing = current_settings()
-        draft = {**existing, **{k: v for k, v in body.items() if k in EDITABLE_SETTING_KEYS}}
-        try:
-            new_settings = validate_settings(unmasked(draft))
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from None
-        warnings: list[str] = []
-        if new_settings["autostart_enabled"] != as_bool(existing.get("autostart_enabled", False)):
-            ok, message = set_autostart(new_settings["autostart_enabled"])
-            if not ok:
-                warnings.append(message)
-        runtime.update_settings(new_settings)
+        with edit_lock:  # a maintenance window added meanwhile must not get lost
+            existing = current_settings()
+            draft = {**existing, **{k: v for k, v in body.items() if k in EDITABLE_SETTING_KEYS}}
+            try:
+                new_settings = validate_settings(unmasked(draft))
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from None
+            warnings: list[str] = []
+            if new_settings["autostart_enabled"] != as_bool(existing.get("autostart_enabled", False)):
+                ok, message = set_autostart(new_settings["autostart_enabled"])
+                if not ok:
+                    warnings.append(message)
+            runtime.update_settings(new_settings)
         lan_status = getattr(request.app.state, "lan_status", None)
         lan = lan_status() if callable(lan_status) else None
         if lan and lan.get("error"):

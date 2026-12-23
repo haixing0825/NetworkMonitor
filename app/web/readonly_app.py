@@ -38,6 +38,7 @@ from app.web.security_shared import (
 
 STATE_CACHE_SECONDS = 3.0
 INCIDENTS_CACHE_SECONDS = 60.0
+RECENT_PLATFORM_EVENTS = 20
 MAX_LOGIN_BODY_BYTES = 4096
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -206,6 +207,10 @@ def create_readonly_app(
         current = state()
         targets = list(current.get("targets") or [])
         rows = sanitize_lan_targets(targets, current.get("snapshot"))
+        maintenance = current.get("maintenance") or {}
+        for row in rows:
+            row["maintenance"] = maintenance.get(row["key"])
+            row["muted"] = row["maintenance"] is not None
         return annotate_rows(rows, targets, dict(current.get("settings") or {}))
 
     @app.get("/api/topology", dependencies=[Depends(require_session)])
@@ -218,6 +223,17 @@ def create_readonly_app(
             saved_positions=current.get("topology_positions") or {},
             slow_threshold_ms=int(settings.get("slow_warning_threshold_ms", 0) or 0),
         ))
+
+    @app.get("/api/platform-events", dependencies=[Depends(require_session)])
+    def platform_events() -> dict[str, Any]:
+        """What the monitor cannot check, by name. The rule keys stay here: they hold addresses."""
+        database = state().get("database")
+
+        def rows(**which: bool) -> list[dict[str, Any]]:
+            found = database.list_platform_events(limit=RECENT_PLATFORM_EVENTS, **which) if database is not None else []
+            return [{name: row[name] for name in ("title", "affected", "opened_at", "closed_at")} for row in found]
+
+        return {"open": rows(open_only=True), "recent": rows(closed_only=True)}
 
     @app.get("/api/incidents", dependencies=[Depends(require_session)])
     def incidents() -> dict[str, Any]:

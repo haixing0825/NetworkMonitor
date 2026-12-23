@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
@@ -73,6 +73,16 @@ class Window:
     until: datetime | None = None  # no occurrence begins at or after this
     note: str = ""
     quick: bool = False  # the "mute for 30 minutes" of one target
+
+    @property
+    def last_end(self) -> datetime | None:
+        """When it is over for good; None for a series without an end."""
+        if self.repeat == "once":
+            return self.end
+        return self.until + (self.end - self.start) if self.until is not None else None
+
+    def with_ref(self, ref: str) -> Window:
+        return replace(self, ref=ref)
 
     def covers(self, target: dict[str, Any]) -> bool:
         return self.scope == "global" or self.ref == (target_ref(target) if self.scope == "target" else group_ref(target))
@@ -241,6 +251,9 @@ class Calendar:
     def next_change(self, now: datetime) -> datetime | None:
         """When the next window begins or ends."""
         return min((change for window in self.windows if (change := self._next_change(window, now)) is not None), default=None)
+
+    def is_running(self, window: Window, now: datetime) -> bool:
+        return self._end_at(window, now) is not None
 
     def next_start(self, window: Window, now: datetime) -> datetime | None:
         base = max(now, window.start)

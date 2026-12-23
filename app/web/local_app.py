@@ -30,6 +30,7 @@ from app.web.readonly_app import (
     inject_mode_script,
     serve_static_asset,
 )
+from app.web.routers.maintenance import build_maintenance_router
 from app.web.routers.settings_system import build_settings_system_router
 from app.web.routers.targets import build_targets_router
 from app.web.routers.tools_data import build_tools_data_router
@@ -274,7 +275,8 @@ def create_local_app(
     app.include_router(local)
     app.include_router(targets_router, prefix="/api/local", dependencies=[Depends(auth.verify_request)])
     for extra_router in (
-        build_settings_system_router(runtime),
+        build_settings_system_router(runtime, targets_edit_lock),
+        build_maintenance_router(runtime, targets_edit_lock),
         build_tools_data_router(runtime, diag, targets_edit_lock),
         build_platform_health_router(runtime),
     ):
