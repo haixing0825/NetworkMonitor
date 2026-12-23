@@ -12,7 +12,9 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, HTTPException
 
-from app.core.maintenance import Calendar, Window, WindowError, parse_window, parse_windows, target_ref, to_utc_text, window_to_dict
+from app.core.maintenance import (
+    Calendar, Window, WindowError, grace_seconds, parse_window, parse_windows, target_ref, to_utc_text, window_to_dict,
+)
 
 JsonBody = Annotated[dict[str, Any], Body()]
 MAX_WINDOWS = 200
@@ -63,7 +65,7 @@ def build_maintenance_router(runtime: Any, edit_lock: threading.Lock) -> APIRout
         return {
             "windows": [view(window, state["targets"], now) for window in windows],
             "problems": parse_windows(state["settings"].get("maintenance_windows"))[1],
-            "grace_seconds": state["settings"].get("maintenance_grace_seconds", 90),
+            "grace_seconds": grace_seconds(state["settings"].get("maintenance_grace_seconds")),
         }
 
     def checked(body: dict[str, Any], ident: str, state: dict[str, Any]) -> Window:
@@ -86,7 +88,7 @@ def build_maintenance_router(runtime: Any, edit_lock: threading.Lock) -> APIRout
         with edit_lock:
             state = runtime.get_state_snapshot()
             windows = [*stored_windows(state["settings"]), checked(body, uuid.uuid4().hex[:16], state)]
-            if len(windows) > MAX_WINDOWS:
+            if sum(not window.quick for window in windows) > MAX_WINDOWS:
                 raise HTTPException(status_code=400, detail=f"最多保存 {MAX_WINDOWS} 个维护窗口，请先删除不用的。")
             runtime.update_settings(with_windows(state["settings"], windows))
         return answer(windows)

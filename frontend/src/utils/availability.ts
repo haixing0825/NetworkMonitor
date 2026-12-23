@@ -21,6 +21,12 @@ export const SHARE_LABELS: [keyof Shares, string, string][] = [
   ["maintenance_share", "维护", "处于维护窗口内的时长占比"],
 ];
 
+/** A share of results as text; an outage never disappears by rounding. */
+export function countPercent(share: number): string {
+  const text = (share * 100).toFixed(1);
+  return `${text === "100.0" && share < 1 ? "99.9" : text}%`;
+}
+
 /** Share of "up" among the results that say something; null without any. */
 export function upShare(counts: { up: number; down?: number; total: number }): number | null {
   const known = counts.up + (counts.down ?? counts.total - counts.up);

@@ -6,7 +6,7 @@ import DataReportsView from "../views/DataReportsView.vue";
 import OverviewView from "../views/OverviewView.vue";
 import { useMonitorStore } from "../stores/monitor";
 import type { Snapshot } from "../types/monitor";
-import { percentText, upShare } from "../utils/availability";
+import { countPercent, percentText, upShare } from "../utils/availability";
 
 const shares = { availability: 99.5, clear_availability: null, coverage: 80, unknown_share: 20, maintenance_share: 0 };
 function mockApi(body: unknown): void {
@@ -19,6 +19,9 @@ describe("availability figures", () => {
   beforeEach(() => setActivePinia(createPinia()));
   afterEach(() => { vi.restoreAllMocks(); });
 
+  it("never rounds an outage away", () => {
+    expect([countPercent(1), countPercent(0.99999), countPercent(0.5)]).toEqual(["100.0%", "99.9%", "50.0%"]);
+  });
   it("tells missing data from zero", () => {
     expect([percentText(null), percentText(undefined), percentText(0), percentText(100)]).toEqual(["数据不足", "数据不足", "0.00%", "100.00%"]);
     expect(upShare({ up: 9, down: 1, total: 20 })).toBe(0.9);

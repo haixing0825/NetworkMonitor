@@ -84,6 +84,17 @@ describe("maintenance times", () => {
 });
 
 describe("maintenance windows", () => {
+  it("say when nothing matches", async () => {
+    mockApi(() => ({ windows: [W({ active: true, matched: 0 }), W({ id: "w2", scope: "global", ref: "", active: true, matched: 0 })], problems: [] }));
+    const wrapper = mount(MaintenanceWindowList);
+    await flushPromises();
+    for (const row of wrapper.findAll("[data-test=window]")) {
+      expect(row.text()).toContain("匹配 0 台设备");
+      expect(row.text()).not.toContain("维护中");
+      expect(row.text()).toContain("无匹配设备");
+    }
+    wrapper.unmount();
+  });
   it("lists, and deletes only after asking", async () => {
     const calls = mockApi(({ method }) => (method === "GET" ? { windows: [W({ active: true, note: "割接" }), W({ id: "w2", scope: "target", ref_label: "旧SW", matched: 0, next_start: null })], problems: ["第 3 个：坏"] } : { windows: [] }));
     const wrapper = mount(MaintenanceWindowList, { attachTo: document.body });

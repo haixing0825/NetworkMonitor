@@ -133,6 +133,13 @@ class BundleTests(ToolsDataHarness):
         self.assertEqual(self._windows(), [self.WINDOW])
         self.assertTrue(any("第 2 个维护窗口" in text for text in answer["warnings"]), answer)
 
+    def test_import_tells_which_windows_go(self) -> None:
+        self._import(self._bundle([switch()], maintenance_windows=[self.WINDOW]))
+        quiet = self._import(self._bundle([switch()], maintenance_windows=[self.WINDOW]))
+        self.assertEqual(quiet["warnings"], [])
+        answer = self._import(self._bundle([switch()]))
+        self.assertTrue(any("1 个维护窗口" in text for text in answer["warnings"]), answer)
+
     def test_redacted_export_clears_notes(self) -> None:
         path = self.tmp / "out.zip"
         for redacted, note in ((False, "张三割接"), (True, "")):

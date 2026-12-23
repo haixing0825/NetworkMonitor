@@ -181,14 +181,14 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         if "until_iso" in body:
             try:
                 until = datetime.fromisoformat(str(body["until_iso"])).astimezone(timezone.utc)
-            except (ValueError, OverflowError):
+            except (ValueError, OverflowError, OSError):  # OSError: Windows, far years
                 raise HTTPException(status_code=400, detail="静默截止时间格式无效。") from None
             if until <= now:
                 raise HTTPException(status_code=400, detail="静默截止时间必须晚于现在。")
         elif "minutes" in body:
             try:
                 minutes = int(body["minutes"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise HTTPException(status_code=400, detail="静默时长必须是分钟数。") from None
             if not 0 <= minutes <= MAX_MUTE_MINUTES:
                 raise HTTPException(status_code=400, detail="静默时长需在 0 到 30 天之间。")

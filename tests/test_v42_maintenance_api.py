@@ -66,6 +66,21 @@ class WindowApiTests(LocalApiHarness):
             self._add()
             self.assertEqual(self.client.post(URL, json=body(), headers=self.hdrs).status_code, 400)
 
+    def test_quick_mutes_do_not_use_up_the_limit(self) -> None:
+        with mock.patch("app.web.routers.maintenance.MAX_WINDOWS", 1):
+            for key in (CORE, PORTAL):
+                self.client.post(f"/api/local/targets/{key}/mute", json={"minutes": 30}, headers=self.hdrs)
+            self._add()
+
+    def test_what_is_accepted_can_be_read_again(self) -> None:
+        for more in ({"end_utc": "2100-12-31T23:59:59-01:00"}, {"note": "\ud800"}):
+            answer = self.client.post(URL, content=json.dumps(body(**more)), headers={**self.hdrs, "Content-Type": "application/json"})
+            self.assertEqual(answer.status_code, 400, more)
+        for draft in ('{"minutes": 1e999}', '{"until_iso": "9999-12-31T23:59:59"}', '{"until_iso": "0001-01-01T00:00:00"}'):
+            answer = self.client.post(f"/api/local/targets/{CORE}/mute", content=draft, headers={**self.hdrs, "Content-Type": "application/json"})
+            self.assertEqual(answer.status_code, 400, draft)
+        self.assertEqual(self._stored(), [])
+
     def test_repeating_window(self) -> None:
         window = self._add(start=-25, end=-23, repeat="daily")
         self.assertTrue(window["active"])

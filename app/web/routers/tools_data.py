@@ -15,6 +15,7 @@ import queue
 import tempfile
 import threading
 import uuid
+from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Iterator, Optional
@@ -68,6 +69,7 @@ from app.utils.config import (
 from app.utils.csv_cells import safe_row
 from app.utils.database import MonitorDatabase
 from app.utils.netutil import is_safe_host_argument
+from app.web.routers.maintenance import stored_windows
 from app.web.diag_stream import DiagCapacityError, LiveDiagManager
 from app.web.routers.settings_system import validate_settings
 
@@ -566,10 +568,13 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
             key: [(start.isoformat(), end.isoformat()) for start, end in local_spans(stored, datetime.min, datetime.max)]
             for key, stored in database.load_maintenance_spans("", "~").items()}
 
+        starts = {key: [start for start, _end in own] for key, own in spans.items()}
+
         def rows() -> Any:
             for record in database.export_rows():
-                own = spans.get(f"{record[0]}|{record[1]}|{record[2]}", ())
-                yield (*record, "是" if any(start <= record[6] < end for start, end in own) else "")
+                key = f"{record[0]}|{record[1]}|{record[2]}"
+                last = bisect_right(starts.get(key, ()), record[6]) - 1
+                yield (*record, "是" if last >= 0 and record[6] < spans[key][last][1] else "")
 
         return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
                                  headers=_attachment("monitor_report.csv"))
@@ -710,6 +715,9 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         normalized = [normalize_target(t) for t in migrate_targets_list(new_targets)]
         snapshot = runtime.get_state_snapshot()
         warnings += _secrets_cleared_by(snapshot["settings"], snapshot["targets"], new_settings, normalized)
+        lost = [window for window in stored_windows(snapshot["settings"]) if window not in usable]
+        if lost:
+            warnings.append(f"当前的 {len(lost)} 个维护窗口不在配置包中，恢复后会失效")
         if not dry_run:
             with edit_lock:
                 runtime.save_targets_and_settings(normalized, new_settings)

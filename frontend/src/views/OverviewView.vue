@@ -6,7 +6,7 @@ import { useInspection } from "../composables/inspection";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import { faultReason, formatCheckTime, formatLatency, uiStatus } from "../utils/status";
-import { upShare } from "../utils/availability";
+import { countPercent, upShare } from "../utils/availability";
 import LanPlatformEvents from "../components/health/LanPlatformEvents.vue";
 import NmButton from "../components/ui/NmButton.vue";
 
@@ -35,7 +35,7 @@ const availability24h = computed(() => {
   const up = trends.value.reduce((n, t) => n + t.up, 0);
   const down = trends.value.reduce((n, t) => n + (t.down ?? t.total - t.up), 0);
   const share = upShare({ up, down, total: up + down });
-  return share === null ? "-" : `${(share * 100).toFixed(1)}%`;
+  return share === null ? "-" : countPercent(share);
 });
 
 // 24 hourly cells per target from the SQLite aggregate (no extra probes).
@@ -166,7 +166,7 @@ function focusRow(row: TargetRow): void {
             <td><span class="cell-ellipsis name" :title="t.name">{{ t.name }}</span></td>
             <td><span class="cell-ellipsis muted-text">{{ t.group || "-" }}</span></td>
             <td class="num" style="text-align: right">{{ t.total }}</td>
-            <td class="num" style="text-align: right" :class="{ 'rate-bad': t.rate < 99, 'rate-down': t.rate < 90 }">{{ t.rate.toFixed(1) }}%</td>
+            <td class="num" style="text-align: right" :class="{ 'rate-bad': t.rate < 99, 'rate-down': t.rate < 90 }">{{ countPercent(t.rate / 100) }}</td>
             <td class="num" style="text-align: right">{{ formatLatency(t.avg_latency) }}</td>
             <td>
               <div class="heat" role="img" :aria-label="`${t.name} 近 24 小时逐小时状态`">

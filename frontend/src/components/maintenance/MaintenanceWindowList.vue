@@ -52,7 +52,7 @@ async function remove(): Promise<void> {
   }
 }
 function state(w: MaintenanceWindow): string {
-  return w.active ? "维护中" : w.next_start ? "未开始" : "已结束";
+  return w.active ? (w.matched ? "维护中" : "无匹配设备") : w.next_start ? "未开始" : "已结束";
 }
 </script>
 
@@ -62,7 +62,7 @@ function state(w: MaintenanceWindow): string {
       <NmButton size="sm" data-test="add-window" @click="edit(null)">添加维护窗口</NmButton>
     </NmSettingsRow>
     <NmSettingsRow v-for="w in windows ?? []" :key="w.id" :title="windowScope(w)" :description="[windowTimes(w), w.note].filter(Boolean).join(' · ')" data-test="window">
-      <span class="state" :class="{ active: w.active }">{{ state(w) }}</span>
+      <span class="state" :class="{ active: w.active && w.matched }">{{ state(w) }}</span>
       <NmButton size="sm" @click="edit(w)">编辑</NmButton>
       <NmButton size="sm" variant="quiet" @click="askDelete(w)">删除</NmButton>
     </NmSettingsRow>

@@ -53,8 +53,9 @@ export function windowTimes(w: MaintenanceWindow, now: Date = new Date()): strin
 }
 
 export function windowScope(w: MaintenanceWindow): string {
-  if (w.scope === "global") return "全部设备";
-  if (w.scope === "group") return `分组「${w.ref}」`;
+  const none = w.matched ? "" : "（匹配 0 台设备）";
+  if (w.scope === "global") return `全部设备${none}`;
+  if (w.scope === "group") return `分组「${w.ref}」${none}`;
   return w.matched ? w.ref_label : `${w.ref_label}（设备已不存在）`;
 }
 
