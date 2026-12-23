@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -176,6 +176,45 @@ def apply_schema(connection: sqlite3.Connection) -> None:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_platform_events_open ON platform_events(rule_key, closed_at)"
     )
+    # When each target was in maintenance: the union of its windows, as it really was (UTC). ``running``
+    # is 1 until the end has been dealt with, so that an end while the program was off is noticed.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS maintenance_spans (
+            target_key TEXT NOT NULL,
+            start_utc TEXT NOT NULL,
+            end_utc TEXT NOT NULL,
+            running INTEGER NOT NULL,
+            PRIMARY KEY (target_key, start_utc)
+        )
+        """
+    )
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_maintenance_spans_end ON maintenance_spans(end_utc)")
+    # A maintenance that is over, but whose target has not shown yet that it works again (UTC).
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS maintenance_follow_ups (
+            target_key TEXT PRIMARY KEY,
+            ended_utc TEXT NOT NULL,
+            due_utc TEXT NOT NULL
+        )
+        """
+    )
+    # One row for each message and channel (local time, like check_history).
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notification_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sent_at TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            ok INTEGER NOT NULL,
+            error TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_notification_log_time ON notification_log(sent_at)")
     now = datetime.now().isoformat(timespec="seconds")
     connection.executemany(
         """INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
@@ -486,6 +525,98 @@ class MonitorDatabase:
             connection.commit()
         finally:
             connection.close()
+
+    def save_maintenance(
+        self, spans: list[tuple[str, str, str, bool]], follow_ups: list[tuple[str, str, str]], done: list[str],
+    ) -> None:
+        """Store changes of maintenance state in one transaction.
+
+        ``spans``: (target key, start, end, running), found again by key and start. ``follow_ups``:
+        (target key, ended, due), one for each target. ``done``: the keys whose follow-up is settled.
+        """
+        connection = self._connect()
+        try:
+            connection.executemany(
+                """INSERT INTO maintenance_spans (target_key, start_utc, end_utc, running) VALUES (?, ?, ?, ?)
+                ON CONFLICT(target_key, start_utc) DO UPDATE SET end_utc = excluded.end_utc, running = excluded.running""",
+                [(key, start, end, int(running)) for key, start, end, running in spans],
+            )
+            connection.executemany("DELETE FROM maintenance_follow_ups WHERE target_key = ?", [(key,) for key in done])
+            connection.executemany(
+                """INSERT INTO maintenance_follow_ups (target_key, ended_utc, due_utc) VALUES (?, ?, ?)
+                ON CONFLICT(target_key) DO UPDATE SET ended_utc = excluded.ended_utc, due_utc = excluded.due_utc""",
+                follow_ups,
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def load_running_maintenance(self) -> dict[str, tuple[str, str]]:
+        """The (start, planned end) of the maintenance whose end has not been dealt with, by target key."""
+        connection = self._connect()
+        try:
+            return {str(key): (str(start), str(end)) for key, start, end in connection.execute(
+                "SELECT target_key, start_utc, end_utc FROM maintenance_spans WHERE running = 1 ORDER BY start_utc")}
+        finally:
+            connection.close()
+
+    def load_maintenance_follow_ups(self) -> dict[str, tuple[str, str]]:
+        """(ended, due) by target key."""
+        connection = self._connect()
+        try:
+            return {str(key): (str(ended), str(due)) for key, ended, due in connection.execute(
+                "SELECT target_key, ended_utc, due_utc FROM maintenance_follow_ups")}
+        finally:
+            connection.close()
+
+    def load_maintenance_spans(self, start_utc: str, end_utc: str) -> dict[str, list[tuple[str, str]]]:
+        """The spans that overlap a period, by target key and in order."""
+        connection = self._connect()
+        try:
+            spans: dict[str, list[tuple[str, str]]] = {}
+            for key, start, end in connection.execute(
+                    "SELECT target_key, start_utc, end_utc FROM maintenance_spans "
+                    "WHERE end_utc > ? AND start_utc < ? ORDER BY start_utc", (start_utc, end_utc)):
+                spans.setdefault(str(key), []).append((str(start), str(end)))
+            return spans
+        finally:
+            connection.close()
+
+    _NOTIFICATION_FIELDS = ("sent_at", "kind", "subject", "channel", "ok", "error")
+
+    def add_notifications(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        connection = self._connect()
+        try:
+            connection.executemany(
+                "INSERT INTO notification_log (sent_at, kind, subject, channel, ok, error) VALUES (?, ?, ?, ?, ?, ?)",
+                [tuple(row[field] for field in self._NOTIFICATION_FIELDS) for row in rows])
+            connection.commit()
+        finally:
+            connection.close()
+
+    def list_notifications(self, limit: int = 100, *, failed_only: bool = False) -> list[dict[str, Any]]:
+        """The newest first."""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                f"SELECT id, sent_at, kind, subject, channel, ok, error FROM notification_log "
+                f"{'WHERE ok = 0' if failed_only else ''} ORDER BY id DESC LIMIT ?", (max(1, int(limit)),)).fetchall()
+        finally:
+            connection.close()
+        return [{"id": row[0], **dict(zip(self._NOTIFICATION_FIELDS, row[1:], strict=True)), "ok": bool(row[5])} for row in rows]
+
+    def notification_failures(self, hours: int = 24) -> tuple[int, dict[str, Any] | None]:
+        """How many deliveries failed within the last hours, and the newest of them."""
+        since = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+        connection = self._connect()
+        try:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM notification_log WHERE ok = 0 AND sent_at >= ?", (since,)).fetchone()[0]
+        finally:
+            connection.close()
+        return int(count), self.list_notifications(1, failed_only=True)[0] if count else None
 
     def load_incident_notes(self) -> dict[str, str]:
         """Load operator resolution notes keyed by '<target_key>|<started_at>'."""
@@ -1045,6 +1176,9 @@ class MonitorDatabase:
                 removed_runs = connection.execute(
                     f"DELETE FROM inspection_runs WHERE run_id IN ({placeholders})", old_run_ids
                 ).rowcount
+            cutoff_utc = (datetime.now(timezone.utc) - timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            connection.execute("DELETE FROM maintenance_spans WHERE end_utc < ? AND running = 0", (cutoff_utc,))
+            connection.execute("DELETE FROM notification_log WHERE sent_at < ?", (cutoff,))
             connection.commit()
             return cursor.rowcount + removed_runs
         finally:
