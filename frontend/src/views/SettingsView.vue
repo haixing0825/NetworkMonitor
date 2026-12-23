@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref, type WritableComputedRef } from "vu
 import { api, ApiError } from "../api/client";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
+import MaintenanceWindowList from "../components/maintenance/MaintenanceWindowList.vue";
 import NmButton from "../components/ui/NmButton.vue";
 import NmDialog from "../components/ui/NmDialog.vue";
 import NmSettingsGroup from "../components/ui/NmSettingsGroup.vue";
@@ -10,7 +11,7 @@ import NmSettingsRow from "../components/ui/NmSettingsRow.vue";
 import NmSwitch from "../components/ui/NmSwitch.vue";
 
 type Settings = Record<string, unknown>;
-type Tab = "notify" | "policy" | "probe" | "lan" | "about";
+type Tab = "notify" | "policy" | "maintenance" | "probe" | "lan" | "about";
 type Channel = "wechat" | "dingtalk" | "feishu" | "custom";
 
 const props = defineProps<{ initialSettings?: Settings }>();
@@ -19,6 +20,7 @@ const store = useMonitorStore();
 const TABS: { id: Tab; label: string }[] = [
   { id: "notify", label: "通知与机器人" },
   { id: "policy", label: "告警策略" },
+  { id: "maintenance", label: "维护窗口" },
   { id: "probe", label: "检测参数" },
   { id: "lan", label: "局域网大屏与启动" },
   { id: "about", label: "关于网哨" },
@@ -143,6 +145,7 @@ const numberRows: Record<"policy" | "probe", { key: string; title: string; desc:
   policy: [
     { key: "failure_threshold", title: "连续失败告警阈值", desc: "连续探测失败达到次数后才首次告警，过滤网络抖动。", unit: "次" },
     { key: "cooldown_minutes", title: "重复告警冷却", desc: "同一故障在冷却期内不重复推送。", unit: "分钟" },
+    { key: "maintenance_grace_seconds", title: "维护结束宽限", desc: "维护结束后先等待这段时间再判断设备是否恢复（0–3600）。", unit: "秒" },
     { key: "correlation_alert_threshold", title: "批量故障合并阈值", desc: "同一时刻故障数达到该值时合并为一条告警；0 表示不合并。", unit: "台" },
     { key: "slow_warning_threshold_ms", title: "响应变慢预警", desc: "延迟超过该值记为变慢；0 表示关闭。", unit: "ms" },
     { key: "slow_warning_consecutive", title: "变慢连续次数", desc: "连续变慢达到次数后才预警。", unit: "次" },
@@ -225,6 +228,7 @@ const numberRows: Record<"policy" | "probe", { key: string; title: string; desc:
         </template>
 
         <!-- 检测参数 -->
+        <MaintenanceWindowList v-else-if="tab === 'maintenance'" />
         <template v-else-if="tab === 'probe'">
           <NmSettingsGroup title="检测参数与预警阈值">
             <NmSettingsRow v-for="r in numberRows.probe" :key="r.key" :title="r.title" :description="r.desc">

@@ -3,7 +3,7 @@ import { DropdownMenuContent, DropdownMenuItem, DropdownMenuPortal, DropdownMenu
 import type { TargetRow } from "../../types/monitor";
 
 export type RowAction =
-  | "detail" | "edit" | "duplicate" | "mute30" | "mute120" | "muteUntil" | "unmute"
+  | "detail" | "edit" | "duplicate" | "mute30" | "mute120" | "maintenance" | "unmute"
   | "ping" | "traceroute" | "ssh" | "rdp" | "browser" | "delete";
 
 defineProps<{ row: TargetRow }>();
@@ -26,8 +26,8 @@ const emit = defineEmits<{ action: [action: RowAction] }>();
         <template v-else>
           <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'mute30')">静默 30 分钟</DropdownMenuItem>
           <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'mute120')">静默 2 小时</DropdownMenuItem>
-          <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'muteUntil')">维护时段静默…</DropdownMenuItem>
         </template>
+        <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'maintenance')">添加维护窗口…</DropdownMenuItem>
         <DropdownMenuSeparator class="nm-menu-sep" />
         <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'ping')">持续 Ping</DropdownMenuItem>
         <DropdownMenuItem class="nm-menu-item" @select="emit('action', 'traceroute')">路由追踪</DropdownMenuItem>

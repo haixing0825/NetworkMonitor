@@ -6,6 +6,7 @@ import { useMonitorStore } from "../../stores/monitor";
 import type { TargetRow } from "../../types/monitor";
 import { extractHost } from "../../utils/host";
 import { CHECK_TYPE_LABELS, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../../utils/status";
+import { maintenanceText, muteResult } from "../../utils/maintenance";
 import MetricTrendChart, { type TrendPoint } from "../charts/MetricTrendChart.vue";
 import NmButton from "../ui/NmButton.vue";
 import NmSegmented from "../ui/NmSegmented.vue";
@@ -107,10 +108,7 @@ function portClass(p: SnmpInterface): string {
   return critical ? "down-crit" : "down-idle";
 }
 
-const muteText = computed(() => {
-  const until = row.value?.muted_until;
-  return row.value?.muted && until ? `静默至 ${formatCheckTime(until)}` : "";
-});
+const muteText = computed(() => maintenanceText(row.value?.maintenance));
 
 async function loadDetail(): Promise<void> {
   if (!row.value || props.readonlyMode) return;
@@ -189,9 +187,9 @@ async function launch(kind: "ssh" | "rdp" | "browser"): Promise<void> {
 
 async function mute(minutes: number): Promise<void> {
   try {
-    await api.post(`/targets/${encodeKey(row.value!.key)}/mute`, { minutes });
+    const res = await api.post<{ target: TargetRow }>(`/targets/${encodeKey(row.value!.key)}/mute`, { minutes });
     await store.fetchSnapshotOnce();
-    showToast(minutes ? `已静默 ${minutes} 分钟` : "已取消静默");
+    showToast(muteResult(res.target, !minutes, minutes ? `已静默 ${minutes} 分钟` : "已取消静默"));
   } catch (error) {
     toastError(error, "设置静默失败");
   }

@@ -2,6 +2,41 @@ export type BackendStatus = "up" | "down" | "unknown" | "disabled";
 /** UI status: backend status plus derived slow-warning and upstream-suppressed states. */
 export type UiStatus = BackendStatus | "warn" | "suppressed";
 
+/** The maintenance a target is in; until null: no end in sight. */
+export interface Maintenance {
+  until: string | null;
+  scope: "target" | "group" | "global";
+  label: string;
+}
+
+export interface MaintenanceWindow {
+  id: string;
+  scope: "target" | "group" | "global";
+  ref: string;
+  ref_label: string;
+  start_utc: string;
+  end_utc: string;
+  repeat: "once" | "daily" | "weekly";
+  days: number[];
+  until_utc: string | null;
+  note: string;
+  quick: boolean;
+  active: boolean;
+  next_start: string | null;
+  matched: number;
+}
+
+export interface NotificationRow {
+  id: number;
+  sent_at: string;
+  kind: string;
+  kind_label: string;
+  subject: string;
+  channel: string;
+  ok: boolean;
+  error: string;
+}
+
 export interface TargetRow {
   key: string;
   name: string;
@@ -24,7 +59,7 @@ export interface TargetRow {
   down_ancestor?: string | null;
   /** Slow / resource / certificate warnings computed by the backend for "up" rows. */
   warnings?: string[];
-  muted_until?: string;
+  maintenance?: Maintenance | null;
   notes?: string;
   snmp_critical_ports?: string;
   /** Collection-result classification (V4.2). The LAN read-only rows carry no hint. */
@@ -85,7 +120,7 @@ export interface PlatformHealth {
   // config_only: the backup holds the config files only; restoring it leaves the database alone.
   // restorable false: a default restore would refuse or change nothing right now; problem says why.
   latest_backup: { path: string; created_at: string | null; app_version: string | null; config_only?: boolean; restorable?: boolean; problem?: string } | null;
-  notifications: { count_24h: number; last: { time: string; channel: string; error: string } | null };
+  notifications: { count_24h: number; last: { time: string; channel: string; error: string } | null; channels?: { channel: string; last_ok: string | null; last_failed: string | null; failing: boolean }[] };
   collection: {
     by_kind: Record<string, number>;
     stale: number;

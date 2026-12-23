@@ -7,6 +7,7 @@ import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import { unknownHint, unknownText } from "../utils/kinds";
 import { compareRows, faultReason, formatCheckTime, formatClock, formatLatency, uiStatus } from "../utils/status";
+import { maintenanceText } from "../utils/maintenance";
 
 interface Trend { key: string; name: string; up: number; total: number }
 interface Bucket { key: string; hour_start: string; up: number; down: number; total: number }
@@ -186,6 +187,7 @@ defineExpose({ toggleFullscreen });
               <span class="lat num">{{ formatLatency(row.latency) }}</span>
             </div>
             <div class="addr num cell-ellipsis">{{ row.address }}</div>
+            <div v-if="row.maintenance" class="maint cell-ellipsis" :title="maintenanceText(row.maintenance)">{{ maintenanceText(row.maintenance) }}</div>
             <template v-if="row.check_type === 'snmp'">
               <div class="meters num">
                 <span>CPU {{ metric(row, "cpu") === null ? "—" : `${metric(row, "cpu")!.toFixed(0)}%` }}</span>
@@ -276,6 +278,7 @@ defineExpose({ toggleFullscreen });
 .bars { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .noc-bar { height: 4px; border-radius: 99px; background: rgba(255, 255, 255, 0.09); overflow: hidden; margin-top: 4px; }
 .noc-bar > span { display: block; height: 100%; border-radius: 99px; }
+.maint { font-size: 12px; margin-top: 4px; color: #64D2FF; }
 .why { font-size: 12px; margin-top: 6px; }
 .why-down { color: #FF6961; }
 .why-warn { color: #FF9F0A; }

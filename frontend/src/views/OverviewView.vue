@@ -6,6 +6,7 @@ import { useInspection } from "../composables/inspection";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import { faultReason, formatCheckTime, formatLatency, uiStatus } from "../utils/status";
+import LanPlatformEvents from "../components/health/LanPlatformEvents.vue";
 import NmButton from "../components/ui/NmButton.vue";
 
 interface Trend { key: string; name: string; address: string; check_type: string; up: number; total: number; avg_latency: number | null; last_check_time: string }
@@ -82,6 +83,8 @@ function focusRow(row: TargetRow): void {
         <NmButton variant="primary" @click="router?.push('/noc')">进入沉浸大屏</NmButton>
       </div>
     </div>
+
+    <LanPlatformEvents v-if="isReadonlyMode()" />
 
     <div class="kpi-strip" :class="{ 'stale-dim': store.isStaleView }">
       <div class="kpi-tile"><div class="label">纳管目标总数</div><div class="val num">{{ store.targets.length }}</div></div>

@@ -9,10 +9,12 @@ import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import { unknownHint, unknownText } from "../utils/kinds";
 import { CHECK_TYPE_LABELS, categoryOf, compareRows, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../utils/status";
+import { maintenanceText, muteResult } from "../utils/maintenance";
 import BatchImportSheet from "../components/targets/BatchImportSheet.vue";
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
 import TargetEditSheet from "../components/targets/TargetEditSheet.vue";
 import TargetRowMenu, { type RowAction } from "../components/targets/TargetRowMenu.vue";
+import MaintenanceWindowSheet from "../components/maintenance/MaintenanceWindowSheet.vue";
 import NmButton from "../components/ui/NmButton.vue";
 import NmDialog from "../components/ui/NmDialog.vue";
 import NmSegmented from "../components/ui/NmSegmented.vue";
@@ -70,9 +72,8 @@ const importOpen = ref(false);
 const menuKey = ref<string | null>(null);
 const deleteTarget = ref<TargetRow | null>(null);
 const deleteOpen = ref(false);
-const muteTarget = ref<TargetRow | null>(null);
-const muteOpen = ref(false);
-const muteUntil = ref("");
+const windowTarget = ref("");
+const windowOpen = ref(false);
 const busy = ref(false);
 
 function openDetail(row: TargetRow): void {
@@ -97,9 +98,9 @@ function onContextMenu(row: TargetRow, event: MouseEvent): void {
 
 async function mute(row: TargetRow, body: Record<string, unknown>, done: string): Promise<void> {
   try {
-    await api.post(`/targets/${encodeKey(row.key)}/mute`, body);
+    const res = await api.post<{ target: TargetRow }>(`/targets/${encodeKey(row.key)}/mute`, body);
     await store.fetchSnapshotOnce();
-    showToast(done);
+    showToast(muteResult(res.target, body.minutes === 0, done));
   } catch (error) {
     toastError(error, "设置静默失败");
   }
@@ -132,14 +133,10 @@ async function onAction(row: TargetRow, action: RowAction): Promise<void> {
     case "mute30": return mute(row, { minutes: 30 }, "已静默 30 分钟");
     case "mute120": return mute(row, { minutes: 120 }, "已静默 2 小时");
     case "unmute": return mute(row, { minutes: 0 }, "已取消静默");
-    case "muteUntil": {
-      const d = new Date(Date.now() + 4 * 3600_000);
-      const pad = (n: number) => String(n).padStart(2, "0");
-      muteUntil.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-      muteTarget.value = row;
-      muteOpen.value = true;
+    case "maintenance":
+      windowTarget.value = row.key;
+      windowOpen.value = true;
       return;
-    }
     case "ping":
     case "traceroute":
       openDetail(row);
@@ -154,14 +151,6 @@ async function onAction(row: TargetRow, action: RowAction): Promise<void> {
       deleteTarget.value = row;
       deleteOpen.value = true;
   }
-}
-
-async function confirmMuteUntil(): Promise<void> {
-  if (!muteTarget.value || !muteUntil.value) return;
-  busy.value = true;
-  await mute(muteTarget.value, { until_iso: `${muteUntil.value}:00` }, `已静默至 ${muteUntil.value.replace("T", " ")}`);
-  busy.value = false;
-  muteOpen.value = false;
 }
 
 async function confirmDelete(): Promise<void> {
@@ -255,7 +244,7 @@ function rowClass(row: TargetRow): Record<string, boolean> {
           <tbody>
             <tr v-for="row in rows" :key="row.key" :class="rowClass(row)" tabindex="0"
                 @click="openDetail(row)" @keydown.enter="openDetail(row)" @contextmenu="onContextMenu(row, $event)">
-              <td><span :title="unknownLabel(row) ? unknownHint(row) || undefined : undefined"><NmStatusBadge :status="uiStatus(row)" :label="unknownLabel(row)" /></span><span v-if="row.muted" class="mute-mark" title="已静默">静默</span></td>
+              <td><span :title="unknownLabel(row) ? unknownHint(row) || undefined : undefined"><NmStatusBadge :status="uiStatus(row)" :label="unknownLabel(row)" /></span><span v-if="row.muted" class="mute-mark" :title="maintenanceText(row.maintenance) || undefined">维护中</span></td>
               <td><span class="cell-ellipsis name" :title="row.name">{{ row.name }}</span></td>
               <td><span class="cell-ellipsis num" :title="row.address">{{ row.address }}</span></td>
               <td class="col-proto"><span class="proto-chip">{{ CHECK_TYPE_LABELS[row.check_type] ?? row.check_type }}</span></td>
@@ -279,10 +268,7 @@ function rowClass(row: TargetRow): Record<string, boolean> {
       <BatchImportSheet v-model:open="importOpen" />
       <NmDialog v-model:open="deleteOpen" title="删除监控目标" :description="`确定删除「${deleteTarget?.name}」？其历史记录会保留在数据库中。`"
                 confirm-text="删除" danger :busy="busy" @confirm="confirmDelete" />
-      <NmDialog v-model:open="muteOpen" title="维护时段静默" :description="`在维护结束前不对「${muteTarget?.name}」发送告警。`"
-                confirm-text="开始静默" :busy="busy" :confirm-disabled="!muteUntil" @confirm="confirmMuteUntil">
-        <label class="mute-field">静默至<input v-model="muteUntil" type="datetime-local" class="num" /></label>
-      </NmDialog>
+      <MaintenanceWindowSheet v-model:open="windowOpen" :target-key="windowTarget" />
     </template>
   </main>
 </template>
@@ -298,8 +284,6 @@ function rowClass(row: TargetRow): Record<string, boolean> {
 tr.muted { opacity: 0.85; }
 .empty-actions { display: flex; justify-content: center; gap: 8px; }
 .no-match td { text-align: center; color: var(--ink-secondary); cursor: default; }
-.mute-field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink-secondary); }
-.mute-field input { height: 32px; padding: 0 10px; border-radius: var(--r-control); border: 1px solid var(--line-strong); }
 .nm-table td.col-actions { padding: 0 8px; overflow: visible; text-overflow: clip; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
