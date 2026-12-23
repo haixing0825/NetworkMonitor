@@ -188,6 +188,36 @@ class StandstillTests(_Live):
                 self.assertEqual(self._told(RECOVERY), 0)
                 self.assertIn(KEY, self.runtime.get_state_snapshot()["active_alerts"])
 
+    def test_late_after_a_stop(self) -> None:
+        self._down(3)
+        with mock.patch.object(self.monitor, "_run"):
+            self.monitor.start()
+            self.monitor._thread.join(5)
+            end = self._begin("ok")
+            self.monitor.stop()
+        before = self._state()
+        end()
+        self.assertEqual(self._state(), before)
+
+    def test_check_that_waited_for_a_worker_across_a_pause_counts(self) -> None:
+        tasks: list[tuple] = []
+        executor = mock.Mock(submit=lambda *args: tasks.append(args) or mock.Mock())
+        with mock.patch.object(self.monitor, "_executor", executor):
+            self.monitor.check_now("A")
+        self._resumed()
+        for work, *args in tasks:
+            work(*args)
+        self.assertEqual(self._rows(), 1)
+
+    def test_no_warning_after_a_pause(self) -> None:
+        self.engine.settings = {**self.settings, "slow_warning_threshold_ms": 1, "slow_warning_consecutive": 1}
+        slow = {"status": "up", "latency": 900.0, "check_time": "2026-12-21 10:00:00"}
+        with self._pause_before(self.engine, "_maybe_send_warning"):
+            self.engine.process(A, slow, ticket=self.monitor.gate.issue(A))
+        self.assertEqual(self.channel.sent, [])
+        self.engine.process(A, slow, ticket=self.monitor.gate.issue(A))
+        self.assertEqual(self._told("预警"), 1)
+
     def test_fault_outlives_the_pause_and_new_results_count(self) -> None:
         self._down(3)
         end = self._begin("ok")
@@ -249,6 +279,8 @@ class StandstillTests(_Live):
                         self._check(kind)
                     alerting = KEY in self.runtime.get_state_snapshot()["active_alerts"]
                     self.assertEqual((self.beep.call_count, alerting), (beeps, failures == 3))
+                    if step in ("alert", "platform") and kind == "ok":
+                        self.assertEqual(self.engine.platform_events._status[KEY], "down")
                     if step != "desktop":  # there the device alert came first and rightly so
                         self.assertEqual(len(self.channel.sent), sent)
                     if step == "save":

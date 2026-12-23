@@ -364,13 +364,20 @@ class PlatformEventEngine:
             return
         event.answers_for -= self._void
         members = [key for key in event.affected if key not in event.left]
-        if event.notified and members and not event.restored \
+        if event.notified and not event.restored and self._still_failing(event) \
                 and not any(key in self._told.entries for key in members):
             # They had joined without a message because another check had been reported.
             event.notified, event.unheard = False, True
             event.due_at, event.attempted = now, False
         if event.rule_key == GLOBAL_RULE and not event.notified and members and self._enabled:
             event.title = self._global_title(len(members))
+
+    def _still_failing(self, event: _OpenEvent) -> bool:
+        """Some check of the event does not work, or has not reported since the app started. Else
+        the event is over, which may not have been judged yet (monitoring is paused)."""
+        if event.rule_key == BASELINE_RULE or event.restored:
+            return True
+        return any(self._latest.get(key) or key not in self._latest for key in event.affected if key not in event.left)
 
     def _global_title(self, count: int) -> str:
         return f"{count * 100 // len(self._enabled or (1,))}% 的检查项无法采集"
@@ -425,7 +432,7 @@ class PlatformEventEngine:
                 if len(baselines) < 2:
                     event.cancelled = True
                 elif event.forget(lambda key: key not in baselines, frozenset(baselines.values())) \
-                        and not event.cancelled and not event.notified:
+                        and not event.cancelled:
                     event.title = _baseline_title(len(event.names()))
 
     def restore_told(self, checks: Mapping[str, str]) -> None:
@@ -598,7 +605,7 @@ class PlatformEventEngine:
         for event in self._open.values():
             if event.cancelled or event.notified or now < event.due_at or (fresh_only and event.attempted) or self._is_sending(event) \
                     or (best is not None and (best.attempted, best.due_at) <= (event.attempted, event.due_at)) \
-                    or self._notices.busy(event.rule_key):
+                    or self._notices.busy(event.rule_key) or not self._still_failing(event):
                 continue
             best = event
         recovery = self._notices.next_recovery(now, fresh_only=fresh_only, state=self._recovery_state)
@@ -668,6 +675,8 @@ class PlatformEventEngine:
             found.answers_for -= {event_id}
             if void:  # those who have joined meanwhile are still to be reported
                 found.due_at, found.attempted = self._clock(), False
+                if delivered:  # the row will say so: also store that it informed nobody
+                    found.unheard, found.changed, found.stored_at = True, True, float("-inf")
                 return None
             found.attempted = True
             found.due_at = (self._clock() if claimed_at is None else claimed_at) + NOTIFY_RETRY_SECONDS

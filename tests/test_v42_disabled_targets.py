@@ -22,6 +22,7 @@ AWAY = {  # what can happen to A
     "deleted": lambda rest: list(rest),
     "address": lambda rest: [{**A, "address": "https://new.example.com"}, *rest],
     "type": lambda rest: [{**A, "check_type": "tcp"}, *rest],
+    "name": lambda rest: [{**A, "name": "N"}, *rest],
 }
 
 
@@ -43,6 +44,7 @@ class _Disabled(_Notices):
 
     def _reload(self, *targets: dict[str, Any]) -> None:
         self.engine.stop_platform_events()
+        self.targets = list(targets)  # what the app finds when it starts
         self._start(at=self.clock.now - 1000 + 1)
         self._use(*targets)
 
@@ -200,6 +202,34 @@ class WaitingNoticeTests(_Disabled):
                 self._later()
                 self.assertEqual(self.channel.arrived, [])  # and only once
 
+    def test_checks_that_work_again_are_not_reported_as_broken(self) -> None:
+        for paused in (False, True):
+            for delivered in (False, True):
+                with self.subTest(paused=paused, delivered=delivered):
+                    self.setUp()
+                    self._single_down(delivered=delivered)
+                    self._down(A, B, C)
+                    self.assertEqual(self._rules(), [COMMON])
+                    self._at(100, (B, "ok"), (C, "ok"))
+                    self._fail(False)
+                    self.clock.now += 70
+                    sent = len(self.channel.arrived)
+                    if paused:
+                        self.engine.restart_platform_wait()
+                    self._use(OFF, B, C, *OTHERS)
+                    self.assertIsNone(self.engine.platform_events.claim_notice())
+                    for _ in range(30):
+                        self.clock.now += 10
+                        self.engine.tick_platform_events(evaluate=not paused)
+                    self.assertFalse([m for m in self.channel.arrived[sent:] if m.startswith(OPEN)])
+
+    def test_paused_tick_records_the_change(self) -> None:
+        self._single_down(delivered=False)
+        self.engine.set_platform_dispatch(lambda: True)
+        self._use(OFF, B, C, *OTHERS)
+        self.engine.tick_platform_events(evaluate=False)
+        self.assertEqual((self._rules(), self._open_rows()), ([], []))
+
     def test_the_reported_checks_are_not_called_recovered(self) -> None:
         self._common_down(delivered=True)
         self._use(OFF, B, C, D, *OTHERS)
@@ -231,7 +261,34 @@ class BaselineTests(_Disabled):
                     self.assertEqual(self._rules(), [] if count == 2 else ["baseline:all"])
 
 
+    def test_recovery_of_a_delivered_baseline_event(self) -> None:
+        points = self._points(3)
+        self._use(*points, A)
+        self._down(*points, kind="timeout")
+        self._use({**points[0], "enabled": False}, *points[1:], A)
+        self._at(100, *[(t, "ok") for t in points[1:]])
+        self._later(30)
+        self.assertEqual(self._messages(CLOSE), [("全部内网基准点异常：2 个基准点无响应", ["G1", "G2"])])
+
+
 class ComingBackTests(_Disabled):
+    def test_off_and_on_again_right_before_the_app_exits(self) -> None:
+        self._single_down(delivered=False)
+        self.engine.set_platform_dispatch(lambda: True)  # the worker does not get round to it
+        self._use(OFF, B, C, *OTHERS)
+        self._use(*WEB, *OTHERS)
+        events, now = self.engine.platform_events, self.clock.now
+        self.clock.now += 100
+        self.assertIsNone(events.claim_notice())
+        events._latest[MonitorDatabase.target_key(A)] = "dns_fail"
+        self.assertFalse(events._covered(MonitorDatabase.target_key(A)))
+        del events._latest[MonitorDatabase.target_key(A)]
+        self.clock.now = now
+        self._reload(*WEB, *OTHERS)
+        self._fail(False)
+        self._later()
+        self.assertEqual((self.channel.arrived, self._open_rows()), ([], []))
+
     def test_enabled_again_starts_anew(self) -> None:
         for delivered in (False, True):
             with self.subTest(delivered=delivered):
@@ -306,11 +363,38 @@ class ComingBackTests(_Disabled):
             self.engine.set_platform_dispatch(lambda: True)
             for target in (A, B, C):
                 self.engine.process(target, {"status": "unknown", "error_kind": "dns_fail", "check_time": "x"})
+            self.assertFalse(self.engine.platform_events.notice_due())  # that notice would do for them
             self._use(OFF, B, C, *OTHERS)
+            self.assertTrue(self.engine.platform_events.notice_due())
 
         self._while_sending("A", act, arrives=True)
         self._later()
         self.assertEqual(self._names(OPEN), [["A"], ["B", "C"]])
+
+    def test_joined_an_event_whose_notice_named_only_disabled_ones(self) -> None:
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.setUp()
+                self._common_down(delivered=False, targets=(A, B, C))
+                self._use(A, B, C, D, *OTHERS)
+                self._fail(False)
+                self.clock.now += 65
+
+                def act() -> None:
+                    self.engine.process(D, {"status": "unknown", "error_kind": "dns_fail", "check_time": "x"})
+                    self._use(D, *OTHERS)
+                    self.engine.set_platform_dispatch(lambda: True)
+                    self._after = self.engine.platform_events.claim_notice
+                    self.engine.platform_events.claim_notice = lambda **_k: None  # the app ends before the next one
+
+                self._while_sending("A", act, arrives=True)
+                self.engine.platform_events.claim_notice = self._after
+                if restart:
+                    self._reload(D, *OTHERS)
+                self._down(D)
+                self._later()
+                self.assertEqual(self._names(OPEN)[-1:], [["D"]])
+                self.assertEqual(self._open_rows(), [COMMON])
 
     def test_changes_and_notices_at_once(self) -> None:
         self._common_down(delivered=False)

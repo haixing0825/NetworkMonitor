@@ -349,6 +349,7 @@ class AlertEngine:
     def stop_platform_events(self) -> None:
         """The app exits: send nothing more, and store what a restart needs."""
         self.platform_events.stop()
+        self._platform_step(self.platform_events.drop_unmonitored)
         with self._platform_io_lock:
             self._write_platform_state()
             self._store_changed_events(everything=True)
@@ -547,7 +548,9 @@ class AlertEngine:
                 self._state_store.mark_platform_event_notified(row_id)
 
         with self._platform_io_lock:
-            self._store_told()  # before the row says that it was delivered
+            # Before the row says that it was delivered: who was told, and whether it informed anybody.
+            self._store_told()
+            self._store_changed_events()
             if action == "open" and delivered:
                 self._store_platform("记录送达的", event.title, opening_delivered)
             elif action == "close" and outcome is None:
