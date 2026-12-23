@@ -321,6 +321,7 @@ def _checkpoint_source(db: Path) -> None:
     con = sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True, timeout=5.0)
     try:
         con.execute("PRAGMA busy_timeout = 5000")
+        con.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()  # undoes a write that was cut off
         busy = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
     finally:
         con.close()
@@ -1056,7 +1057,8 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
                 if targets[rel] == db_target:
                     if is_no_database(db_target):
                         _set_aside(db_target)
-                    for suffix in ("-wal", "-shm"):
+                    # Left behind, a -journal would be "undone" in the restored database.
+                    for suffix in ("-journal", "-wal", "-shm"):
                         unlink_with_retry(db_target.with_name(db_target.name + suffix))
                 replace_with_retry(temp, targets[rel])
                 fsync_directory(targets[rel].parent)
@@ -1085,8 +1087,9 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
 
 def _fold_wal(db: Path) -> None:
     """Committed rows that are only in the WAL go into the database, so that a restore cut between
-    removing the one and replacing the other loses none of them. A damaged database stays as it is."""
-    if _size(db.with_name(db.name + "-wal")) == 0 or not db.is_file():
+    removing the one and replacing the other loses none of them; a write that was cut off is undone
+    from its -journal for the same reason. A damaged database stays as it is."""
+    if not db.is_file() or not any(_size(db.with_name(db.name + suffix)) for suffix in ("-wal", "-journal")):
         return
     try:
         _checkpoint_source(db)
@@ -1095,13 +1098,13 @@ def _fold_wal(db: Path) -> None:
         if code is None or code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise UpgradeBlocked(f"恢复失败：当前数据库正被占用（{exc}）",
                                  "请确认网哨和其他使用该数据库的程序都已退出，再重新执行恢复。当前数据未做任何修改。") from exc
-        _logger.warning("无法合并数据库的 -wal 文件，按原样处理：%s", exc)
+        _logger.warning("无法合并数据库的 -wal 或 -journal 文件，按原样处理：%s", exc)
 
 
 def _set_aside(db: Path) -> None:
     """A file that is no database cannot be judged, so it is kept under another name."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    for suffix in ("-wal", ""):
+    for suffix in ("-journal", "-wal", ""):
         source = db.with_name(db.name + suffix)
         if _size(source) > 0:
             replace_with_retry(source, db.with_name(f"{db.name}.damaged-{stamp}{suffix}"))

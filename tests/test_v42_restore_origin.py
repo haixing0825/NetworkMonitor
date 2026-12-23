@@ -379,6 +379,27 @@ class ChangedAfterACutRestoreTests(_Origin):
         self.assertEqual(self._restore(self._backups()[0])[0], 0)
         self.assertEqual(self._db_state()[1:], (3, 20))
 
+    def test_rollback_journal_of_a_killed_write_is_not_applied_to_the_restored_database(self) -> None:
+        self._v3_db(200)
+        self._old_config()
+        original = self._db_state()
+        ensure_upgrade_safe(self.root)
+        journal = self.db.with_name("monitor.db-journal")
+        writer = sqlite3.connect(self.db, isolation_level=None)
+        writer.execute("PRAGMA cache_size = 1")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE check_history SET detail = 'x'")
+        main, log = self.db.read_bytes(), journal.read_bytes()  # as a power cut would leave them
+        writer.close()
+        self.db.write_bytes(main)
+        journal.write_bytes(log)
+        self.assertEqual(self._restore()[0], 0)
+        self.assertFalse(journal.exists())
+        con = sqlite3.connect(self.db)
+        self.addCleanup(con.close)
+        self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(self._db_state(), original)
+
     def test_startup_does_not_recommend_to_overwrite_unchecked(self) -> None:
         self._start()
         self._write_row()
