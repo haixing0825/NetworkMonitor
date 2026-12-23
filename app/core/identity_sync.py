@@ -12,6 +12,7 @@ from typing import Any
 
 from app.core.config_backup import _safe_device_dir_name
 from app.core.identity import Plan, moved_keys, reconcile
+from app.core.import_conflicts import mark_shared_addresses
 from app.core.maintenance import parse_windows, window_to_dict
 from app.utils.config import ConfigManager
 from app.utils.database import MonitorDatabase
@@ -74,7 +75,10 @@ def identify_at_start(config: ConfigManager, database: MonitorDatabase, targets:
     """Give ids to targets that have none, and follow what was changed while another version, or
     nobody, looked after the ids. If that cannot be stored now, the next start does it."""
     try:
-        plan = reconcile(targets, database.load_identity(), now_text(), last_seen=database.last_seen)
+        known = database.load_identity()
+        plan = reconcile(targets, known, now_text(), last_seen=database.last_seen)
+        if not known.checks:
+            plan.targets = mark_shared_addresses(plan.targets)
         if plan.is_empty and plan.targets == targets:
             return targets, settings
         if not plan.is_empty:

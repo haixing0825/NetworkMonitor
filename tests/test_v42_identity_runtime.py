@@ -144,8 +144,7 @@ class RenameTests(MaintenanceLive):
         before = self.db.load_identity().aliases
         for method in ("save_targets", "save_settings"):
             real = getattr(self.config, method)
-            with mock.patch.object(self.config, method, side_effect=[OSError("disk"), None]) as broken:
-                broken.side_effect = lambda value, calls=iter((OSError("disk"),)): _once(calls, real, value)
+            with mock.patch.object(self.config, method, side_effect=_fails_once(real)):
                 with self.assertRaises(OSError):
                     self.runtime.save_targets_and_settings([{**self.a, "name": NEW}, self.b], settings)
             self.assertEqual(self._targets(), [self.a, self.b])
@@ -155,10 +154,15 @@ class RenameTests(MaintenanceLive):
                              {(x.check_id, x.triple) for x in before if x.valid_to is None})
 
 
-def _once(errors: Any, real: Any, value: Any) -> Any:
-    for error in errors:
-        raise error
-    return real(value)
+def _fails_once(real: Any) -> Any:
+    errors = [OSError("disk")]
+
+    def save(value: Any) -> Any:
+        if errors:
+            raise errors.pop()
+        return real(value)
+
+    return save
 
 
 class StartTests(MaintenanceLive):

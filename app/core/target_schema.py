@@ -94,8 +94,11 @@ def parse_batch_targets(
     default_check_type: str = "ping",
     default_role: str = "other",
     default_snmp_community: str = "public",
+    same_names: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """Parse multiline batch target input into (created, skipped_duplicates, errors)."""
+    """Parse multiline batch target input into (created, skipped_duplicates, errors).
+
+    ``same_names``: leave it to the caller what to do with names that are there already."""
     created: list[dict[str, Any]] = []
     skipped: list[str] = []
     errors: list[str] = []
@@ -129,7 +132,7 @@ def parse_batch_targets(
             if not entry_name or not entry_addr:
                 errors.append(f"第 {line_no} 行：名称或地址为空")
                 continue
-            if entry_name in seen:
+            if entry_name in seen and not same_names:
                 skipped.append(entry_name)
                 continue
             created.append(

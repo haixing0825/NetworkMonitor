@@ -90,8 +90,11 @@ def export_asset_ledger_csv(
     *,
     snapshot: dict[str, Any] | None = None,
     today: date | None = None,
+    assets: list[dict[str, Any]] | None = None,
 ) -> int:
-    """Export all managed targets and their asset ledger metadata to UTF-8 BOM CSV."""
+    """Export all managed targets and their asset ledger metadata to UTF-8 BOM CSV.
+
+    ``assets``: every device there is or was; those that were replaced come last."""
     ref = today or date.today()
     status_by_key: dict[str, str] = {}
     if isinstance(snapshot, dict):
@@ -117,6 +120,10 @@ def export_asset_ledger_csv(
                 "维保到期日",
                 "维保剩余天数",
                 "运维备注",
+                "设备标识",
+                "检查项标识",
+                "更换时间",
+                "更换为（设备标识）",
             ]
         )
         for target in targets:
@@ -142,6 +149,15 @@ def export_asset_ledger_csv(
                     str(target.get("warranty_until") or ""),
                     days_text,
                     str(target.get("notes") or "").replace("\r\n", " ").replace("\n", " "),
+                    str(target.get("asset_id") or ""),
+                    str(target.get("check_id") or ""),
+                    "",
+                    "",
                 ]
             ))
+        for asset in assets or []:
+            if asset["replaced_by"]:
+                writer.writerow(safe_row([
+                    asset["name"], "", asset["address"], "", "", "已更换", "", asset["asset_tag"], asset["location"], asset["owner"],
+                    asset["warranty_until"], "", "", asset["asset_id"], "", asset["retired_at"], asset["replaced_by"]]))
     return len(targets)

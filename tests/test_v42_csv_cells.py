@@ -29,9 +29,12 @@ class CsvCellTests(unittest.TestCase):
     def test_asset_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "assets.csv"
-            export_asset_ledger_csv(path, [{"name": "=1+1", "address": "10.0.0.1", "check_type": "ping", "notes": "@x"}])
-            row = list(csv.reader(io.StringIO(path.read_text("utf-8-sig"))))[1]
-        self.assertEqual((row[0], row[-1]), ("'=1+1", "'@x"))
+            export_asset_ledger_csv(path, [{"name": "=1+1", "address": "10.0.0.1", "check_type": "ping", "notes": "@x"}], assets=[
+                {"asset_id": "a", "replaced_by": "b", "retired_at": "2026-12-23 10:00:00", "name": "=2", "address": "10.0.0.1",
+                 "asset_tag": "@3", "location": "", "owner": "-x", "warranty_until": ""}])
+            row, old = csv.DictReader(io.StringIO(path.read_text("utf-8-sig")))
+        self.assertEqual((row["名称"], row["运维备注"]), ("'=1+1", "'@x"))
+        self.assertEqual((old["名称"], old["资产编号"], old["负责人"]), ("'=2", "'@3", "'-x"))
 
 
 if __name__ == "__main__":
