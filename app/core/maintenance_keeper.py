@@ -77,6 +77,8 @@ class MaintenanceKeeper:
         self._unsaved_follow_ups: set[str] = set()  # the current state of these keys is not stored
         self._retry_at: datetime | None = None
         self._configured = False
+        self._quiet: tuple[datetime, datetime, frozenset[str]] | None = None  # from, to: ``quiet_keys``
+        self._quiet_before: frozenset[str] = frozenset()
         try:
             running, follow_ups = store.load_running_maintenance(), store.load_maintenance_follow_ups()
         except Exception:
@@ -92,6 +94,7 @@ class MaintenanceKeeper:
             self._calendar = Calendar(windows)
             self._grace_seconds = max(0, int(grace_seconds))
             self._changed = self._configured = True
+            self._quiet = None
 
     def rebase(self) -> None:
         """Checks stood still for a while: the grace periods begin anew with the next tick."""
@@ -118,6 +121,29 @@ class MaintenanceKeeper:
                 return None
             return Phase("grace" if now < follow_up.due else "due", follow_up.due, follow_up.ended)
 
+    def quiet_keys(self) -> frozenset[str]:
+        """The targets in maintenance or in its grace period; the same object while nothing changes."""
+        now = self._now()
+        with self._lock:
+            if not self._configured:
+                return frozenset()
+            if self._quiet is not None and self._quiet[0] <= now < self._quiet[1]:
+                return self._quiet[2]
+            if not self._changed and self._looked is not None and self._looked <= now < self._look_next:
+                until, keys = self._look_next, set(self._running)
+            else:  # the next tick is still to come; whatever was running is over at most since now
+                until = min(self._calendar.next_change(now) or now + _LOOK_AT_LEAST, now + _LOOK_AT_LEAST)
+                keys = {key for key, target in self._targets.items()
+                        if key in self._running or self._calendar.hit(target, now) is not None}
+            for key, follow_up in self._follow_ups.items():
+                if now < follow_up.due and CONSUMERS[0] in follow_up.waiting:
+                    keys.add(key)
+                    until = min(until, follow_up.due)
+            if keys != self._quiet_before:
+                self._quiet_before = frozenset(keys)
+            self._quiet = now, until, self._quiet_before
+            return self._quiet_before
+
     def settle(self, key: str, consumer: str | None = None) -> None:
         """The follow-up was told to one consumer, or (None) the target works again."""
         with self._lock:
@@ -126,6 +152,7 @@ class MaintenanceKeeper:
                 return
             stored = CONSUMERS[0] in follow_up.waiting
             follow_up.waiting -= {consumer} if consumer else set(CONSUMERS)
+            self._quiet = None
             if stored and CONSUMERS[0] not in follow_up.waiting:
                 self._unsaved_follow_ups.add(key)
             if not follow_up.waiting:
@@ -177,6 +204,7 @@ class MaintenanceKeeper:
     def _postpone(self, now: datetime, *, all_of_them: bool) -> None:
         """After a standstill every grace period begins anew. After the clock was set back, none
         may last longer than a whole one."""
+        self._quiet = None
         for key, follow_up in self._follow_ups.items():
             due = now + self._grace(key)
             if all_of_them or follow_up.due > due:
@@ -186,6 +214,7 @@ class MaintenanceKeeper:
 
     def _look(self, now: datetime) -> set[str]:
         """Compare the windows with what is running; returns the targets whose maintenance ended."""
+        self._quiet = None
         ended: set[str] = set()
         for key in [key for key in (*self._running, *self._follow_ups) if key not in self._targets]:
             self._end(key, now)

@@ -170,6 +170,11 @@ class AlertEngine:
         maintenance: MaintenanceKeeper | None = None,
     ) -> None:
         self.maintenance = maintenance
+        # Checks and whether they are baselines (then their name), and which of them are in maintenance:
+        # what the platform events were told last.
+        self._quiet_lock = threading.Lock()
+        self._monitored: dict[str, str | None] = {}
+        self._quiet: frozenset[str] = frozenset()
         self.recheck: Callable[[list[str]], None] = lambda keys: None  # set by the scheduler
         self.platform_events = PlatformEventEngine(
             settings, clock=platform_clock, stamp=lambda: datetime.now().isoformat(timespec="seconds"))
@@ -223,14 +228,29 @@ class AlertEngine:
             before = self._targets_by_name
             self._targets_by_name = {str(t.get("name", "")): t.copy() for t in targets if t.get("name")}
             self._forget_unmonitored(before, {MonitorDatabase.target_key(t) for t in enabled})
-        self.platform_events.set_enabled_checks(MonitorDatabase.target_key(t) for t in enabled)
-        self.platform_events.set_baselines({
-            MonitorDatabase.target_key(t): str(t["name"]) for t in enabled if as_bool(t.get("baseline"), default=False)
-        })
+        with self._quiet_lock:
+            self._monitored = {MonitorDatabase.target_key(t): str(t["name"]) if as_bool(t.get("baseline"), default=False)
+                               else None for t in enabled}
+            self._declare_checks(self.maintenance.quiet_keys() if self.maintenance is not None else frozenset())
         # Nothing is sent any more about what is gone; the records follow. The caller may hold a
         # lock, so the platform worker writes them if there is one.
         dispatch = self._platform_dispatch
         if self.platform_events.has_unmonitored() and not (dispatch is not None and dispatch()):
+            self._platform_step(self.platform_events.drop_unmonitored)
+
+    def _declare_checks(self, quiet: frozenset[str]) -> None:
+        self._quiet = quiet
+        self.platform_events.set_enabled_checks(self._monitored, quiet)
+        self.platform_events.set_baselines(
+            {key: name for key, name in self._monitored.items() if name is not None and key not in quiet})
+
+    def _follow_maintenance(self) -> None:
+        """Platform events are about the checks that are not in maintenance (now)."""
+        if self.maintenance is None or self.maintenance.quiet_keys() is self._quiet:
+            return
+        with self._quiet_lock:
+            self._declare_checks(self.maintenance.quiet_keys())
+        if self.platform_events.has_unmonitored():
             self._platform_step(self.platform_events.drop_unmonitored)
 
     def _forget_unmonitored(self, before: dict[str, dict[str, Any]], enabled: set[str]) -> None:
@@ -323,6 +343,7 @@ class AlertEngine:
         With ``evaluate`` off (monitoring paused) nothing is judged, since the last results
         say nothing about now; only what was already found is still delivered.
         """
+        self._follow_maintenance()
         if not evaluate:
             self.platform_events.restart_wait()
         with self._platform_io_lock:
@@ -401,6 +422,7 @@ class AlertEngine:
         """
         failures = 0
         while failures < _PLATFORM_FAILURES_PER_ROUND:
+            self._follow_maintenance()
             notice = self.platform_events.claim_notice(fresh_only=retries == 0)
             if notice is None:
                 self._platform_channel_failing = False
@@ -615,7 +637,11 @@ class AlertEngine:
         """
         if ticket is None and epoch is not None:
             ticket = self.gate.issue(target, epoch=epoch)
-        self._platform_step(lambda: self.platform_events.observe(target, result, ticket=ticket))
+        self._follow_maintenance()
+        if self._key(target) not in self._quiet:
+            self._platform_step(lambda: self.platform_events.observe(target, result, ticket=ticket))
+        elif result.get("status") == "up":
+            self.platform_events.saw_working(self._key(target))
         try:
             return self._process_device(target, result, ticket)
         finally:
