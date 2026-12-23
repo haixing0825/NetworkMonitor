@@ -139,7 +139,7 @@ describe("the device of a target", () => {
     answer(() => ({}));
     mount(ReplaceHardwareDialog, { props: { open: true, target: T({ name: "SW1", asset_checks: [web] }) }, attachTo: document.body });
     await flushPromises();
-    expect(document.body.textContent).toContain("「SW1 网页」 一起更换");
+    expect(document.body.textContent).toContain("「SW1 网页」一起更换");
     await press("登记更换");
     expect(calls[0]).toMatchObject({ method: "POST", url: "/api/local/targets/SW1/replace-hardware", body: { asset_tag: "", warranty_until: "" } });
   });

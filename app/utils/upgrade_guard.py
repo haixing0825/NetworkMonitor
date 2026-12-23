@@ -15,10 +15,12 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from app.utils.config import CONFIG_VERSION, CONFIG_VERSION_HINT
 from app.utils.database import SCHEMA_VERSION
 from app.utils.fs_retry import fsync_directory, fsync_file, replace_with_retry, unlink_with_retry
+from app.utils.rollback_export import export_since
 from app.utils.upgrade_identity import (
     BackupUnreadable,
     Origin,
@@ -1059,6 +1061,17 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
             before = {rel: fingerprint(target) for rel, target in targets.items()}
             # A retry goes on with the name of the first try: the parts of a database stay together.
             aside = unfinished.info.get("aside") if unfinished is not None and unfinished.info else None
+            tried = unfinished.info if unfinished is not None and unfinished.info else {}
+            if tried.get("manifest_sha256") == record["manifest_sha256"]:
+                record.update({key: tried[key] for key in ("export", "export_failed") if tried.get(key)})
+            if db_target is not None and not set_aside and not record.get("export"):
+                try:
+                    folder = export_since(root, files["monitor.db"])
+                    if folder is not None:
+                        record["export"] = folder.name
+                except Exception:  # whatever it was: nothing may be lost that is not saved elsewhere
+                    _logger.exception("无法导出升级后的记录，将另存原来的数据库")
+                    record["export_failed"] = set_aside = True
             if set_aside and (aside is None or db_target.exists()):
                 aside = f"{ASIDE_PREFIX}{datetime.now():%Y%m%d-%H%M%S}"
             if aside is not None:
@@ -1393,6 +1406,19 @@ def report_restore(message: str, *, error: bool) -> None:
         show_message(RESTORE_TITLE, message, error=error)
 
 
+def _record_of(root: Path) -> dict[str, Any]:
+    try:
+        return read_state(record_path(root)) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _exported(root: Path) -> str:
+    folder = Path(root) / "data" / str(_record_of(root).get("export") or "")
+    return (f"\n升级之后的记录在旧版本中看不到，已导出到 {folder}（CSV 文件，其中的“说明.txt”写明了时段）。"
+            if _record_of(root).get("export") and folder.is_dir() else "")
+
+
 def run_restore_command(root: Path, directory: str | None) -> int:
     """CLI body of ``--restore-pre-upgrade``; the caller already holds the single-instance guard."""
     root = Path(root)
@@ -1439,6 +1465,7 @@ def run_restore_command(root: Path, directory: str | None) -> int:
         return 0
     report_restore(f"已恢复到升级前的数据（{backup}）。\n"
                    f"请安装 v{previous} 后再启动；若直接启动当前版本，会重新执行升级。"
-                   + (f"\n恢复前的数据库无法完整读取，已另存为 {kept}（如有同名的 -wal、-journal 文件，请与它放在一起）；"
+                   + _exported(root)
+                   + (f"\n恢复前的数据库{'未能导出' if _record_of(root).get('export_failed') else '无法完整读取'}，已另存为 {kept}（如有同名的 -wal、-journal 文件，请与它放在一起）；"
                       "确认不需要其中的数据后可以删除。" if kept is not None else ""), error=False)
     return 0

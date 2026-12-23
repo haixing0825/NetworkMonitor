@@ -15,7 +15,7 @@ const busy = ref(false);
 watch(open, (isOpen) => { if (isOpen) { assetTag.value = ""; warranty.value = ""; } });
 
 const others = computed(() => (props.target?.asset_checks ?? []).map((c) => `「${c.name}」`).join("、"));
-const description = computed(() => `「${props.target?.name}」换成了另一台设备，名称和地址不变。新设备从现在开始累计历史；原设备的历史保留在数据库中，并留在资产台账里。${others.value ? `同一台设备的 ${others.value} 一起更换。` : ""}`);
+const description = computed(() => `「${props.target?.name}」换成了另一台设备，名称和地址不变。新设备从现在开始累计历史；原设备的历史保留在数据库中，并留在资产台账里。${others.value ? `同一台设备的${others.value}一起更换。` : ""}`);
 
 async function submit(): Promise<void> {
   if (!props.target) return;

@@ -267,7 +267,7 @@ function rowClass(row: TargetRow): Record<string, boolean> {
             <tr v-for="row in rows" :key="row.key" :class="rowClass(row)" tabindex="0"
                 @click="openDetail(row)" @keydown.enter="openDetail(row)" @contextmenu="onContextMenu(row, $event)">
               <td><span :title="unknownLabel(row) ? unknownHint(row) || undefined : undefined"><NmStatusBadge :status="uiStatus(row)" :label="unknownLabel(row)" /></span><span v-if="row.muted" class="mute-mark" :title="maintenanceText(row.maintenance) || undefined">维护中</span></td>
-              <td><span class="cell-ellipsis name" :title="row.name">{{ row.name }}</span><span v-if="!readonly && row.unclaimed?.length" class="claim-tag" title="可能与已有设备重复，等待确认">待认领</span></td>
+              <td><div class="name-cell"><span class="cell-ellipsis name" :title="row.name">{{ row.name }}</span><span v-if="!readonly && row.unclaimed?.length" class="claim-tag" title="可能与已有设备重复，等待确认">待认领</span></div></td>
               <td><span class="cell-ellipsis num" :title="row.address">{{ row.address }}</span></td>
               <td class="col-proto"><span class="proto-chip">{{ CHECK_TYPE_LABELS[row.check_type] ?? row.check_type }}</span></td>
               <td class="col-group"><span class="cell-ellipsis secondary" :title="groupLabel(row)">{{ groupLabel(row) || "-" }}</span></td>
@@ -307,7 +307,8 @@ function rowClass(row: TargetRow): Record<string, boolean> {
 .mute-mark { margin-left: 6px; font-size: 12px; color: var(--ink-secondary); border: 1px solid var(--line-strong); border-radius: 4px; padding: 0 4px; }
 tr.muted { opacity: 0.85; }
 .empty-actions { display: flex; justify-content: center; gap: 8px; }
-.claim-tag { margin-left: 6px; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--line-strong); font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap; }
+.name-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.claim-tag { flex: none; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--line-strong); font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap; }
 .no-match td { text-align: center; color: var(--ink-secondary); cursor: default; }
 .nm-table td.col-actions { padding: 0 8px; overflow: visible; text-overflow: clip; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
