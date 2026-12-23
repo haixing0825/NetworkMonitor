@@ -13,6 +13,7 @@ import sqlite3
 import tempfile
 import unittest
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -293,6 +294,34 @@ class ChangedAfterACutRestoreTests(_Origin):
         (kept,) = [p for p in self.db.parent.glob("monitor.db.damaged-*") if not p.name.endswith("-wal")]
         with contextlib.closing(sqlite3.connect(kept)) as con:
             self.assertEqual(con.execute("SELECT COUNT(*) FROM check_history").fetchone()[0], 21)
+
+    def test_a_cut_while_setting_aside_keeps_the_parts_together(self) -> None:
+        full = sqlite3.OperationalError("database or disk is full")
+        full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        real = os.replace
+        self._upgrade()
+        self._leave_a_wal()
+
+        def replace(src, dst):
+            if str(src).endswith("monitor.db-wal"):
+                raise PermissionError(13, "sharing violation")
+            return real(src, dst)
+
+        with mock.patch("app.utils.upgrade_guard._checkpoint_source", side_effect=full):
+            with mock.patch("app.utils.fs_retry.os.replace", side_effect=replace), \
+                    mock.patch("app.utils.fs_retry.time.sleep"):
+                self.assertEqual(self._restore()[0], 3)
+            self.assertFalse(self.db.exists())
+            with mock.patch("app.utils.upgrade_guard.datetime") as later:
+                later.now.return_value = datetime(2030, 1, 1)
+                self._fail_replace(1)  # and once more, before anything else was moved
+                code, text = self._restore()
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self._db_state()[1:], (3, 20))
+        (kept,) = [p for p in self.db.parent.glob("monitor.db.damaged-*") if not p.name.endswith("-wal")]
+        with contextlib.closing(sqlite3.connect(kept)) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM check_history").fetchone()[0], 21)
+        self.assertIn(str(kept), text)  # the user is told where the later rows are
 
     def test_every_part_is_named_even_if_one_cannot_be_read(self) -> None:
         self._start()

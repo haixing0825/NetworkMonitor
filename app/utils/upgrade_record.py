@@ -28,6 +28,7 @@ from app.utils.fs_retry import fsync_directory, read_text_with_retry, replace_wi
 RECORD_NAME = "upgrade-last.json"
 MARKER_NAME = "restore-in-progress.json"
 BACKUP_PREFIX = "pre-upgrade-"
+ASIDE_PREFIX = "monitor.db.damaged-"
 COMPLETED = "completed"
 RESTORING = "restoring"
 RESTORED = "restored"
@@ -141,6 +142,9 @@ def _valid(record: dict[str, Any]) -> dict[str, Any]:
             identity = record.get("database_identity", "")
             _require(is_identity(identity) if has_database else identity is None, "database_identity")
         return record
+    aside = record.get("aside")
+    _require(aside is None or (isinstance(aside, str) and aside.startswith(ASIDE_PREFIX) and Path(aside).name == aside),
+             "aside")
     if fmt < 2:
         _require(isinstance(record.get("manifest_sha256"), (str, type(None))), "manifest_sha256")
         return record

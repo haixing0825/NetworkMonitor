@@ -41,6 +41,7 @@ from app.utils.upgrade_identity import (
     recorded_identity,
 )
 from app.utils.upgrade_record import (
+    ASIDE_PREFIX,
     BACKUP_PREFIX,
     COMPLETED,
     COMPONENT_CONFIG,
@@ -1013,7 +1014,7 @@ def _check_scope(root: Path, backup_dir: Path, files: dict[str, Path]) -> None:
         raise _restore_blocked("清单声明的备份范围与其中的文件不一致")
 
 
-def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = None) -> None:
+def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = None) -> Path | None:
     """Put a verified pre-upgrade backup back in place of the current config and database.
 
     The caller must hold the single-instance guard. Everything is verified and staged
@@ -1021,6 +1022,7 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
     A config-only backup (``"components": ["config"]``) restores the config files and
     leaves the live database as it is. ``manifest_sha`` is the manifest the caller chose the
     backup by. A cut at any point after the marker was written is found at the next start.
+    Returns what the database that was replaced is kept as, if it could not be read completely.
     """
     root = Path(root)
     backup_dir = Path(backup_dir)
@@ -1055,6 +1057,12 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
             db_target = targets.get("monitor.db")  # in data/, unlike config/*.json
             set_aside = db_target is not None and (not _fold_wal(db_target) or is_no_database(db_target))
             before = {rel: fingerprint(target) for rel, target in targets.items()}
+            # A retry goes on with the name of the first try: the parts of a database stay together.
+            aside = unfinished.info.get("aside") if unfinished is not None and unfinished.info else None
+            if set_aside and (aside is None or db_target.exists()):
+                aside = f"{ASIDE_PREFIX}{datetime.now():%Y%m%d-%H%M%S}"
+            if aside is not None:
+                record["aside"] = aside
             write_state(restore_marker_path(root), {**record, "state": RESTORING, "before": before})
             # From here to the "restored" record a cut leaves a mix: startup refuses it until
             # the restore has been run again.
@@ -1062,7 +1070,7 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
             for rel, temp in staged.items():
                 if targets[rel] == db_target:
                     if set_aside:
-                        _set_aside(db_target)
+                        _set_aside(db_target, aside)
                     # Left behind, a -journal would be "undone" in the restored database.
                     for suffix in ("-journal", "-wal", "-shm"):
                         unlink_with_retry(db_target.with_name(db_target.name + suffix))
@@ -1089,6 +1097,8 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
             f"数据已恢复，但无法删除升级记录 {upgrade_journal_path(root)}：{exc}",
             "请手动删除该文件后再启动网哨。",
         ) from exc
+    kept = root / "data" / aside if aside is not None else None
+    return kept if kept is not None and kept.is_file() else None
 
 
 def _fold_wal(db: Path) -> bool:
@@ -1112,14 +1122,13 @@ def _fold_wal(db: Path) -> bool:
     return True
 
 
-def _set_aside(db: Path) -> None:
+def _set_aside(db: Path, name: str) -> None:
     """Keep a database that cannot be read, or not completely, under another name."""
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     for suffix in ("", "-wal", "-journal"):  # the database first: what is left then belongs to it
         source = db.with_name(db.name + suffix)
         if _size(source) > 0:
-            replace_with_retry(source, db.with_name(f"{db.name}.damaged-{stamp}{suffix}"))
-    _logger.warning("原来的 %s 无法完整读取，已另存为 %s.damaged-%s", db, db.name, stamp)
+            replace_with_retry(source, db.with_name(name + suffix))
+    _logger.warning("原来的 %s 无法完整读取，已另存为 %s", db, name)
 
 
 def _restore_record(root: Path, backup_dir: Path) -> dict:
@@ -1397,7 +1406,7 @@ def run_restore_command(root: Path, directory: str | None) -> int:
             report_restore(f"未找到升级前备份（{root}/data/backups）。", error=True)
             return 1
         try:
-            restore_backup(root, backup, manifest_sha=manifest_sha)
+            kept = restore_backup(root, backup, manifest_sha=manifest_sha)
         except UpgradeBlocked as exc:
             if not exc.reason.startswith(_VERIFY_FAILED) or (directory and _unfinished_restore(root) is None):
                 raise
@@ -1429,5 +1438,7 @@ def run_restore_command(root: Path, directory: str | None) -> int:
         report_restore(message, error=False)
         return 0
     report_restore(f"已恢复到升级前的数据（{backup}）。\n"
-                   f"请安装 v{previous} 后再启动；若直接启动当前版本，会重新执行升级。", error=False)
+                   f"请安装 v{previous} 后再启动；若直接启动当前版本，会重新执行升级。"
+                   + (f"\n恢复前的数据库无法完整读取，已另存为 {kept}（如有同名的 -wal、-journal 文件，请与它放在一起）；"
+                      "确认不需要其中的数据后可以删除。" if kept is not None else ""), error=False)
     return 0
