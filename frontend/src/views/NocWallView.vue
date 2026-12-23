@@ -7,9 +7,10 @@ import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import { unknownHint, unknownText } from "../utils/kinds";
 import { compareRows, faultReason, formatCheckTime, formatClock, formatLatency, uiStatus } from "../utils/status";
+import { upShare } from "../utils/availability";
 import { maintenanceText } from "../utils/maintenance";
 
-interface Trend { key: string; name: string; up: number; total: number }
+interface Trend { key: string; name: string; up: number; down?: number; total: number }
 interface Bucket { key: string; hour_start: string; up: number; down: number; total: number }
 
 const props = withDefaults(defineProps<{ readonlyMode?: boolean; pageSeconds?: number }>(), {
@@ -65,8 +66,8 @@ const overview = computed(() => (store.snapshot?.overview ?? {}) as { trends?: T
 const hours = computed(() => overview.value.hourly_history?.hours ?? []);
 const heatRows = computed(() =>
   (overview.value.trends ?? [])
-    .filter((t) => t.total > 0)
-    .sort((a, b) => a.up / a.total - b.up / b.total)
+    .filter((t) => upShare(t) !== null)
+    .sort((a, b) => upShare(a)! - upShare(b)!)
     .slice(0, 6),
 );
 const bucketMap = computed(() => new Map((overview.value.hourly_history?.buckets ?? []).map((b) => [`${b.key}@${b.hour_start}`, b])));

@@ -156,6 +156,7 @@ describe("DataReportsView", () => {
     expect(hrefs).toEqual([
       "/api/local/data/ops-report.html?days=7",
       "/api/local/data/export-history.csv",
+      "/api/local/data/export-availability.csv?days=7",
       "/api/local/data/export-today-inspection.csv",
       "/api/local/data/export-assets.csv",
       "/api/local/data/config-bundle.zip",

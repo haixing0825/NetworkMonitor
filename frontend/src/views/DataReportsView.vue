@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 import { api, encodeKey } from "../api/client";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
+import { percentText, SHARE_LABELS, type Shares } from "../utils/availability";
 import NmButton from "../components/ui/NmButton.vue";
 import NmDialog from "../components/ui/NmDialog.vue";
 import NmSegmented from "../components/ui/NmSegmented.vue";
@@ -10,7 +11,7 @@ import NmSettingsGroup from "../components/ui/NmSettingsGroup.vue";
 import NmSettingsRow from "../components/ui/NmSettingsRow.vue";
 
 interface Incident { incident_key: string; target_key: string; name: string; address: string; check_type: string; started_at: string; recovered_at: string | null; duration_minutes: number | null; error_msg: string; resolution: string }
-interface ReportData { generated_at: string; days: number; total_targets: number; overall_availability: number | null; total_incidents: number; incidents: Incident[] }
+interface ReportData { generated_at: string; days: number; total_targets: number; overall_availability: number | null; overall?: Shares; total_incidents: number; incidents: Incident[] }
 
 const store = useMonitorStore();
 const days = ref("7");
@@ -67,6 +68,7 @@ async function saveReview(): Promise<void> {
 const downloads = computed(() => [
   { title: "运维月报（HTML，可打印）", desc: `近 ${days.value} 天可用率、故障明细与复盘结论。`, href: api.url("/data/ops-report.html", { days: days.value }) },
   { title: "检测历史 CSV", desc: "全部目标的历史检测记录（UTF-8 BOM，Excel 可直接打开）。", href: api.url("/data/export-history.csv") },
+  { title: "可用率 CSV", desc: `近 ${days.value} 天各设备的可用率、覆盖率、未知与维护占比。`, href: api.url("/data/export-availability.csv", { days: days.value }) },
   { title: "今日网页巡检 CSV", desc: "今天的网页巡检结果与失败原因。", href: api.url("/data/export-today-inspection.csv") },
   { title: "资产台账 CSV", desc: "设备名称、地址、位置、负责人、资产编号与维保日期。", href: api.url("/data/export-assets.csv") },
 ]);
@@ -126,7 +128,9 @@ async function restore(): Promise<void> {
       <div class="block-head">
         <h2>故障归档与复盘</h2>
         <div v-if="report" class="kpis">
-          <span>整体可用率 <b class="num">{{ report.overall_availability == null ? "—" : `${report.overall_availability}%` }}</b></span>
+          <span v-for="[name, label, hint] in SHARE_LABELS" :key="name" :title="`${hint}；各设备的平均值`" :data-share="name">
+            {{ name === "availability" ? "整体可用率" : label }} <b class="num">{{ percentText(name === "availability" ? report.overall_availability : report.overall?.[name]) }}</b>
+          </span>
           <span>故障 <b class="num">{{ report.total_incidents }}</b> 次</span>
           <span v-if="ongoing">其中 <b class="num bad">{{ ongoing }}</b> 次仍未恢复</span>
         </div>

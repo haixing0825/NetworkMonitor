@@ -6,6 +6,7 @@ import { useMonitorStore } from "../../stores/monitor";
 import type { TargetRow } from "../../types/monitor";
 import { extractHost } from "../../utils/host";
 import { CHECK_TYPE_LABELS, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../../utils/status";
+import { percentText, SHARE_LABELS, type Shares } from "../../utils/availability";
 import { maintenanceText, muteResult } from "../../utils/maintenance";
 import MetricTrendChart, { type TrendPoint } from "../charts/MetricTrendChart.vue";
 import NmButton from "../ui/NmButton.vue";
@@ -23,7 +24,7 @@ interface SnmpLive {
   fan_status?: string | null; psu_status?: string | null; hardware_issues?: string[]; interfaces?: SnmpInterface[];
 }
 interface Detail {
-  summary: { total: number; up: number; down: number; availability: number | null; avg_latency: number | null };
+  summary: { total: number; up: number; down: number; avg_latency: number | null } & Shares;
   history: HistoryPoint[];
   transitions: { time: string; from_status: string; to_status: string; duration: string; error_msg: string }[];
   critical_ports: string[];
@@ -246,7 +247,9 @@ defineExpose({ startDiag: (kind: "ping" | "traceroute") => terminal.value?.start
           <div><span class="muted-text">响应延迟</span><strong class="num">{{ formatLatency(row.latency) }}</strong></div>
           <div><span class="muted-text">最近检测</span><strong class="num">{{ formatCheckTime(row.check_time) }}</strong></div>
           <template v-if="detail">
-            <div><span class="muted-text">{{ hours }}h 可用率</span><strong class="num">{{ detail.summary.availability ?? "-" }}{{ detail.summary.availability !== null ? "%" : "" }}</strong></div>
+            <div v-for="[name, label, hint] in SHARE_LABELS" :key="name" :title="hint" :data-share="name">
+              <span class="muted-text">{{ hours }}h {{ label }}</span><strong class="num">{{ percentText(detail.summary[name]) }}</strong>
+            </div>
             <div><span class="muted-text">{{ hours }}h 平均延迟</span><strong class="num">{{ formatLatency(detail.summary.avg_latency) }}</strong></div>
             <div><span class="muted-text">{{ hours }}h 故障采样</span><strong class="num">{{ detail.summary.down }}/{{ detail.summary.total }}</strong></div>
           </template>

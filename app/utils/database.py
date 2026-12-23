@@ -1004,10 +1004,11 @@ class MonitorDatabase:
                 key,
                 {
                     "key": key, "name": row[0], "address": row[1], "check_type": row[2],
-                    "up": 0, "total": 0, "latency_sum": 0.0, "latency_count": 0, "last_check_time": "",
+                    "up": 0, "down": 0, "total": 0, "latency_sum": 0.0, "latency_count": 0, "last_check_time": "",
                 },
             )
             aggregate["up"] += up_count
+            aggregate["down"] += down_count
             aggregate["total"] += total_count
             if latency_sum is not None:
                 aggregate["latency_sum"] += float(latency_sum)
@@ -1016,7 +1017,8 @@ class MonitorDatabase:
         trends = [
             {
                 "key": value["key"], "name": value["name"], "address": value["address"],
-                "check_type": value["check_type"], "up": value["up"], "total": value["total"],
+                "check_type": value["check_type"], "up": value["up"], "down": value["down"],
+                "total": value["total"],
                 "avg_latency": (
                     value["latency_sum"] / value["latency_count"] if value["latency_count"] else None
                 ),

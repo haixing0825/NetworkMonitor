@@ -6,10 +6,11 @@ import { useInspection } from "../composables/inspection";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import { faultReason, formatCheckTime, formatLatency, uiStatus } from "../utils/status";
+import { upShare } from "../utils/availability";
 import LanPlatformEvents from "../components/health/LanPlatformEvents.vue";
 import NmButton from "../components/ui/NmButton.vue";
 
-interface Trend { key: string; name: string; address: string; check_type: string; up: number; total: number; avg_latency: number | null; last_check_time: string }
+interface Trend { key: string; name: string; address: string; check_type: string; up: number; down?: number; total: number; avg_latency: number | null; last_check_time: string }
 interface Bucket { key: string; hour_start: string; up: number; down: number; other: number; total: number }
 interface WarrantyWarning { name: string; address: string; location: string; owner?: string; days_left: number; label: string }
 
@@ -32,8 +33,9 @@ function suppressedUnder(name: string): number {
 
 const availability24h = computed(() => {
   const up = trends.value.reduce((n, t) => n + t.up, 0);
-  const total = trends.value.reduce((n, t) => n + t.total, 0);
-  return total ? `${((up / total) * 100).toFixed(1)}%` : "-";
+  const down = trends.value.reduce((n, t) => n + (t.down ?? t.total - t.up), 0);
+  const share = upShare({ up, down, total: up + down });
+  return share === null ? "-" : `${(share * 100).toFixed(1)}%`;
 });
 
 // 24 hourly cells per target from the SQLite aggregate (no extra probes).
@@ -57,12 +59,12 @@ function cellTitle(key: string, hour: string): string {
 
 const stability = computed(() => {
   const list = trends.value
-    .filter((t) => t.total > 0)
-    .map((t) => ({ ...t, rate: (t.up / t.total) * 100, group: String(byKey.value.get(t.key)?.group ?? "") }))
+    .filter((t) => upShare(t) !== null)
+    .map((t) => ({ ...t, rate: upShare(t)! * 100, group: String(byKey.value.get(t.key)?.group ?? "") }))
     .sort((a, b) => a.rate - b.rate || (b.avg_latency ?? 0) - (a.avg_latency ?? 0));
   return showAllStability.value ? list : list.slice(0, 12);
 });
-const stabilityTotal = computed(() => trends.value.filter((t) => t.total > 0).length);
+const stabilityTotal = computed(() => trends.value.filter((t) => upShare(t) !== null).length);
 
 function focus(key: string): void {
   void router?.push({ path: "/targets", query: { focus: key } });
@@ -92,7 +94,7 @@ function focusRow(row: TargetRow): void {
         <div class="label">当前故障（未抑制）</div>
         <div class="val num" :class="{ danger: rootFaults.length }">{{ rootFaults.length }}</div>
       </div>
-      <div class="kpi-tile"><div class="label">24 小时综合可用率</div><div class="val num">{{ availability24h }}</div></div>
+      <div class="kpi-tile" title="按检测次数统计，不含无法判断的结果"><div class="label">24 小时综合可用率</div><div class="val num">{{ availability24h }}</div></div>
       <div class="kpi-tile">
         <div class="label">今日网页巡检</div>
         <div class="val num insp">
