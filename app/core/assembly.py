@@ -79,6 +79,7 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
 
     monitor = MonitorEngine(
         targets, database, alert_engine, event_queue, logger, config_backup_callback=run_scheduled_config_backup,
+        maintenance=maintenance,
     )
     runtime = MonitorRuntime(
         config=config, database=database, monitor=monitor, alert_engine=alert_engine, notifier=notifier,

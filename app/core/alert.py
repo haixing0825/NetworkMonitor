@@ -170,6 +170,7 @@ class AlertEngine:
         maintenance: MaintenanceKeeper | None = None,
     ) -> None:
         self.maintenance = maintenance
+        self.recheck: Callable[[list[str]], None] = lambda keys: None  # set by the scheduler
         self.platform_events = PlatformEventEngine(
             settings, clock=platform_clock, stamp=lambda: datetime.now().isoformat(timespec="seconds"))
         self._platform_dispatch: Callable[[], bool] | None = None
@@ -633,8 +634,13 @@ class AlertEngine:
                     return None
                 if ticket is not None:
                     target = self._with_current_switches(target)
+                before = self._latest_status_by_name.get(str(target.get("name", "")))
                 action, content = self._judge_device(target, result, baseline_down)
+                below = self._down_below(str(target.get("name", ""))) \
+                    if result.get("status") == "up" and before not in (None, "up") else []
             self._persist_unsaved_locked()  # not while the gate is held
+        if below:  # their failures may have been this one's
+            self.recheck(below)
 
         if action == "ancestor":
             self.logger.info("目标 %s 因上游 %s 故障，已抑制重复告警", target.get("name", ""), content)
@@ -693,6 +699,20 @@ class AlertEngine:
                     self._persist_state_locked(self._key(target), state)
             return "alert" if corrected else "recovery"
         return action if delivered else None
+
+    def _down_below(self, name: str) -> list[str]:
+        """The targets that depend on this one and failed when they were last checked."""
+        found = []
+        for target in self._targets_by_name.values():
+            if self._latest_status_by_name.get(str(target.get("name", ""))) != "down":
+                continue
+            seen, parent = set(), str(target.get("parent") or "").strip()
+            while parent and parent != name and parent not in seen:
+                seen.add(parent)
+                parent = str(self._targets_by_name.get(parent, {}).get("parent") or "").strip()
+            if parent == name and target.get("name") != name:
+                found.append(self._key(target))
+        return found
 
     def _with_current_switches(self, target: dict[str, Any]) -> dict[str, Any]:
         """The target as it was checked, but with the alert switches as they are now."""

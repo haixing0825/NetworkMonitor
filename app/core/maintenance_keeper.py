@@ -59,6 +59,10 @@ class MaintenanceKeeper:
                  *, now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
         self._store, self._logger, self._now = store, logger, now
         self.recheck: Callable[[list[str]], None] = lambda keys: None  # set by whoever owns the scheduler
+        # Where writes to the database are done; the caller's thread unless somebody has a better one.
+        self.run_save: Callable[[Callable[[], None]], None] = lambda job: job()
+        self._save_lock = threading.Lock()  # one write at a time, in order
+        self._save_asked = False
         self._lock = threading.Lock()
         self._targets: dict[str, dict[str, Any]] = {}
         self._calendar = Calendar([])
@@ -147,14 +151,17 @@ class MaintenanceKeeper:
                         follow_up.asked = True
                         ask.add(key)
                 self._plan_due()
-        self._save(now)
+            save = not self._save_asked and bool(self._unsaved_spans or self._unsaved_follow_ups) and not (
+                self._retry_at is not None and self._retry_at - _RETRY_AFTER <= now < self._retry_at)
+            self._save_asked = self._save_asked or save
+        if save:
+            self.run_save(self._save)
         if ask:
             self.recheck(sorted(ask))
 
     def flush(self) -> None:
         """Store what is not stored yet, now (the program ends)."""
-        self._retry_at = None
-        self._save(self._now())
+        self._save()
 
     def _grace(self, key: str) -> timedelta:
         try:
@@ -212,11 +219,14 @@ class MaintenanceKeeper:
     def _note_span(self, key: str, start: str, end: datetime | None, *, running: bool) -> None:
         self._unsaved_spans[key, start] = (key, start, to_utc_text(end) if end is not None else NO_END, running)
 
-    def _save(self, now: datetime) -> None:
+    def _save(self) -> None:
+        with self._save_lock:
+            self._save_changes()
+
+    def _save_changes(self) -> None:
         with self._lock:
+            self._save_asked = False
             if not self._unsaved_spans and not self._unsaved_follow_ups:
-                return
-            if self._retry_at is not None and self._retry_at - _RETRY_AFTER <= now < self._retry_at:
                 return
             spans, keys = self._unsaved_spans, self._unsaved_follow_ups
             self._unsaved_spans, self._unsaved_follow_ups = {}, set()
@@ -229,6 +239,6 @@ class MaintenanceKeeper:
         except Exception:
             self._logger.exception("保存维护状态失败，稍后重试")
             with self._lock:
-                self._retry_at = now + _RETRY_AFTER
+                self._retry_at = self._now() + _RETRY_AFTER
                 self._unsaved_spans = {**spans, **self._unsaved_spans}  # what came since is newer
                 self._unsaved_follow_ups |= keys

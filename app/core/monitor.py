@@ -5,13 +5,15 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
-from typing import Any, Callable
+from typing import Any
 
 from app.core import http_check, ping_check, snmp_check, tcp_check
 from app.core.alert import AlertEngine
 from app.core.daily_report import build_daily_report
+from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import ResultGate, Ticket
 from app.core.result_kinds import INTERNAL, ensure_kind, make_result
 from app.utils.database import MonitorDatabase
@@ -96,6 +98,7 @@ class MonitorEngine:
         event_queue: queue.Queue[dict[str, Any]],
         logger: logging.Logger,
         config_backup_callback: Any | None = None,
+        maintenance: MaintenanceKeeper | None = None,
     ) -> None:
         self.targets = targets
         self.database = database
@@ -153,6 +156,31 @@ class MonitorEngine:
         self._platform_send_requested = False
         # Held while a scheduled config backup runs (single-flight).
         self._backup_running = threading.Lock()
+        self._maintenance: MaintenanceKeeper | None = None
+        if maintenance is not None:
+            self.use_maintenance(maintenance)
+        if isinstance(alert_engine, AlertEngine):
+            alert_engine.recheck = self.recheck
+
+    def use_maintenance(self, keeper: MaintenanceKeeper) -> None:
+        """The scheduler tells it the time, does the checks it asks for, and its writes in the pool."""
+        def run_save(job: Callable[[], None]) -> None:
+            try:
+                self._executor.submit(job)
+            except RuntimeError:  # shutting down: ``shutdown`` stores the rest
+                pass
+
+        keeper.recheck, keeper.run_save, self._maintenance = self.recheck, run_save, keeper
+
+    def recheck(self, keys: Iterable[str]) -> None:
+        """Check these targets now instead of when it is their turn; one that is being checked, again after that."""
+        with self._lock:
+            for key in keys:
+                if key in self._inflight:
+                    self._recheck.add(key)
+                else:
+                    self._next_run.pop(key, None)
+        self._wake_event.set()
 
     def start(self) -> bool:
         """Start the scheduler, never reviving an older still-stopping thread."""
@@ -196,6 +224,8 @@ class MonitorEngine:
         self.stop()
         self._call_alert_engine("stop_platform_events")
         self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._maintenance is not None:
+            self._maintenance.flush()
         self._platform_executor.shutdown(wait=False, cancel_futures=True)
 
     def _call_alert_engine(self, name: str, *args: Any) -> None:
@@ -469,6 +499,8 @@ class MonitorEngine:
             if now >= resume_grace_until:
                 self._tick_platform_if_due(now)
             if now >= resume_grace_until and not self._paused:
+                if self._maintenance is not None:
+                    self._maintenance.tick()
                 with self._lock:
                     due_targets = []
                     for target in self.targets:
@@ -718,6 +750,8 @@ class MonitorEngine:
 
     def _stand_still(self) -> None:
         """Monitoring pauses, stops or goes on after that: results of checks begun before do not count."""
+        if self._maintenance is not None:
+            self._maintenance.rebase()
         self._call_alert_engine("restart_platform_wait")
         if getattr(self.alert_engine, "gate", None) is not self.gate:  # else that has advanced it
             self.gate.advance()
