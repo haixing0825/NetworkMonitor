@@ -223,6 +223,29 @@ class WaitingNoticeTests(_Disabled):
                         self.engine.tick_platform_events(evaluate=not paused)
                     self.assertFalse([m for m in self.channel.arrived[sent:] if m.startswith(OPEN)])
 
+    def test_checks_that_worked_only_for_a_moment_are_reported(self) -> None:
+        """They work while the reported one is disabled, and fail again before anything is judged."""
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                self.setUp()
+                self._single_down(delivered=True)
+                self._down(A, B, C)
+                self._at(100, (B, "ok"), (C, "ok"))
+                sent = len(self.channel.arrived)
+                if paused:
+                    self.engine.restart_platform_wait()
+                self._use(OFF, B, C, *OTHERS)
+                if paused:
+                    for _ in range(3):
+                        self.clock.now += 10
+                        self.engine.tick_platform_events(evaluate=False)
+                    self.engine.restart_platform_wait()
+                self._down(B, C)
+                self._later()
+                opened = [m for m in self.channel.arrived[sent:] if m.startswith(OPEN)]
+                self.assertEqual(len(opened), 1, self.channel.arrived[sent:])
+                self.assertIn("B、C", opened[0])
+
     def test_paused_tick_records_the_change(self) -> None:
         self._single_down(delivered=False)
         self.engine.set_platform_dispatch(lambda: True)

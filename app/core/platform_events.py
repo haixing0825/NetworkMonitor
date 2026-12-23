@@ -364,9 +364,10 @@ class PlatformEventEngine:
             return
         event.answers_for -= self._void
         members = [key for key in event.affected if key not in event.left]
-        if event.notified and not event.restored and self._still_failing(event) \
+        if event.notified and members and not event.restored \
                 and not any(key in self._told.entries for key in members):
-            # They had joined without a message because another check had been reported.
+            # They had joined without a message because another check had been reported. Whether
+            # one of them still fails is asked when the message is due, not now: that can change.
             event.notified, event.unheard = False, True
             event.due_at, event.attempted = now, False
         if event.rule_key == GLOBAL_RULE and not event.notified and members and self._enabled:
