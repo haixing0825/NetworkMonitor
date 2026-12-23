@@ -1,6 +1,7 @@
 """HTTP(S) checks with optional expected-text matching and TLS certificate expiry detection."""
 from __future__ import annotations
 
+import re
 import socket
 import ssl
 import threading
@@ -10,6 +11,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
+
+from app.core.result_kinds import DNS_FAIL, INTERNAL, OK, REFUSED, TIMEOUT, make_result
 
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
@@ -132,6 +135,23 @@ def _decode_body(response: requests.Response, body: bytes) -> str:
         return body.decode("utf-8", errors="replace")
 
 
+_DNS_TEXT_PATTERN = re.compile(r"NameResolutionError|Failed to resolve|getaddrinfo failed", re.IGNORECASE)
+
+
+def _is_dns_failure(error: BaseException) -> bool:
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, socket.gaierror) or _DNS_TEXT_PATTERN.search(f"{type(current).__name__} {current}"):
+            return True
+        pending.extend((current.__cause__, current.__context__))
+    return False
+
+
 def check(
     address: str,
     *,
@@ -143,6 +163,10 @@ def check(
     url = address if address.startswith(("http://", "https://")) else f"http://{address}"
     timeout = _timeout_seconds(timeout_seconds)
     marker = expected_text.strip()
+    try:
+        requests.Request("GET", url).prepare()
+    except (requests.exceptions.RequestException, ValueError) as error:
+        return make_result(INTERNAL, error_msg=str(error))
     check_tls = _as_bool(verify_tls)
     try:
         start = time.perf_counter()
@@ -157,13 +181,12 @@ def check(
             body = _read_capped(response, HTTP_BODY_LIMIT_BYTES)
             latency = round((time.perf_counter() - start) * 1000, 2)
         if not 200 <= response.status_code < 400:
-            return {"status": "down", "latency": latency, "error_msg": f"HTTP 状态码 {response.status_code}"}
+            return make_result(REFUSED, latency=latency, error_msg=f"HTTP 状态码 {response.status_code}")
         if marker and marker.casefold() not in _decode_body(response, body).casefold():
-            return {
-                "status": "down",
-                "latency": latency,
-                "error_msg": "预期文本未找到，请检查是否跳转到异常页面或登录页已变更",
-            }
+            return make_result(
+                REFUSED, latency=latency,
+                error_msg="预期文本未找到，请检查是否跳转到异常页面或登录页已变更",
+            )
         detail = f"HTTP {response.status_code}"
         if marker:
             detail += "；页面标识已匹配"
@@ -174,9 +197,14 @@ def check(
             days_left = cached_tls_days_left(url, timeout=timeout)
             if days_left is not None:
                 detail += f"；证书剩 {days_left} 天"
-        result: dict[str, object] = {"status": "up", "latency": latency, "error_msg": "", "detail": detail}
+        result: dict[str, object] = make_result(OK, latency=latency, detail=detail)
         if days_left is not None:
             result["tls_days_left"] = days_left
         return result
-    except requests.RequestException as error:
-        return {"status": "down", "latency": None, "error_msg": str(error)}
+    except (requests.RequestException, ValueError) as error:
+        # ValueError covers urllib3 LocationParseError from a server's broken redirect.
+        if _is_dns_failure(error):
+            return make_result(DNS_FAIL, error_msg=str(error))
+        if isinstance(error, requests.Timeout):
+            return make_result(TIMEOUT, error_msg=str(error))
+        return make_result(REFUSED, error_msg=str(error))

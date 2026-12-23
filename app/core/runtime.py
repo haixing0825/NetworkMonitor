@@ -24,10 +24,13 @@ import logging
 import queue
 import threading
 import time
+from datetime import datetime
 from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
+from app.core.result_gate import Ticket, held
 from app.core.sound import play_alert_beep
+from app.integrations.notifiers import scrub_error
 from app.utils.database import MonitorDatabase
 
 TRAY_REFRESH_MIN_INTERVAL_SECONDS = 2.0
@@ -82,6 +85,7 @@ class MonitorRuntime:
         self._active_alerts: dict[str, str] = {}
         self._live_results: dict[str, dict[str, Any]] = {}
         self._storage_errors: dict[str, str] = {}
+        self._last_storage_failure: dict[str, str] | None = None
         self._inspection_state: dict[str, Any] = {"status": "idle"}
         self._policy = DesktopAlertPolicy(self._settings)
         self._policy.sync_targets(self._targets)
@@ -190,9 +194,15 @@ class MonitorRuntime:
     def _handle_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("event")
         if event_type == "result":
-            self._handle_result(event["target"], event["result"], str(event.get("storage_error", "")))
+            self._handle_result(event["target"], event["result"], str(event.get("storage_error", "")),
+                                event.get("ticket"))
         elif event_type in INSPECTION_EVENTS:
             self._handle_inspection(event_type, event)
+        elif event_type == "platform_event":
+            self.broadcast({
+                "type": "platform_event", "action": event.get("action"),
+                "rule_key": event.get("rule_key"), "title": event.get("title"),
+            })
         elif event_type == "tray_show":
             if self.on_show_window is not None:
                 self.on_show_window()
@@ -207,9 +217,20 @@ class MonitorRuntime:
             else:
                 self.pause_monitoring()
 
-    def _handle_result(self, target: dict[str, Any], result: dict[str, Any], storage_error: str) -> None:
-        key = target_key(target)
+    def storage_error_summary(self) -> dict[str, Any]:
+        """Targets whose latest write is failing, plus the most recent failure since start."""
         with self._lock:
+            last = dict(self._last_storage_failure) if self._last_storage_failure else None
+            return {"count": len(self._storage_errors), "last": last}
+
+    def _handle_result(
+        self, target: dict[str, Any], result: dict[str, Any], storage_error: str, ticket: Ticket | None = None,
+    ) -> None:
+        key = target_key(target)
+        with self._lock, held(ticket) as valid:
+            if not valid:
+                self.logger.debug("忽略已过时的检测结果：%s", target.get("name", "未知目标"))
+                return
             # A check can finish after its target was deleted or edited: resolve
             # it against the saved configuration so a queued result can neither
             # resurrect a deleted target nor bypass an alert switch just turned off.
@@ -220,6 +241,10 @@ class MonitorRuntime:
             if storage_error:
                 self._live_results = {**self._live_results, key: dict(result)}
                 self._storage_errors = {**self._storage_errors, key: storage_error}
+                self._last_storage_failure = {
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                    "target": str(current.get("name") or ""), "error": scrub_error(storage_error),
+                }
             elif key in self._live_results or key in self._storage_errors:
                 self._live_results = {k: v for k, v in self._live_results.items() if k != key}
                 self._storage_errors = {k: v for k, v in self._storage_errors.items() if k != key}

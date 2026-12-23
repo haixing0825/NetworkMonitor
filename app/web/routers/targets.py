@@ -29,7 +29,10 @@ MAX_BATCH_TEXT_CHARS = 100_000
 QUICK_META_FIELDS = ("snmp_critical_ports", "notes", "asset_tag", "location", "owner", "warranty_until")
 # Fields a browser draft may set; live-state fields it echoes back are dropped.
 TARGET_FIELDS = frozenset(normalize_target({})) | {"muted_until"}
-LIVE_FIELDS = ("status", "stale", "latency", "error_msg", "detail", "check_time", "metrics")
+LIVE_FIELDS = (
+    "status", "stale", "latency", "error_msg", "detail", "check_time", "metrics",
+    "error_kind", "error_kind_label", "error_kind_hint",
+)
 
 JsonBody = Annotated[dict[str, Any], Body()]
 OptionalJsonBody = Annotated[Optional[dict[str, Any]], Body()]
@@ -64,12 +67,15 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         enabled = bool(target.get("enabled", True))
         out = mask_target_secrets(target)
         out["key"] = target_key(target)
+        out["baseline"] = bool(target.get("baseline", False))
         out["muted"] = is_target_muted(target)
         live = live or {}
         out["status"] = str(live.get("status") or ("unknown" if enabled else "disabled"))
         out["stale"] = bool(live.get("stale", True))
         for field in LIVE_FIELDS[2:]:
             out[field] = live.get(field)
+        for field in ("error_kind", "error_kind_label", "error_kind_hint"):
+            out[field] = str(live.get(field) or "")
         out.setdefault("down_ancestor", None)
         out.setdefault("warnings", [])
         return out

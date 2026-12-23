@@ -8,8 +8,10 @@ import json
 import logging
 import re
 import time
+import threading
 import urllib.parse
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 import requests
@@ -19,6 +21,7 @@ from app.integrations.wechat import WeChatNotifier
 
 _FONT_TAG_RE = re.compile(r"</?font(?:\s+[^>]*)?>", re.IGNORECASE)
 _SECRET_QUERY_RE = re.compile(r"((?:key|access_token|sign|token)=)[^&\s\"']+", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _TARGET_LINE_RE = re.compile(r"(?:故障对象|恢复对象|对象)\*\*[:：]\s*([^\n]+)")
 
 
@@ -30,6 +33,11 @@ def redact_secrets(message: str, secrets: Iterable[str] = ()) -> str:
         if len(value) >= 4:
             text = text.replace(value, "<凭据已隐藏>")
     return _SECRET_QUERY_RE.sub(r"\1<已隐藏>", text)
+
+
+def scrub_error(message: Any, secrets: Iterable[str] = ()) -> str:
+    """Short error text safe to store and show: secrets and URLs removed, at most 200 characters."""
+    return _URL_RE.sub("[地址已隐藏]", redact_secrets(str(message), secrets))[:200]
 
 
 def strip_wecom_tags(markdown_text: str) -> str:
@@ -271,6 +279,8 @@ class MultiChannelNotifier:
     def __init__(self, settings: dict[str, Any], logger: logging.Logger) -> None:
         self.logger = logger
         self._settings: dict[str, Any] = {}
+        self.failures: deque[dict[str, str]] = deque(maxlen=50)
+        self._failures_lock = threading.Lock()
         self.update_settings(settings)
 
     @property
@@ -327,10 +337,40 @@ class MultiChannelNotifier:
             self.logger.warning("未配置任何已启用的 Webhook 通知渠道，跳过发送")
             return False
         any_ok = False
-        for _name, adapter in adapters:
-            if adapter.send_markdown(content):
+        for name, adapter in adapters:
+            try:
+                ok = bool(adapter.send_markdown(content))
+                error = "发送失败"
+            except Exception as exc:
+                ok, error = False, str(exc) or type(exc).__name__
+            if ok:
                 any_ok = True
+            else:
+                self._record_failure(name, error)
         return any_ok
+
+    def _secret_values(self) -> list[str]:
+        cfg = self._settings
+        values = [str(cfg.get(k, "")) for k in (
+            "wechat_webhook", "dingtalk_webhook", "dingtalk_secret", "feishu_webhook", "feishu_secret", "custom_webhook_url",
+        )]
+        for line in str(cfg.get("custom_webhook_headers", "")).splitlines():
+            if ":" in line:
+                values.append(line.split(":", 1)[1].strip())
+        return [v for v in values if v.strip()]
+
+    def _record_failure(self, channel: str, error: str) -> None:
+        # Stored text is shown on the health page: never keep a URL (webhook tokens live in it).
+        safe = scrub_error(error, self._secret_values())
+        with self._failures_lock:
+            self.failures.append({"time": datetime.now().isoformat(timespec="seconds"), "channel": channel, "error": safe})
+
+    def failure_summary(self) -> dict[str, Any]:
+        """Failures in the last 24 hours and the most recent one (any age, still in the buffer)."""
+        with self._failures_lock:
+            items = list(self.failures)
+        cutoff = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
+        return {"count_24h": sum(1 for item in items if item["time"] >= cutoff), "last": dict(items[-1]) if items else None}
 
 
 def test_single_channel(channel: str, settings: dict[str, Any], logger: logging.Logger) -> tuple[bool, str]:

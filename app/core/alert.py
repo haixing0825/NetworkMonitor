@@ -2,17 +2,39 @@
 from __future__ import annotations
 
 import collections
+import json
 import logging
+import queue
 import re
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
+from app.core.desktop_alert import as_bool
 from app.core.ops_reports import find_down_ancestor
+from app.core.platform_events import BASELINE_RULE, WINDOW_SECONDS, PlatformEvent, PlatformEventEngine
+from app.core.platform_notices import RECOVERY_KEEP_SECONDS
+from app.core.result_gate import ResultGate, Ticket, held
 from app.integrations.wechat import WeChatNotifier
+from app.utils.database import MonitorDatabase
 
 _CORRELATION_WINDOW_SECONDS = 60
+# Platform event notifications list at most this many affected checks.
+_PLATFORM_LIST_LIMIT = 20
+# After this many failures in a row the other due notifications wait for the next timed check.
+_PLATFORM_FAILURES_PER_ROUND = 3
+_PLATFORM_ROWS_KEPT = 1000
+_PLATFORM_TOLD = "platform_told"  # app_state: checks reported as broken, not yet as working again
+
+
+def _number(value: Any) -> float:
+    return float(value) if isinstance(value, (int, float)) and 0 <= value < 1e9 else 0.0
+
+
+def _names_by_key(value: Any) -> dict[str, str]:
+    return {str(key): str(name) for key, name in value.items()} if isinstance(value, dict) else {}
 
 
 def is_target_muted(target: dict[str, Any], now: datetime | None = None) -> bool:
@@ -155,12 +177,32 @@ class AlertEngine:
         notifier: WeChatNotifier,
         logger: logging.Logger,
         state_store: Any | None = None,
+        *,
+        event_queue: queue.Queue[dict[str, Any]] | None = None,
+        platform_clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self.platform_events = PlatformEventEngine(
+            settings, clock=platform_clock, stamp=lambda: datetime.now().isoformat(timespec="seconds"))
+        self._platform_dispatch: Callable[[], bool] | None = None
+        self._platform_channel_failing = False  # the last round of sending was given up
         self.settings = settings
         self.notifier = notifier
         self.logger = logger
         self._state_store = state_store
+        self._event_queue = event_queue
+        # Keeps judging platform events, their database writes and queue pushes in one order.
+        # Never held while a notification is being sent.
+        self._platform_io_lock = threading.Lock()
+        # Database writes about platform events, oldest first. Normally empty: a write that
+        # failed stays and is tried again by the next tick, before anything newer.
+        self._platform_writes: collections.deque[tuple[str, Callable[[], None]]] = collections.deque(maxlen=1000)
+        self._platform_writes_failing = False
+        self._platform_rows: dict[int, int] = {}  # event id -> database row
+        self._restore_platform_events()
+        # Decides which results still count. The monitor tells it when monitoring stands still.
+        self.gate = ResultGate()
         self._states = self._load_states()
+        self._unsaved: set[str] = set()  # keys of states to be written once the gate is released
         self._warning_cooldowns: dict[str, datetime] = {}
         # Consecutive slow 'up' results per target, for slow_warning_consecutive.
         self._slow_streaks: dict[str, int] = {}
@@ -168,12 +210,352 @@ class AlertEngine:
         self._last_correlation_alert: datetime | None = None
         self._latest_status_by_name: dict[str, str] = {}
         self._targets_by_name: dict[str, dict[str, Any]] = {}
+        # Checks whose baseline hold was logged in the current baseline:all episode.
+        self._baseline_hold_logged: set[str] = set()
         self._lock = threading.Lock()
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        return self._settings
+
+    @settings.setter
+    def settings(self, value: dict[str, Any]) -> None:
+        self._settings = value
+        self.platform_events.settings = value
 
     def update_targets_topology(self, targets: list[dict[str, Any]]) -> None:
         """Sync target definitions so parent-dependency suppression stays current."""
+        enabled = [
+            t for t in targets
+            if t.get("enabled", True) and all(field in t for field in ("name", "address", "check_type"))
+        ]
         with self._lock:
+            before = self._targets_by_name
             self._targets_by_name = {str(t.get("name", "")): t.copy() for t in targets if t.get("name")}
+            self._forget_unmonitored(before, {MonitorDatabase.target_key(t) for t in enabled})
+        self.platform_events.set_enabled_checks(MonitorDatabase.target_key(t) for t in enabled)
+        self.platform_events.set_baselines({
+            MonitorDatabase.target_key(t): str(t["name"]) for t in enabled if as_bool(t.get("baseline"), default=False)
+        })
+        # Nothing is sent any more about what is gone; the records follow. The caller may hold a
+        # lock, so the platform worker writes them if there is one.
+        dispatch = self._platform_dispatch
+        if self.platform_events.has_unmonitored() and not (dispatch is not None and dispatch()):
+            self._platform_step(self.platform_events.drop_unmonitored)
+
+    def _forget_unmonitored(self, before: dict[str, dict[str, Any]], enabled: set[str]) -> None:
+        """What is not monitored any more suppresses nobody, and starts counting anew if it comes
+        back. A fault that was reported stays: its recovery is still to be told."""
+        for name in list(self._latest_status_by_name):
+            old, new = before.get(name), self._targets_by_name.get(name)
+            if old is None or new is None or self._key(old) != self._key(new) or self._key(new) not in enabled:
+                del self._latest_status_by_name[name]
+        for key, state in self._states.items():
+            if key not in enabled and not state["alerted"] and not state["notifying"]:
+                state["failures"] = 0
+        self._slow_streaks = {key: count for key, count in self._slow_streaks.items() if key in enabled}
+
+    def _restore_platform_events(self) -> None:
+        if self._state_store is None:
+            return
+        try:
+            rows = self._state_store.list_platform_events(open_only=True, limit=500)
+            unheard = self._state_store.undelivered_platform_recoveries(
+                (datetime.now() - timedelta(seconds=RECOVERY_KEEP_SECONDS)).isoformat(timespec="seconds"))
+            told = self._stored_told(self._state_store.load_app_state().get(_PLATFORM_TOLD))
+        except Exception:
+            self.logger.exception("读取未关闭的平台事件失败")
+            return
+        if told is None:  # written before the list was kept
+            told = {key: name for row in (*rows, *unheard) if row.get("open_notified") and row["rule_key"] != BASELINE_RULE
+                    for part in ("left", "keys") for key, name in _names_by_key((row.get("state") or {}).get(part)).items()}
+        self.platform_events.restore_told(told)
+        self.platform_events.restore(self._stored_platform_event(row) for row in reversed(rows))
+        for row in reversed(unheard):
+            event = self._stored_platform_event(row)
+            closed_at = str(row["closed_at"])
+            event_id = self.platform_events.restore_recovery(event, closed_at, self._seconds_since(closed_at) or 0.0)
+            self._platform_rows[event_id] = int(row["id"])
+
+    @staticmethod
+    def _stored_told(text: str | None) -> dict[str, str] | None:
+        try:
+            stored = json.loads(text) if text is not None else None
+        except ValueError:
+            return None
+        return _names_by_key(stored) if isinstance(stored, dict) else None
+
+    @staticmethod
+    def _seconds_since(stamp: Any) -> float | None:
+        """None when the wall clock cannot tell: no usable time, or one in the future."""
+        try:
+            seconds = (datetime.now() - datetime.fromisoformat(str(stamp))).total_seconds()
+        except (TypeError, ValueError):
+            return None
+        return seconds if seconds >= 0 else None
+
+    @staticmethod
+    def _stored_platform_event(row: dict[str, Any]) -> PlatformEvent:
+        state = row.get("state") or {}
+        causes, merged, unkeyed = state.get("causes"), row.get("merged_from"), state.get("unkeyed")
+        stored = _number(state.get("age"))
+        age = AlertEngine._seconds_since(state.get("since") or row.get("opened_at"))
+        if age is None or age < stored - 1:  # the wall clock was set back: nothing may still join silently
+            age = max(stored, WINDOW_SECONDS + 1.0)
+        recovering = state.get("recovering")
+        return PlatformEvent(
+            str(row["rule_key"]), str(row["title"]), tuple(row.get("affected") or ()),
+            open_notified=bool(row.get("open_notified")) and not state.get("unheard"),
+            unheard=bool(state.get("unheard")), row_id=row.get("id"), opened_at=row.get("opened_at"),
+            merged_from=tuple(merged or ()), age_seconds=age,
+            keys=_names_by_key(state.get("keys")), left=_names_by_key(state.get("left")),
+            recovering={str(key): _number(seconds) for key, seconds in recovering.items()}
+            if isinstance(recovering, dict) else {},
+            unkeyed=tuple(str(name) for name in unkeyed) if isinstance(unkeyed, list) else (),
+            causes=tuple((str(c[0]), str(c[1])) for c in causes if isinstance(c, list) and len(c) == 2)
+            if isinstance(causes, list) else (),
+        )
+
+    def set_platform_dispatch(self, dispatch: Callable[[], bool] | None) -> None:
+        """``dispatch`` asks the scheduler's platform worker to send what is due (False: it cannot).
+
+        Without one, platform notifications are sent by the thread that found them.
+        """
+        self._platform_dispatch = dispatch
+
+    def platform_epoch(self) -> int:
+        """Identifies the current stretch of monitoring."""
+        return self.gate.epoch
+
+    def tick_platform_events(self, *, evaluate: bool = True) -> None:
+        """The scheduler's timed check: end waits and send or retry notifications without a new result.
+
+        With ``evaluate`` off (monitoring paused) nothing is judged, since the last results
+        say nothing about now; only what was already found is still delivered.
+        """
+        if not evaluate:
+            self.platform_events.restart_wait()
+        with self._platform_io_lock:
+            self._write_platform_state()
+        self._platform_step(self.platform_events.tick if evaluate else self.platform_events.drop_unmonitored,
+                            progress=True)
+        self._send_platform_notices()
+
+    def restart_platform_wait(self) -> None:
+        """Monitoring stands still: results collected before now have no effect any more."""
+        self.gate.advance()
+        self.platform_events.restart_wait()
+
+    def stop_platform_events(self) -> None:
+        """The app exits: send nothing more, and store what a restart needs."""
+        self.platform_events.stop()
+        self._platform_step(self.platform_events.drop_unmonitored)
+        with self._platform_io_lock:
+            self._write_platform_state()
+            self._store_changed_events(everything=True)
+
+    def _platform_step(
+        self, judge: Callable[[], tuple[list[PlatformEvent], list[PlatformEvent]]], *, progress: bool = False,
+    ) -> None:
+        """Judge and record the outcome in the same order. Sends nothing."""
+        with self._platform_io_lock:
+            # Judging and recording are one step: otherwise a second thread could record the
+            # close of an event before the first one has recorded its opening.
+            try:
+                opened, closed = judge()
+            except Exception:
+                self.logger.exception("平台事件判定失败")
+                return
+            # An event merged into one opened now is closed by that one's database transaction.
+            merging = {event_id for event in opened for event_id in event.merged_ids}
+            merged = {event.event_id: event for event in closed if event.event_id in merging}
+            for event in closed:
+                self._record_platform_close(event, store=event.event_id not in merging)
+            for event in opened:
+                self._record_platform_open(event, [merged[i] for i in event.merged_ids])
+            self._store_changed_events(progress=progress)
+        if any(event.rule_key == BASELINE_RULE for event in (*opened, *closed)):
+            with self._lock:
+                self._baseline_hold_logged.clear()  # a new hold episode logs again
+
+    def _store_changed_events(self, *, progress: bool = False, everything: bool = False) -> None:
+        if self._platform_writes:
+            return  # the database is not writable now: one up-to-date write later is enough
+        self._store_told()
+        for event in self.platform_events.take_changed(progress=progress, everything=everything):
+            self._store_platform("更新", event.title, lambda e=event: self._update_platform_row(e))
+        for event in self.platform_events.take_shrunk():
+            self._store_platform("更新恢复通知的", event.title, lambda e=event: self._update_recovery_row(e))
+        for event in self.platform_events.take_settled():
+            self._settle_recovery(event)
+
+    def _store_told(self) -> None:
+        told = self.platform_events.take_told()
+        if told is not None:
+            self._store_platform("更新", "已通知的检查项", lambda: self._state_store.save_app_state(
+                _PLATFORM_TOLD, json.dumps(told, ensure_ascii=False)))
+
+    def _settle_recovery(self, event: PlatformEvent) -> None:
+        def write() -> None:
+            row_id = self._platform_row(event)
+            if row_id is not None:
+                self._state_store.settle_platform_recovery(row_id)
+
+        self._store_platform("记录恢复通知的", event.title, write)
+
+    def _send_platform_notices(self, *, retries: int | None = None) -> None:
+        """Send what is due, one by one, each decided right before it goes out.
+
+        No lock is held while sending. A failing channel is left alone after a few attempts;
+        the rest stays due for the next timed check.
+        """
+        failures = 0
+        while failures < _PLATFORM_FAILURES_PER_ROUND:
+            notice = self.platform_events.claim_notice(fresh_only=retries == 0)
+            if notice is None:
+                self._platform_channel_failing = False
+                return
+            if notice.retry and retries is not None:
+                retries -= 1
+            stamp = notice.stamp or datetime.now().isoformat(timespec="seconds")
+            failures = 0 if self._notify_platform_event(notice.action, notice.event, stamp) else failures + 1
+        self._platform_channel_failing = True
+
+    def _store_platform(self, what: str, title: str, write: Callable[[], None]) -> None:
+        """Queue one database write (ordering lock held); it runs now unless older ones are still failing."""
+        if self._state_store is None:
+            return
+        self._platform_writes.append((f"{what}平台事件：{title}", write))
+        if len(self._platform_writes) == 1:
+            self._write_platform_state()
+
+    def _write_platform_state(self) -> None:
+        while self._platform_writes:
+            what, write = self._platform_writes[0]
+            try:
+                write()
+            except Exception as exc:
+                if not self._platform_writes_failing:
+                    self.logger.exception("无法%s；稍后重试", what)
+                self._platform_writes_failing = True
+                self.logger.debug("平台事件仍无法写入：%s", exc)
+                return
+            self._platform_writes_failing = False
+            self._platform_writes.popleft()
+
+    def _platform_row(self, event: PlatformEvent) -> int | None:
+        return event.row_id if event.row_id is not None else self._platform_rows.get(event.event_id)
+
+    @staticmethod
+    def _platform_detail(event: PlatformEvent) -> dict[str, Any]:
+        """What a restart needs to go on with an open event, besides title and names."""
+        since = datetime.now() - timedelta(seconds=event.age_seconds)
+        return {"keys": dict(event.keys), "causes": [list(cause) for cause in event.causes],
+                "since": since.isoformat(timespec="seconds"), "age": round(event.age_seconds),
+                "left": dict(event.left), "unkeyed": list(event.unkeyed) if event.keys or event.left else [],
+                "recovering": {key: round(seconds, 1) for key, seconds in event.recovering.items()},
+                "merged_from": list(event.merged_from), **({"unheard": True} if event.unheard else {})}
+
+    def _update_platform_row(self, event: PlatformEvent) -> None:
+        row_id = self._platform_row(event)
+        if row_id is not None:
+            self._state_store.update_platform_event(
+                row_id, title=event.title, affected=event.affected, detail=self._platform_detail(event))
+
+    def _update_recovery_row(self, event: PlatformEvent) -> None:
+        row_id = self._platform_row(event)
+        if row_id is not None:
+            self._state_store.update_platform_recovery(
+                row_id, title=event.title, affected=event.affected, detail=self._recovery_detail(event))
+
+    @staticmethod
+    def _recovery_detail(event: PlatformEvent) -> dict[str, Any]:
+        """What a restart needs to send the recovery of a closed event."""
+        return {"merged_from": list(event.merged_from), "recovery_pending": True, "keys": dict(event.keys),
+                "causes": [list(cause) for cause in event.causes], "left": dict(event.left)}
+
+    def _close_arguments(self, event: PlatformEvent, stamp: str) -> dict[str, Any]:
+        return {
+            "rule_key": event.rule_key, "closed_at": stamp, "title": event.title, "affected": event.affected,
+            "row_id": self._platform_row(event), "note": self._silent_note(event),
+            "detail": self._recovery_detail(event) if self._recovery_matters(event)
+            else {"merged_from": list(event.merged_from)},
+        }
+
+    @classmethod
+    def _recovery_matters(cls, event: PlatformEvent) -> bool:
+        """The operator was, or may have been, told of the opening: the recovery has to arrive."""
+        return cls._silent_note(event) is None and (event.open_notified or event.in_flight)
+
+    @staticmethod
+    def _silent_note(event: PlatformEvent) -> str | None:
+        if event.superseded_by:
+            return f"已并入共因事件 {event.superseded_by}，未单独发送恢复通知"
+        return "检查项已停用或移除，未发送恢复通知" if event.dropped else None
+
+    def _announce_platform_event(self, action: str, event: PlatformEvent) -> None:
+        if self._event_queue is not None:
+            self._event_queue.put({
+                "event": "platform_event", "action": action, "rule_key": event.rule_key,
+                "title": event.title, "affected": list(event.affected),
+            })
+
+    def _record_platform_close(self, event: PlatformEvent, *, store: bool) -> None:
+        stamp = datetime.now().isoformat(timespec="seconds")
+        if store:
+            self._store_platform("关闭", event.title, lambda: self._state_store.close_platform_event(
+                **self._close_arguments(event, stamp)))
+        self._announce_platform_event("close", event)
+        note = self._silent_note(event)
+        self.logger.info("平台事件关闭：%s%s", event.title, f"（{note}）" if note else "")
+
+    def _record_platform_open(self, event: PlatformEvent, merged: list[PlatformEvent]) -> None:
+        stamp = datetime.now().isoformat(timespec="seconds")
+        opened_at, detail = event.opened_at or stamp, self._platform_detail(event)
+
+        def write() -> None:
+            row_id = self._state_store.open_platform_event(
+                event, opened_at, notified=event.open_notified, detail=detail,
+                merges=[self._close_arguments(part, stamp) for part in merged])
+            self._platform_rows[event.event_id] = row_id
+            while len(self._platform_rows) > _PLATFORM_ROWS_KEPT:  # open events know their row themselves
+                del self._platform_rows[next(iter(self._platform_rows))]
+            self.platform_events.attach_row(event.event_id, row_id, opened_at)
+
+        self._store_platform("保存", event.title, write)
+        self._announce_platform_event("open", event)
+        if event.needs_notice:
+            self.logger.info("平台事件开启：%s", event.title)
+        else:
+            self.logger.info("平台事件开启：%s（由 %s 合并而来，沿用其通知，不重复发送）",
+                             event.title, "、".join(event.merged_from))
+
+    def _notify_platform_event(self, action: str, event: PlatformEvent, stamp: str) -> bool:
+        """Send one claimed notice and report its outcome."""
+        delivered, outcome = False, None
+        try:
+            delivered = bool(self.notifier.send_markdown(self._platform_message(action, event, stamp)))
+        except Exception:
+            self.logger.exception("平台事件通知发送异常：%s", event.title)
+        finally:
+            outcome = self.platform_events.finish_notice(action, event.event_id, delivered)
+        if not delivered:
+            self.logger.error("平台事件通知发送失败：%s", event.title)
+
+        def opening_delivered() -> None:
+            rows = {self._platform_row(event), self._platform_rows.get(outcome) if outcome is not None else None}
+            for row_id in sorted(rows - {None}):
+                self._state_store.mark_platform_event_notified(row_id)
+
+        with self._platform_io_lock:
+            # Before the row says that it was delivered: who was told, and whether it informed anybody.
+            self._store_told()
+            self._store_changed_events()
+            if action == "open" and delivered:
+                self._store_platform("记录送达的", event.title, opening_delivered)
+            elif action == "close" and outcome is None:
+                self._settle_recovery(event)
+        return delivered
 
     def _load_states(self) -> dict[str, dict[str, Any]]:
         """Restore failures/cooldowns without restoring a half-sent webhook flag."""
@@ -227,36 +609,57 @@ class AlertEngine:
             except (TypeError, ValueError):
                 slow = False
         key = self._key(target)
+        self._slow_streaks[key] = self._slow_streaks.get(key, 0) + 1 if slow else 0
+
+    def process(
+        self, target: dict[str, Any], result: dict[str, Any], *, ticket: Ticket | None = None, epoch: int | None = None,
+    ) -> str | None:
+        """Process one result, without holding state locks during webhook I/O.
+
+        The platform rules come first (a baseline outage holds device alerts), but their
+        notifications are sent after the device's own: a real fault never queues behind
+        them. While the scheduler runs its platform worker sends them; otherwise this
+        thread does, but a backlog of retries is left to the timed check. ``ticket`` was
+        issued when the check began (or name its ``platform_epoch()``): without a valid one
+        the result has no effect.
+        """
+        if ticket is None and epoch is not None:
+            ticket = self.gate.issue(target, epoch=epoch)
+        self._platform_step(lambda: self.platform_events.observe(target, result, ticket=ticket))
+        try:
+            return self._process_device(target, result, ticket)
+        finally:
+            dispatch = self._platform_dispatch
+            # With a failing channel only news is worth a round of its own; retries have the timed check.
+            if self.platform_events.notice_due(fresh_only=self._platform_channel_failing) and not (dispatch is not None and dispatch()):
+                self._send_platform_notices(retries=1)
+
+    def _process_device(
+        self, target: dict[str, Any], result: dict[str, Any], ticket: Ticket | None = None,
+    ) -> str | None:
+        baseline_down = self.platform_events.holds_device_alert(target)
         with self._lock:
-            self._slow_streaks[key] = self._slow_streaks.get(key, 0) + 1 if slow else 0
+            with held(ticket) as valid:
+                if not valid:
+                    return None
+                if ticket is not None:
+                    target = self._with_current_switches(target)
+                action, content = self._judge_device(target, result, baseline_down)
+            self._persist_unsaved_locked()  # not while the gate is held
 
-    def process(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
-        """Process one result, without holding state locks during webhook I/O."""
-        self._update_slow_streak(target, result)
-        t_name = str(target.get("name", ""))
-        if t_name:
-            with self._lock:
-                self._latest_status_by_name[t_name] = str(result.get("status", "unknown"))
-                self._targets_by_name.setdefault(t_name, target.copy())
-                down_ancestor = (
-                    find_down_ancestor(target, self._latest_status_by_name, self._targets_by_name)
-                    if result.get("status") == "down"
-                    else None
-                )
-            if down_ancestor:
-                self.logger.info("目标 %s 因上游 %s 故障，已抑制重复告警", t_name, down_ancestor)
-                return None
-
-        if is_target_muted(target):
+        if action == "ancestor":
+            self.logger.info("目标 %s 因上游 %s 故障，已抑制重复告警", target.get("name", ""), content)
             return None
-
-        with self._lock:
-            action, content = self._reserve_notification(target, result)
-
+        if action == "baseline":
+            if content:  # once per hold episode, not every cycle
+                self.logger.info("目标 %s 因全部内网基准点异常，已暂缓告警", content)
+            return None
+        if action == "muted":
+            return None
         if action is None:
             # Check performance / SNMP resource / TLS expiry warnings on healthy checks.
             if target.get("alert_enabled", True) and result.get("status") == "up":
-                return self._maybe_send_warning(target, result)
+                return self._maybe_send_warning(target, result, ticket)
             return None
 
         if action == "correlation":
@@ -296,7 +699,44 @@ class AlertEngine:
             return "alert" if corrected else "recovery"
         return action if delivered else None
 
-    def _maybe_send_warning(self, target: dict[str, Any], result: dict[str, Any]) -> str | None:
+    def _with_current_switches(self, target: dict[str, Any]) -> dict[str, Any]:
+        """The target as it was checked, but with the alert switches as they are now."""
+        current = self._targets_by_name.get(str(target.get("name", "")))
+        if current is None or self._key(current) != self._key(target):
+            return target
+        switches = ("alert_enabled", "muted_until")
+        return {**{key: value for key, value in target.items() if key not in switches},
+                **{key: current[key] for key in switches if key in current}}
+
+    def _judge_device(
+        self, target: dict[str, Any], result: dict[str, Any], baseline_down: bool,
+    ) -> tuple[str | None, str]:
+        """Take one result into account and reserve what to send. In memory only: the gate is held."""
+        self._update_slow_streak(target, result)
+        t_name = str(target.get("name", ""))
+        if t_name:
+            self._latest_status_by_name[t_name] = str(result.get("status", "unknown"))
+            self._targets_by_name.setdefault(t_name, target.copy())
+            if result.get("status") == "down" and (
+                    ancestor := find_down_ancestor(target, self._latest_status_by_name, self._targets_by_name)):
+                return "ancestor", str(ancestor)
+        if baseline_down:
+            key = self._key(target)
+            first = key not in self._baseline_hold_logged
+            self._baseline_hold_logged.add(key)
+            return "baseline", t_name if first else ""
+        if is_target_muted(target):
+            return "muted", ""
+        return self._reserve_notification(target, result)
+
+    def _persist_unsaved_locked(self) -> None:
+        while self._unsaved:
+            key = self._unsaved.pop()
+            self._persist_state_locked(key, self._states[key])
+
+    def _maybe_send_warning(
+        self, target: dict[str, Any], result: dict[str, Any], ticket: Ticket | None = None,
+    ) -> str | None:
         try:
             required = max(1, int(self.settings.get("slow_warning_consecutive", 3) or 1))
         except (TypeError, ValueError):
@@ -311,7 +751,9 @@ class AlertEngine:
         key = self._key(target)
         now = datetime.now()
         cooldown = timedelta(minutes=max(5, int(self.settings.get("cooldown_minutes", 5))))
-        with self._lock:
+        with self._lock, held(ticket) as valid:
+            if not valid:
+                return None
             last = self._warning_cooldowns.get(key)
             if last is not None and now - last < cooldown:
                 return None
@@ -328,6 +770,9 @@ class AlertEngine:
         """Atomically update health state and reserve one notification, if due."""
         if not target.get("alert_enabled", True):
             return None, ""
+        if result["status"] == "unknown":
+            # R2.1: an unknown result neither opens nor closes an incident.
+            return None, ""
         key = self._key(target)
         state = self._states.setdefault(
             key, {
@@ -339,12 +784,12 @@ class AlertEngine:
             if state["alerted"] and self.settings.get("send_recovery_notification", True):
                 if not state["notifying"]:
                     state["notifying"] = "recovery"
-                    self._persist_state_locked(key, state)
+                    self._unsaved.add(key)
                     return "recovery", self._recovery_message(target, result)
                 return None, ""
             if not state["notifying"]:
                 state.update({"failures": 0, "alerted": False, "last_alert": None})
-                self._persist_state_locked(key, state)
+                self._unsaved.add(key)
             return None, ""
 
         state["failures"] += 1
@@ -367,7 +812,7 @@ class AlertEngine:
                 if len(distinct_names) >= corr_threshold:
                     state["alerted"] = True
                     state["last_alert"] = now
-                    self._persist_state_locked(key, state)
+                    self._unsaved.add(key)
                     if self._last_correlation_alert is None or now - self._last_correlation_alert >= cooldown:
                         self._last_correlation_alert = now
                         return "correlation", self._correlation_message(distinct_names, result.get("check_time", ""))
@@ -375,9 +820,9 @@ class AlertEngine:
                     return None, ""
 
             state["notifying"] = "alert"
-            self._persist_state_locked(key, state)
+            self._unsaved.add(key)
             return "alert", self._failure_message(target, result, state["failures"])
-        self._persist_state_locked(key, state)
+        self._unsaved.add(key)
         return None, ""
 
     @staticmethod
@@ -404,6 +849,34 @@ class AlertEngine:
             f"> **检测类型**：{target['check_type'].upper()}\n"
             f"{detail_line}"
             f"> **时间**：{result['check_time']}"
+        )
+
+    @staticmethod
+    def _platform_message(action: str, event: PlatformEvent, stamp: str) -> str:
+        names = list(event.affected)
+        listed = "、".join(names[:_PLATFORM_LIST_LIMIT])
+        if len(names) > _PLATFORM_LIST_LIMIT:
+            listed += f" 等 {len(names) - _PLATFORM_LIST_LIMIT} 项"
+        prefix = "【平台事件】" if action == "open" else "【平台恢复】"
+        # Closing an event whose open notification never arrived: say what it was.
+        missed = "（此前的平台事件通知未能送达）\n" if action == "close" and not event.open_notified \
+            and not event.in_flight else ""
+        # Over does not mean everything is fine: some may fail for another reason, or be too few.
+        left = event.remaining if action == "close" else ()
+        still = f"> **仍无法采集**：{'、'.join(left[:_PLATFORM_LIST_LIMIT])}" \
+                f"{f' 等 {len(left) - _PLATFORM_LIST_LIMIT} 项' if len(left) > _PLATFORM_LIST_LIMIT else ''}\n" \
+            if left else ""
+        unseen = event.unseen if action == "close" else ()
+        silent = f"> **重启后尚无检测结果**：{'、'.join(unseen[:_PLATFORM_LIST_LIMIT])}" \
+                 f"{f' 等 {len(unseen) - _PLATFORM_LIST_LIMIT} 项' if len(unseen) > _PLATFORM_LIST_LIMIT else ''}\n" \
+            if unseen else ""
+        return (
+            f"{prefix}{event.title}\n"
+            f"{missed}"
+            f"> **受影响检查项**：{listed or '-'}\n"
+            f"{still}"
+            f"{silent}"
+            f"> **时间**：{stamp}"
         )
 
     @staticmethod

@@ -37,7 +37,7 @@ _INCIDENTS_CACHE_SECONDS = 60.0
 _SAFE_TARGET_FIELDS = (
     "key", "name", "address", "check_type", "device_role", "group", "parent",
     "status", "stale", "latency", "error_msg", "check_time", "detail", "metrics",
-    "asset_tag", "location", "owner", "warranty_until",
+    "error_kind", "error_kind_label", "asset_tag", "location", "owner", "warranty_until",
 )
 
 
@@ -71,6 +71,9 @@ def sanitize_target_rows(
             "check_time": str(snap.get("check_time") or ""),
             "detail": str(snap.get("detail") or ""),
             "metrics": snap.get("metrics") if isinstance(snap.get("metrics"), dict) else {},
+            # The hint is deliberately not exposed on the LAN: it describes the local machine's setup.
+            "error_kind": str(snap.get("error_kind") or ""),
+            "error_kind_label": str(snap.get("error_kind_label") or ""),
             "asset_tag": str(target.get("asset_tag") or ""),
             "location": str(target.get("location") or ""),
             "owner": str(target.get("owner") or ""),

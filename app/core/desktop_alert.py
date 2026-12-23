@@ -42,6 +42,10 @@ class DesktopAlertPolicy:
         """Drop state for deleted or locally disabled targets after a config save."""
         enabled_keys = {self._key(target) for target in targets if self._is_enabled(target)}
         self._states = {key: state for key, state in self._states.items() if key in enabled_keys}
+        for target in targets:  # not monitored for a while: failures from before are not in a row
+            state = self._states.get(self._key(target))
+            if state is not None and not target.get("enabled", True) and not state["outage_open"]:
+                state["failures"] = 0
 
     @staticmethod
     def _key(target: dict[str, Any]) -> str:
@@ -61,8 +65,11 @@ class DesktopAlertPolicy:
             self._states.pop(key, None)
             return None
 
-        state = self._states.setdefault(key, {"failures": 0, "outage_open": False})
         status = str(result.get("status", "unknown")).lower()
+        if status == "unknown":
+            # R2.1: unknown neither opens nor closes an incident.
+            return None
+        state = self._states.setdefault(key, {"failures": 0, "outage_open": False})
         if status == "up":
             was_open = bool(state["outage_open"])
             state["failures"] = 0

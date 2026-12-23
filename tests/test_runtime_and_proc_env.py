@@ -41,7 +41,7 @@ class ProcEnvAndRuntimeTests(unittest.TestCase):
         from app.core import ping_check
 
         frozen_env = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/tmp/_MEI123", "LD_LIBRARY_PATH_ORIG": "/usr/lib"}
-        done = mock.Mock(returncode=0, stdout="rtt min/avg/max/mdev = 0.1/0.2/0.3/0.0 ms", stderr="")
+        done = mock.Mock(returncode=0, stdout="64 bytes from x: ttl=64 time=0.1 ms\nrtt min/avg/max/mdev = 0.1/0.2/0.3/0.0 ms", stderr="")
         with mock.patch.dict("os.environ", frozen_env, clear=True), mock.patch("sys.platform", "linux"), \
                 mock.patch("sys.frozen", True, create=True), \
                 mock.patch("app.core.ping_check.platform.system", return_value="Linux"), \

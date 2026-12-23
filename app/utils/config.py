@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -12,8 +14,37 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from app.utils.fs_retry import replace_with_retry
+
 
 CONFIG_VERSION = 3
+CONFIG_VERSION_HINT = (
+    "请把 config_version 改回原来的整数版本号（不确定时可删除该字段，程序会按最旧的配置版本升级），"
+    "或按回退指南恢复升级前备份。原配置与数据未做任何修改。"
+)
+
+
+class ConfigVersionError(ValueError):
+    """settings.json holds a config_version that is not an integer version number."""
+
+
+def parse_config_version(raw: Any) -> int:
+    """The one parser of ``config_version`` (ConfigManager and the upgrade guard both use it).
+
+    A missing value (None) is v1, from before versioning; an int, an integral float or a
+    numeric string is that number. Anything else (bool, "abc", 3.5, ...) raises
+    ConfigVersionError instead of passing for an old config.
+    """
+    if raw is None:
+        return 1
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if isinstance(raw, float) and raw.is_integer():
+        return int(raw)
+    if isinstance(raw, str) and re.fullmatch(r"\s*[+-]?\d+\s*", raw):
+        return int(raw)
+    shown = json.dumps(raw, ensure_ascii=False) if isinstance(raw, (str, bool, int, float, list, dict)) else repr(raw)
+    raise ConfigVersionError(f"config_version 无法识别：{shown}")
 
 # The app targets offline intranets: ship only a LAN example, never a public
 # address that would show as down (and alert) on every fresh install.
@@ -74,6 +105,10 @@ DEFAULT_SETTINGS = {
     "slow_warning_consecutive": 3,
     # Multi-target correlation hint threshold (C02); 0 = disabled
     "correlation_alert_threshold": 3,
+    # Platform events for unknown results (V4.2 R2.1/R2.2)
+    "unknown_escalate_cycles": 5,
+    "unknown_escalate_percent": 20,
+    "aggregate_min_checks": 3,
     # One-time flag so the shortcut offer dialog is shown only once (C14)
     "shortcut_offered": False,
     # Startup view: "wall" (monitoring wall) or "workbench" (main workbench)
@@ -122,11 +157,7 @@ REDACTED_TARGET_KEYS = (
 
 def migrate_settings_dict(saved: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """Upgrade a loaded settings dict to CONFIG_VERSION with backward-compatible defaults."""
-    raw_ver = saved.get("config_version")
-    try:
-        current_ver = int(raw_ver) if raw_ver is not None else 1
-    except (TypeError, ValueError):
-        current_ver = 1
+    current_ver = parse_config_version(saved.get("config_version"))  # ConfigVersionError if unreadable
     merged = deepcopy(DEFAULT_SETTINGS)
     merged.update(saved)
     migrated = current_ver < CONFIG_VERSION
@@ -184,8 +215,8 @@ class ConfigManager:
         if not self.settings_path.exists():
             self.save_settings(deepcopy(DEFAULT_SETTINGS))
 
-    def _backup_before_migration(self, from_ver: int, to_ver: int) -> Path | None:
-        """Snapshot existing config files into config/backups/ before an in-place upgrade."""
+    def _backup_before_migration(self, from_ver: int, to_ver: int) -> Path:
+        """Snapshot existing config files into config/backups/ before an in-place upgrade; fail closed."""
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         backup_dir = self.config_dir / "backups" / f"pre-migrate-v{from_ver}-to-v{to_ver}-{stamp}"
         try:
@@ -194,8 +225,12 @@ class ConfigManager:
                 if candidate.exists():
                     shutil.copy2(candidate, backup_dir / candidate.name)
             return backup_dir
-        except OSError:
-            return None
+        except OSError as exc:
+            from app.utils.upgrade_guard import UpgradeBlocked  # lazy: upgrade_guard imports this module
+
+            raise UpgradeBlocked(
+                f"升级前备份失败：{exc}", "原配置与数据未做任何修改。请检查磁盘与权限后重新启动。"
+            ) from exc
 
     def load_targets(self) -> list[dict[str, Any]]:
         self.ensure_files()
@@ -210,16 +245,39 @@ class ConfigManager:
         saved = self._read_json(self.settings_path, {})
         if not isinstance(saved, dict):
             return deepcopy(DEFAULT_SETTINGS)
-        old_ver_raw = saved.get("config_version")
         try:
-            old_ver = int(old_ver_raw) if old_ver_raw is not None else 1
-        except (TypeError, ValueError):
-            old_ver = 1
+            old_ver = parse_config_version(saved.get("config_version"))
+        except ConfigVersionError as exc:
+            from app.utils.upgrade_guard import UpgradeBlocked  # lazy: upgrade_guard imports this module
+
+            raise UpgradeBlocked(f"配置文件 {self.settings_path} 的 {exc}", CONFIG_VERSION_HINT) from exc
         settings, migrated = migrate_settings_dict(saved)
         if migrated:
             self._backup_before_migration(old_ver, CONFIG_VERSION)
             self._write_json(self.settings_path, settings)
         return settings
+
+    def migrate_settings_file(self, *, pre_upgrade_backup: Path) -> bool:
+        """The config step of the guarded upgrade: rewrite settings.json at CONFIG_VERSION.
+
+        The verified pre-upgrade backup already holds these exact files, so no
+        config/backups snapshot is taken here (it would only need more room). Returns
+        True when the file was migrated.
+        """
+        if not self.settings_path.is_file():
+            return False
+        try:
+            saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except ValueError:
+            return False  # unreadable JSON: load_settings keeps a .broken copy and starts from defaults
+        if not isinstance(saved, dict):
+            return False
+        settings, migrated = migrate_settings_dict(saved)
+        if migrated:
+            self._write_json(self.settings_path, settings)
+            logging.getLogger("network_monitor.upgrade").info(
+                "配置文件已升级到 v%d（原文件保存在升级前备份 %s）", CONFIG_VERSION, pre_upgrade_backup)
+        return migrated
 
     def save_settings(self, settings: dict[str, Any]) -> None:
         merged = deepcopy(DEFAULT_SETTINGS)
@@ -280,7 +338,7 @@ class ConfigManager:
                 os.fsync(file.fileno())
             if path.exists():
                 shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
-            os.replace(temporary_path, path)
+            replace_with_retry(temporary_path, path)  # rides out a brief antivirus/indexer lock
             temporary_path = None
         finally:
             if temporary_path is not None:

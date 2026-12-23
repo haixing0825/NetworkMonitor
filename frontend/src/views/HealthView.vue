@@ -1,0 +1,133 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { api, isReadonlyMode } from "../api/client";
+import { useMonitorStore } from "../stores/monitor";
+import type { PlatformHealth } from "../types/monitor";
+import { KIND_LABELS } from "../utils/kinds";
+import NmSettingsGroup from "../components/ui/NmSettingsGroup.vue";
+import NmSettingsRow from "../components/ui/NmSettingsRow.vue";
+
+const POLL_MS = 10_000;
+const STALL_AGE_S = 60;
+
+const store = useMonitorStore();
+const health = ref<PlatformHealth | null>(null);
+const loadError = ref("");
+let timer: ReturnType<typeof setInterval> | null = null;
+
+let loading = false;
+async function load(): Promise<void> {
+  if (loading) return; // a slow response must not stack requests or be overwritten by an older one
+  loading = true;
+  try {
+    const data = await api.get<PlatformHealth>("/platform-health");
+    health.value = data;
+    store.applyPlatformHealth(data);
+    loadError.value = "";
+  } catch (error) {
+    loadError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    loading = false;
+  }
+}
+
+onMounted(() => {
+  if (isReadonlyMode()) return;
+  void load();
+  timer = setInterval(() => { void load(); }, POLL_MS);
+});
+onUnmounted(() => {
+  if (timer) clearInterval(timer);
+  timer = null;
+});
+
+const gb = (bytes: number | null | undefined) => (bytes === null || bytes === undefined ? "-" : `${(bytes / 1024 ** 3).toFixed(1)} GB`);
+const age = computed(() => health.value?.scheduler.heartbeat_age_s ?? null);
+const stalled = computed(() => age.value !== null && age.value > STALL_AGE_S);
+const backlogged = computed(() => (health.value?.scheduler.due_backlog ?? 0) > 0);
+const kindRows = computed(() => Object.keys(KIND_LABELS).map((kind) => ({
+  kind, label: KIND_LABELS[kind][0], count: health.value?.collection.by_kind?.[kind] ?? 0,
+})));
+</script>
+
+<template>
+  <main class="page-body">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">平台健康</h1>
+        <p class="page-subtitle">监控平台自身是否在正常工作；每 10 秒自动刷新。</p>
+      </div>
+    </div>
+
+    <p v-if="loadError" class="form-error" role="alert">{{ loadError }}</p>
+    <p v-else-if="!health" class="muted-text">加载中…</p>
+
+    <template v-if="health">
+      <NmSettingsGroup title="调度与采集">
+        <NmSettingsRow title="调度心跳">
+          <span class="num" :class="{ bad: stalled }" data-test="heartbeat">
+            {{ age === null ? "暂无心跳" : `${Math.round(age)} 秒前` }}
+          </span>
+          <span v-if="stalled" class="flag bad">调度可能已停滞</span>
+        </NmSettingsRow>
+        <NmSettingsRow title="积压" :description="`执行中 ${health.scheduler.in_flight}`">
+          <span class="num" :class="{ bad: backlogged }" data-test="backlog">{{ health.scheduler.due_backlog }}</span>
+          <span v-if="backlogged" class="flag bad">有任务到期未执行</span>
+        </NmSettingsRow>
+        <NmSettingsRow title="最后成功采集">
+          <span class="num">{{ health.last_success_at ?? "7 天内无成功采集" }}</span>
+        </NmSettingsRow>
+      </NmSettingsGroup>
+
+      <NmSettingsGroup title="本机资源">
+        <NmSettingsRow title="存储错误" :description="health.storage_errors.last ? `${health.storage_errors.last.time} ${health.storage_errors.last.target}：${health.storage_errors.last.error}` : ''">
+          <span class="num" :class="{ bad: health.storage_errors.count > 0 }">{{ health.storage_errors.count }}</span>
+        </NmSettingsRow>
+        <NmSettingsRow title="磁盘余量" :description="health.disk.path">
+          <span class="num">{{ gb(health.disk.free_bytes) }} / {{ gb(health.disk.total_bytes) }}</span>
+        </NmSettingsRow>
+        <NmSettingsRow title="最近可用备份" :description="health.latest_backup?.problem || (health.latest_backup?.path ?? '')">
+          <span v-if="health.latest_backup?.restorable === false">默认恢复不可用</span>
+          <span v-else-if="health.latest_backup" class="num">{{ health.latest_backup.created_at ?? "-" }}{{ health.latest_backup.config_only ? " · 仅配置" : "" }}</span>
+          <span v-else>暂无可用备份</span>
+        </NmSettingsRow>
+        <NmSettingsRow title="通知失败" :description="health.notifications.last ? `${health.notifications.last.time} ${health.notifications.last.channel}：${health.notifications.last.error}` : '近 24 小时'">
+          <span class="num" :class="{ bad: health.notifications.count_24h > 0 }">{{ health.notifications.count_24h }}</span>
+        </NmSettingsRow>
+      </NmSettingsGroup>
+
+      <NmSettingsGroup title="采集结果分类">
+        <NmSettingsRow v-for="row in kindRows" :key="row.kind" :title="row.label">
+          <span class="num" :data-kind="row.kind">{{ row.count }}</span>
+        </NmSettingsRow>
+        <NmSettingsRow title="数据过期">
+          <span class="num">{{ health.collection.stale }}</span>
+        </NmSettingsRow>
+      </NmSettingsGroup>
+
+      <NmSettingsGroup v-if="health.collection.unknown_checks.length" title="状态未知的检测项" footer="这些检测项因本机采集问题无法判断，不代表设备故障。">
+        <NmSettingsRow v-for="c in health.collection.unknown_checks" :key="`${c.name}-${c.check_type}`" :title="c.name" :description="c.hint">
+          <span class="unknown-check">{{ c.label || "未知" }}</span>
+        </NmSettingsRow>
+      </NmSettingsGroup>
+
+      <NmSettingsGroup title="平台事件">
+        <NmSettingsRow v-for="e in health.platform_events.open" :key="e.rule_key" :title="e.title" :description="e.affected.join('、')">
+          <span class="flag bad">进行中</span>
+        </NmSettingsRow>
+        <NmSettingsRow v-for="e in health.platform_events.recent" :key="`${e.rule_key}-${e.opened_at}`" :title="e.title" :description="`${e.opened_at ?? ''} → ${e.closed_at ?? ''}`">
+          <span class="muted-text">已恢复</span>
+        </NmSettingsRow>
+        <NmSettingsRow v-if="!health.platform_events.open.length && !health.platform_events.recent.length" title="暂无平台事件">
+          <span class="muted-text">-</span>
+        </NmSettingsRow>
+      </NmSettingsGroup>
+    </template>
+  </main>
+</template>
+
+<style scoped>
+.bad { color: var(--danger); font-weight: 600; }
+.flag { font-size: 12px; }
+.unknown-check { font-size: 13px; color: var(--warn); font-weight: 600; }
+</style>

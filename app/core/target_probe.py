@@ -6,6 +6,7 @@ from typing import Any
 
 from app.core import http_check, ping_check, snmp_check, tcp_check
 from app.core.desktop_alert import as_bool
+from app.core.result_kinds import INTERNAL, make_result
 
 
 def probe_target_once(target: dict[str, Any], settings: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -14,7 +15,7 @@ def probe_target_once(target: dict[str, Any], settings: dict[str, Any] | None = 
     check_type = str(target.get("check_type", "ping")).lower()
     address = str(target.get("address", "")).strip()
     if not address:
-        return {"status": "down", "latency": None, "error_msg": "请先填写目标地址", "detail": ""}
+        return make_result(INTERNAL, error_msg="请先填写目标地址", detail="")
     if check_type == "ping":
         return ping_check.check(
             address,
@@ -44,7 +45,7 @@ def probe_target_once(target: dict[str, Any], settings: dict[str, Any] | None = 
             v3_priv_key=str(target.get("snmp_v3_priv_key", "")),
             critical_ports=target.get("snmp_critical_ports", ""),
         )
-    return {"status": "down", "latency": None, "error_msg": f"不支持的检测类型：{check_type}", "detail": ""}
+    return make_result(INTERNAL, error_msg=f"不支持的检测类型：{check_type}", detail="")
 
 
 def extract_snmp_sys_name(detail: str) -> str:

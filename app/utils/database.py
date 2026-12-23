@@ -5,11 +5,29 @@ import json
 import sqlite3
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+from app.core.result_kinds import KIND_LABELS, ensure_kind
+from app.version import APP_VERSION
+
+SCHEMA_VERSION = 4
+
+
+def schema_state() -> dict[str, str]:
+    """The app_state rows apply_schema upserts on every run."""
+    return {"schema_version": str(SCHEMA_VERSION), "last_app_version": APP_VERSION}
+
+
+# app_state key: a random id that says which database this is, whatever its rows are. A new database
+# gets one when it is created; an upgrade gives the database it produces a new one and records it.
+DATABASE_IDENTITY_KEY = "database_identity"
+
+
+def new_database_identity() -> str:
+    return uuid.uuid4().hex
 
 
 def _decode_metrics(raw: Any) -> dict[str, Any]:
@@ -22,6 +40,154 @@ def _decode_metrics(raw: Any) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
     except (ValueError, TypeError):
         return {}
+
+
+def apply_schema(connection: sqlite3.Connection) -> None:
+    """Create or upgrade every table in place; safe to run repeatedly.
+
+    Ends by stamping ``user_version`` with SCHEMA_VERSION (never lowering it) and
+    recording the running app version in ``app_state.last_app_version``.
+    """
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS check_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_name TEXT NOT NULL,
+            target_addr TEXT NOT NULL,
+            check_type TEXT NOT NULL,
+            status TEXT NOT NULL,
+            latency REAL,
+            error_msg TEXT,
+            check_time TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_history_time ON check_history(check_time)")
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_history_target_latest
+        ON check_history(target_name, target_addr, check_type, id DESC)
+        """
+    )
+    # The monitor wall aggregates at most 24 hours for configured
+    # targets.  This index keeps that bounded read responsive even
+    # when the local history has grown over several weeks.
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_history_target_time
+        ON check_history(target_name, target_addr, check_type, check_time)
+        """
+    )
+    # Non-destructive migration: older databases predate the SNMP
+    # detail column, so retain their history and add it in place.
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(check_history)")}
+    if "detail" not in columns:
+        connection.execute("ALTER TABLE check_history ADD COLUMN detail TEXT")
+    if "metrics_json" not in columns:
+        connection.execute("ALTER TABLE check_history ADD COLUMN metrics_json TEXT")
+    if "error_kind" not in columns:
+        connection.execute("ALTER TABLE check_history ADD COLUMN error_kind TEXT")
+
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inspection_runs (
+            run_id TEXT PRIMARY KEY,
+            inspection_type TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            status TEXT NOT NULL,
+            target_count INTEGER NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inspection_items (
+            run_id TEXT NOT NULL,
+            target_key TEXT NOT NULL,
+            target_name TEXT NOT NULL,
+            target_addr TEXT NOT NULL,
+            check_type TEXT NOT NULL,
+            status TEXT NOT NULL,
+            latency REAL,
+            error_msg TEXT,
+            detail TEXT,
+            check_time TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (run_id, target_key),
+            FOREIGN KEY (run_id) REFERENCES inspection_runs(run_id)
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inspection_started ON inspection_runs(inspection_type, started_at DESC)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inspection_items_status ON inspection_items(run_id, status)"
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS alert_states (
+            target_key TEXT PRIMARY KEY,
+            failures INTEGER NOT NULL,
+            alerted INTEGER NOT NULL,
+            last_alert TEXT,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    # Small durable key-value bag for cross-restart flags such as
+    # "the daily report for YYYY-MM-DD was already sent".
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS app_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS incident_notes (
+            incident_id TEXT PRIMARY KEY,
+            resolution TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS platform_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rule_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            detail_json TEXT NOT NULL DEFAULT '[]',
+            opened_at TEXT NOT NULL,
+            closed_at TEXT,
+            open_notified INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    # Development databases created before the column existed (SCHEMA_VERSION 4 is unreleased).
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(platform_events)")}
+    if "open_notified" not in columns:
+        connection.execute("ALTER TABLE platform_events ADD COLUMN open_notified INTEGER NOT NULL DEFAULT 0")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_platform_events_open ON platform_events(rule_key, closed_at)"
+    )
+    now = datetime.now().isoformat(timespec="seconds")
+    connection.executemany(
+        """INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
+        [(key, value, now) for key, value in schema_state().items()],
+    )
+    connection.execute("INSERT OR IGNORE INTO app_state (key, value, updated_at) VALUES (?, ?, ?)",
+                       (DATABASE_IDENTITY_KEY, new_database_identity(), now))
+    current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if current_version < SCHEMA_VERSION:
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    connection.commit()
 
 
 class MonitorDatabase:
@@ -49,22 +215,6 @@ class MonitorDatabase:
         connection.execute("PRAGMA busy_timeout = 5000")
         return connection
 
-    def _backup_before_migration(self, connection: sqlite3.Connection, from_ver: int) -> Path | None:
-        """Create a consistent SQLite backup copy before upgrading an older schema."""
-        backup_dir = self.db_path.parent / "backups"
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_path = backup_dir / f"{self.db_path.name}.pre-v{SCHEMA_VERSION}-from-v{from_ver}-{stamp}.bak"
-        try:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            dest = sqlite3.connect(backup_path, timeout=5.0)
-            try:
-                connection.backup(dest)
-            finally:
-                dest.close()
-            return backup_path
-        except Exception:
-            return None
-
     def get_schema_version(self) -> int:
         """Return the current SQLite PRAGMA user_version integer."""
         connection = self._connect()
@@ -77,133 +227,20 @@ class MonitorDatabase:
     def initialize(self) -> None:
         connection = self._connect()
         try:
-            existing_tables = {
-                str(r[0])
-                for r in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            }
-            cur_ver_row = connection.execute("PRAGMA user_version").fetchone()
-            current_version = int(cur_ver_row[0]) if cur_ver_row else 0
-            if existing_tables and current_version < SCHEMA_VERSION:
-                self._backup_before_migration(connection, current_version)
+            has_tables = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+            ).fetchone()
+            current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if has_tables and current_version < SCHEMA_VERSION:
+                # Imported here: upgrade_guard imports SCHEMA_VERSION from this module.
+                from app.utils.upgrade_guard import UpgradeBlocked
 
+                raise UpgradeBlocked(
+                    "数据库需要升级，但未经过升级前检查",
+                    "请通过网哨主程序启动以完成带备份的升级。",
+                )
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS check_history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    target_name TEXT NOT NULL,
-                    target_addr TEXT NOT NULL,
-                    check_type TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    latency REAL,
-                    error_msg TEXT,
-                    check_time TEXT NOT NULL
-                )
-                """
-            )
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_history_time ON check_history(check_time)")
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_history_target_latest
-                ON check_history(target_name, target_addr, check_type, id DESC)
-                """
-            )
-            # The monitor wall aggregates at most 24 hours for configured
-            # targets.  This index keeps that bounded read responsive even
-            # when the local history has grown over several weeks.
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_history_target_time
-                ON check_history(target_name, target_addr, check_type, check_time)
-                """
-            )
-            # Non-destructive migration: older databases predate the SNMP
-            # detail column, so retain their history and add it in place.
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(check_history)")}
-            if "detail" not in columns:
-                connection.execute("ALTER TABLE check_history ADD COLUMN detail TEXT")
-            if "metrics_json" not in columns:
-                connection.execute("ALTER TABLE check_history ADD COLUMN metrics_json TEXT")
-
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS inspection_runs (
-                    run_id TEXT PRIMARY KEY,
-                    inspection_type TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    finished_at TEXT,
-                    status TEXT NOT NULL,
-                    target_count INTEGER NOT NULL
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS inspection_items (
-                    run_id TEXT NOT NULL,
-                    target_key TEXT NOT NULL,
-                    target_name TEXT NOT NULL,
-                    target_addr TEXT NOT NULL,
-                    check_type TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    latency REAL,
-                    error_msg TEXT,
-                    detail TEXT,
-                    check_time TEXT,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (run_id, target_key),
-                    FOREIGN KEY (run_id) REFERENCES inspection_runs(run_id)
-                )
-                """
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_inspection_started ON inspection_runs(inspection_type, started_at DESC)"
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_inspection_items_status ON inspection_items(run_id, status)"
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS alert_states (
-                    target_key TEXT PRIMARY KEY,
-                    failures INTEGER NOT NULL,
-                    alerted INTEGER NOT NULL,
-                    last_alert TEXT,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            # Small durable key-value bag for cross-restart flags such as
-            # "the daily report for YYYY-MM-DD was already sent".
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS app_state (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS incident_notes (
-                    incident_id TEXT PRIMARY KEY,
-                    resolution TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            if current_version < SCHEMA_VERSION:
-                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                connection.execute(
-                    """INSERT INTO app_state (key, value, updated_at)
-                    VALUES ('schema_version', ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
-                    (str(SCHEMA_VERSION), self._timestamp()),
-                )
-            connection.commit()
+            apply_schema(connection)
         finally:
             connection.close()
 
@@ -219,6 +256,173 @@ class MonitorDatabase:
         if isinstance(value, datetime):
             return value.isoformat(timespec="seconds")
         return value
+
+    def open_platform_event(
+        self, event: Any, opened_at: str, *, notified: bool = False, detail: dict[str, Any] | None = None,
+        merges: Any = (),
+    ) -> int:
+        """Record a newly opened platform event (an ``app.core.platform_events.PlatformEvent``).
+
+        ``merges`` are keyword sets for ``close_platform_event``: the events this one takes
+        over, closed in the same transaction. ``detail`` is stored next to the check names.
+        """
+        connection = self._connect()
+        try:
+            for close in merges:
+                self._close_platform_event(connection, **close)
+            cursor = connection.execute(
+                "INSERT INTO platform_events (rule_key, title, detail_json, opened_at, open_notified) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (event.rule_key, event.title, self._event_detail(event.affected, detail), opened_at, int(notified)),
+            )
+            connection.commit()
+            return int(cursor.lastrowid or 0)
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _event_detail(affected: Any, detail: dict[str, Any] | None) -> str:
+        """The plain list of names, or ``{"affected": [...], ...}`` when there is more to keep."""
+        names = list(affected or ())
+        extra = {key: value for key, value in (detail or {}).items() if value}
+        return json.dumps({"affected": names, **extra} if extra else names, ensure_ascii=False)
+
+    def update_platform_event(self, row_id: int, *, title: str, affected: Any, detail: dict[str, Any]) -> None:
+        """Checks have joined an open event."""
+        connection = self._connect()
+        try:
+            connection.execute(
+                "UPDATE platform_events SET title = ?, detail_json = ? WHERE id = ? AND closed_at IS NULL",
+                (title, self._event_detail(affected, detail), int(row_id)),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def mark_platform_event_notified(self, row_id: int) -> None:
+        """Record that the open notification of this event row reached the operator."""
+        connection = self._connect()
+        try:
+            connection.execute("UPDATE platform_events SET open_notified = 1 WHERE id = ?", (int(row_id),))
+            connection.commit()
+        finally:
+            connection.close()
+
+    def undelivered_platform_recoveries(self, since: str, limit: int = 200) -> list[dict[str, Any]]:
+        """Closed events whose recovery still has to be sent, newest first: closed after ``since``.
+        Same fields as ``list_platform_events(open_only=True)``."""
+        return self._platform_event_rows(
+            "WHERE closed_at >= ? AND detail_json LIKE '%\"recovery_pending\": true%'", (since,), limit, with_state=True)
+
+    def update_platform_recovery(self, row_id: int, *, title: str, affected: Any, detail: dict[str, Any]) -> None:
+        """The waiting recovery of a closed event is about fewer checks now; not once it is settled."""
+        connection = self._connect()
+        try:
+            connection.execute(
+                """UPDATE platform_events SET title = ?, detail_json = ?
+                WHERE id = ? AND detail_json LIKE '%"recovery_pending": true%'""",
+                (title, self._event_detail(affected, detail), int(row_id)),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def settle_platform_recovery(self, row_id: int) -> None:
+        """The recovery of this event was delivered or is no longer worth sending."""
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT detail_json FROM platform_events WHERE id = ?", (int(row_id),)).fetchone()
+            detail = json.loads(row[0]) if row else None
+            if isinstance(detail, dict) and detail.pop("recovery_pending", None):
+                connection.execute("UPDATE platform_events SET detail_json = ? WHERE id = ?",
+                                   (json.dumps(detail, ensure_ascii=False), int(row_id)))
+                connection.commit()
+        finally:
+            connection.close()
+
+    def close_platform_event(
+        self, rule_key: str, closed_at: str, *, title: str | None = None, affected: Any = None,
+        row_id: int | None = None, note: str | None = None, detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Close the event row ``row_id`` (else the open row(s) of rule_key), optionally recording
+        the final title, affected checks, a note and what else to keep in detail_json."""
+        connection = self._connect()
+        try:
+            self._close_platform_event(connection, rule_key=rule_key, closed_at=closed_at, title=title,
+                                       affected=affected, row_id=row_id, note=note, detail=detail)
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _close_platform_event(
+        self, connection: sqlite3.Connection, *, rule_key: str, closed_at: str, title: str | None = None,
+        affected: Any = None, row_id: int | None = None, note: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        sets, params = ["closed_at = ?"], [closed_at]
+        if title is not None:
+            sets.append("title = ?")
+            params.append(title)
+        if affected is not None or note is not None or detail:
+            sets.append("detail_json = ?")
+            params.append(self._event_detail(affected, {**(detail or {}), "note": note}))
+        where, key = ("id = ?", int(row_id)) if row_id is not None else ("rule_key = ?", rule_key)
+        connection.execute(
+            f"UPDATE platform_events SET {', '.join(sets)} WHERE {where} AND closed_at IS NULL", (*params, key))
+
+    def last_success_time(self, now: datetime | None = None, days: int = 7) -> str | None:
+        """Newest check that reached its target (ok, or a clean timeout/refused); None if none in ``days``.
+
+        Bounded by check_time so SQLite walks idx_history_time backwards instead of scanning ~all rows.
+        """
+        since = ((now or datetime.now()) - timedelta(days=days)).isoformat(timespec="seconds")
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT check_time FROM check_history WHERE check_time >= ? "
+                "AND (error_kind IS NULL OR error_kind IN ('ok','timeout','refused')) "
+                "ORDER BY check_time DESC LIMIT 1", (since,),
+            ).fetchone()
+        finally:
+            connection.close()
+        return str(row[0]) if row else None
+
+    def list_platform_events(self, *, open_only: bool = False, closed_only: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+        """Newest first; ``affected`` is the list of check names stored with the event.
+        With ``open_only`` each row also has ``state``: what else was stored for a restart."""
+        where = "WHERE closed_at IS NULL" if open_only else "WHERE closed_at IS NOT NULL" if closed_only else ""
+        return self._platform_event_rows(where, (), limit, with_state=open_only)
+
+    def _platform_event_rows(
+        self, where: str, params: tuple[Any, ...], limit: int, *, with_state: bool,
+    ) -> list[dict[str, Any]]:
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                f"SELECT id, rule_key, title, detail_json, opened_at, closed_at, open_notified FROM platform_events {where} "
+                "ORDER BY id DESC LIMIT ?",
+                (*params, max(1, int(limit))),
+            ).fetchall()
+        finally:
+            connection.close()
+        events = []
+        for row_id, rule_key, title, detail_json, opened_at, closed_at, open_notified in rows:
+            try:
+                detail = json.loads(detail_json or "[]")
+            except ValueError:
+                detail = []
+            extra = detail if isinstance(detail, dict) else {}  # a plain list holds the names only
+            affected = extra.get("affected") if isinstance(detail, dict) else detail
+            merged = extra.get("merged_from")
+            events.append({
+                "id": int(row_id), "rule_key": str(rule_key), "title": str(title),
+                "affected": [str(name) for name in affected] if isinstance(affected, list) else [],
+                "opened_at": opened_at, "closed_at": closed_at, "open_notified": bool(open_notified),
+                "note": str(extra["note"]) if extra.get("note") is not None else None,
+                "merged_from": [str(rule) for rule in merged] if isinstance(merged, list) else [],
+                **({"state": extra} if with_state else {}),
+            })
+        return events
 
     def load_alert_states(self) -> dict[str, dict[str, Any]]:
         """Load the durable portion of alert state after an application restart."""
@@ -308,24 +512,33 @@ class MonitorDatabase:
         finally:
             connection.close()
 
-    def save_result(self, target: dict[str, Any], result: dict[str, Any]) -> None:
+    def save_result(
+        self, target: dict[str, Any], result: dict[str, Any], *, is_current: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Append one result to the history. ``is_current`` is asked once writing may begin, which can
+        take a while: if it says no, nothing is stored and False is returned."""
         metrics = dict(result.get("metrics") or {}) if isinstance(result.get("metrics"), dict) else {}
         if result.get("tls_days_left") is not None and "tls_days_left" not in metrics:
             metrics["tls_days_left"] = result["tls_days_left"]
         metrics_json = json.dumps(metrics, ensure_ascii=False, separators=(",", ":")) if metrics else ""
         connection = self._connect()
         try:
+            connection.execute("BEGIN IMMEDIATE")
+            if is_current is not None and not is_current():
+                return False
             connection.execute(
                 """INSERT INTO check_history
-                (target_name, target_addr, check_type, status, latency, error_msg, check_time, detail, metrics_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (target_name, target_addr, check_type, status, latency, error_msg, check_time, detail, metrics_json,
+                 error_kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     target["name"], target["address"], target["check_type"], result["status"],
                     result.get("latency"), result.get("error_msg", ""), result["check_time"],
-                    result.get("detail", ""), metrics_json,
+                    result.get("detail", ""), metrics_json, result.get("error_kind") or None,
                 ),
             )
             connection.commit()
+            return True
         finally:
             connection.close()
 
@@ -393,12 +606,13 @@ class MonitorDatabase:
             """SELECT
                 SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END)
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END)
             FROM inspection_items WHERE run_id = ?""", (run_id,),
         ).fetchone()
-        up, down, pending = (int(value or 0) for value in counts)
+        up, down, pending, unknown = (int(value or 0) for value in counts)
         total = int(run[2])
-        completed = up + down
+        completed = up + down + unknown
         status = "finished" if completed >= total else "running"
         finished_at = self._timestamp() if status == "finished" else None
         connection.execute(
@@ -416,6 +630,7 @@ class MonitorDatabase:
             "up": up,
             "down": down,
             "pending": pending,
+            "unknown": unknown,
         }
 
     def get_inspection_run(self, run_id: str) -> dict[str, Any] | None:
@@ -426,7 +641,8 @@ class MonitorDatabase:
                 """SELECT r.run_id, r.inspection_type, r.started_at, r.finished_at, r.status, r.target_count,
                     SUM(CASE WHEN i.status = 'up' THEN 1 ELSE 0 END) AS up_count,
                     SUM(CASE WHEN i.status = 'down' THEN 1 ELSE 0 END) AS down_count,
-                    SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END) AS pending_count
+                    SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                    SUM(CASE WHEN i.status = 'unknown' THEN 1 ELSE 0 END) AS unknown_count
                 FROM inspection_runs AS r
                 LEFT JOIN inspection_items AS i ON i.run_id = r.run_id
                 WHERE r.run_id = ?
@@ -436,9 +652,11 @@ class MonitorDatabase:
             if row is None:
                 return None
             total, up, down, pending = int(row[5]), int(row[6] or 0), int(row[7] or 0), int(row[8] or 0)
+            unknown = int(row[9] or 0)
             return {
                 "run_id": row[0], "inspection_type": row[1], "started_at": row[2], "finished_at": row[3],
-                "status": row[4], "total": total, "completed": up + down, "up": up, "down": down, "pending": pending,
+                "status": row[4], "total": total, "completed": up + down + unknown, "up": up, "down": down,
+                "pending": pending, "unknown": unknown,
             }
         finally:
             connection.close()
@@ -515,6 +733,21 @@ class MonitorDatabase:
         finally:
             connection.close()
 
+    @staticmethod
+    def _kind_fields(history: dict[str, Any] | None, stale: bool = False) -> dict[str, str]:
+        """error_kind plus its label/hint; legacy rows (NULL kind) are inferred from status."""
+        if not history:
+            return {"error_kind": "", "error_kind_label": "", "error_kind_hint": ""}
+        if stale:
+            # Staleness is a collection-quality mark, separate from the kinds.
+            return {
+                "error_kind": "", "error_kind_label": "数据过期",
+                "error_kind_hint": "最近一次结果已超过预期检测间隔，可能是检测未运行或被阻塞",
+            }
+        kind = str(ensure_kind({"status": history["status"], "error_kind": history.get("error_kind")})["error_kind"])
+        label, hint = KIND_LABELS.get(kind, ("", ""))
+        return {"error_kind": kind, "error_kind_label": label, "error_kind_hint": hint}
+
     def get_dashboard_snapshot(self, targets: list[dict[str, Any]], now: datetime | None = None) -> dict[str, Any]:
         """Build the dashboard view from saved results without new network I/O."""
         current_time = now or datetime.now()
@@ -547,7 +780,8 @@ class MonitorDatabase:
                 # scans every row of the target instead.
                 latest_rows = connection.execute(
                     """SELECT history.target_name, history.target_addr, history.check_type, history.status,
-                        history.latency, history.error_msg, history.check_time, history.detail, history.metrics_json
+                        history.latency, history.error_msg, history.check_time, history.detail, history.metrics_json,
+                        history.error_kind
                     FROM snapshot_targets AS t
                     JOIN check_history AS history ON history.id = (
                         SELECT h.id FROM check_history AS h
@@ -561,6 +795,7 @@ class MonitorDatabase:
                     f"{row[0]}|{row[1]}|{row[2]}": {
                         "status": row[3], "latency": row[4], "error_msg": row[5] or "", "check_time": row[6],
                         "detail": row[7] or "", "metrics": _decode_metrics(row[8]),
+                        "error_kind": row[9],
                     }
                     for row in latest_rows
                 }
@@ -598,6 +833,7 @@ class MonitorDatabase:
                 "check_time": history.get("check_time", "") if history else "",
                 "detail": history.get("detail", "") if history else "",
                 "metrics": history.get("metrics", {}) if history else {},
+                **self._kind_fields(history, stale),
                 "asset_tag": str(target.get("asset_tag") or ""),
                 "location": str(target.get("location") or ""),
                 "owner": str(target.get("owner") or ""),

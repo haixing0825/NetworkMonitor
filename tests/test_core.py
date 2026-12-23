@@ -206,7 +206,7 @@ class PingCheckRobustnessTests(unittest.TestCase):
 
         def fake_run(command, **kwargs):
             captured_kwargs.update(kwargs)
-            return subprocess.CompletedProcess(command, returncode=0, stdout="time=1ms", stderr="")
+            return subprocess.CompletedProcess(command, returncode=0, stdout="TTL=64 time=1ms", stderr="")
 
         with patch("app.core.ping_check.subprocess.run", side_effect=fake_run):
             result = ping_check.check("127.0.0.1")
@@ -220,7 +220,7 @@ class PingCheckRobustnessTests(unittest.TestCase):
 
         def fake_run(command, **kwargs):
             captured_command.extend(command)
-            return subprocess.CompletedProcess(command, returncode=0, stdout="Average = 5ms", stderr="")
+            return subprocess.CompletedProcess(command, returncode=0, stdout="Reply from x: TTL=64\nAverage = 5ms", stderr="")
 
         with patch("app.core.ping_check.subprocess.run", side_effect=fake_run):
             result = ping_check.check("127.0.0.1", count=4, timeout_ms=1000)
@@ -236,7 +236,7 @@ class PingCheckRobustnessTests(unittest.TestCase):
         def fake_run(command, **kwargs):
             return subprocess.CompletedProcess(
                 command, returncode=0,
-                stdout="Packets: Sent = 4, Received = 3, Lost = 1 (25% loss),\nAverage = 5ms", stderr="",
+                stdout="Reply from x: TTL=64\nPackets: Sent = 4, Received = 3, Lost = 1 (25% loss),\nAverage = 5ms", stderr="",
             )
 
         with patch("app.core.ping_check.subprocess.run", side_effect=fake_run):
@@ -248,7 +248,7 @@ class PingCheckRobustnessTests(unittest.TestCase):
         from app.core import ping_check
 
         def fake_run(command, **kwargs):
-            return subprocess.CompletedProcess(command, returncode=0, stdout="time=1ms", stderr="")
+            return subprocess.CompletedProcess(command, returncode=0, stdout="TTL=64 time=1ms", stderr="")
 
         with patch("app.core.ping_check.subprocess.run", side_effect=fake_run):
             result = ping_check.check("127.0.0.1", count=1)
@@ -261,7 +261,7 @@ class PingCheckRobustnessTests(unittest.TestCase):
 
         def fake_run(command, **kwargs):
             captured_command.extend(command)
-            return subprocess.CompletedProcess(command, returncode=0, stdout="time=1ms", stderr="")
+            return subprocess.CompletedProcess(command, returncode=0, stdout="TTL=64 time=1ms", stderr="")
 
         with patch("app.core.ping_check.subprocess.run", side_effect=fake_run):
             ping_check.check("127.0.0.1", count=999, timeout_ms=50)
@@ -277,7 +277,7 @@ class PingCheckRobustnessTests(unittest.TestCase):
         def fake_run(command, **kwargs):
             return subprocess.CompletedProcess(
                 command, returncode=0,
-                stdout="Packets: Sent = 4, Received = 1, Lost = 3 (75% loss),\nAverage = 5ms", stderr="",
+                stdout="Reply from x: TTL=64\nPackets: Sent = 4, Received = 1, Lost = 3 (75% loss),\nAverage = 5ms", stderr="",
             )
 
         with patch("app.core.ping_check.subprocess.run", side_effect=fake_run):

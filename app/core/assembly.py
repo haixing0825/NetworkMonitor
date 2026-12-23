@@ -16,6 +16,7 @@ from app.integrations.notifiers import MultiChannelNotifier
 from app.utils.config import ConfigManager
 from app.utils.database import MonitorDatabase
 from app.utils.logger import setup_logging
+from app.utils.upgrade_guard import ensure_upgrade_safe
 
 
 @dataclass
@@ -34,6 +35,10 @@ class MonitorCore:
 def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     """Load config, open the database and wire engine + runtime (nothing is started)."""
     config = config or ConfigManager()
+    # Attach the log file before the upgrade guard so migration progress is recorded;
+    # the configured level is applied once settings are loaded below.
+    setup_logging(config.root / "logs")
+    ensure_upgrade_safe(config.root, show_notice=True)
     config.ensure_files()
     set_custom_profiles(load_custom_profiles(config.custom_oid_profiles_path))
     settings = config.load_settings()
@@ -46,7 +51,7 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     targets = config.load_targets()
     event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     notifier = MultiChannelNotifier(settings, logger)
-    alert_engine = AlertEngine(settings, notifier, logger, state_store=database)
+    alert_engine = AlertEngine(settings, notifier, logger, state_store=database, event_queue=event_queue)
 
     def run_scheduled_config_backup() -> None:
         creds = {c["id"]: c for c in load_ssh_credentials(config.ssh_credentials_path)}

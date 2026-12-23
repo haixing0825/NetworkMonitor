@@ -6,6 +6,7 @@ import SettingsView from "./views/SettingsView.vue";
 import ToolsView from "./views/ToolsView.vue";
 import NocWallView from "./views/NocWallView.vue";
 import TopologyView from "./views/TopologyView.vue";
+import HealthView from "./views/HealthView.vue";
 import { isReadonlyMode } from "./api/client";
 
 // Hash history: the daemon serves the SPA only at "/", so a reload of any view
@@ -19,6 +20,7 @@ export const routes: RouteRecordRaw[] = [
   { path: "/topology", name: "topology", component: TopologyView, meta: { title: "拓扑" } },
   { path: "/noc", name: "noc", component: NocWallView, meta: { title: "大屏", immersive: true } },
   { path: "/tools", name: "tools", component: ToolsView, meta: { title: "工具", localOnly: true } },
+  { path: "/health", name: "health", component: HealthView, meta: { title: "平台健康", localOnly: true } },
   { path: "/data", name: "data", component: DataReportsView, meta: { title: "数据与报告", localOnly: true } },
   { path: "/settings", name: "settings", component: SettingsView, meta: { title: "设置", localOnly: true } },
   { path: "/:pathMatch(.*)*", redirect: "/" },
