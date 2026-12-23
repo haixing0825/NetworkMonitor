@@ -65,6 +65,7 @@ from app.utils.config import (
     import_config_bundle,
     migrate_targets_list,
 )
+from app.utils.csv_cells import safe_row
 from app.utils.database import MonitorDatabase
 from app.utils.netutil import is_safe_host_argument
 from app.web.diag_stream import DiagCapacityError, LiveDiagManager
@@ -94,7 +95,7 @@ def _csv_stream(headers: list[str], rows: list[tuple[Any, ...]]) -> Iterator[byt
     buffer.write("﻿")
     writer.writerow(headers)
     for start in range(0, max(len(rows), 1), 2000):
-        writer.writerows(rows[start:start + 2000])
+        writer.writerows(map(safe_row, rows[start:start + 2000]))
         yield buffer.getvalue().encode("utf-8")
         buffer.seek(0)
         buffer.truncate()
