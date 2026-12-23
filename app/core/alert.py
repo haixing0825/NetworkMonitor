@@ -225,12 +225,14 @@ class AlertEngine:
 
     def update_targets_topology(self, targets: list[dict[str, Any]]) -> None:
         """Sync target definitions so parent-dependency suppression stays current."""
-        with self._lock:
-            self._targets_by_name = {str(t.get("name", "")): t.copy() for t in targets if t.get("name")}
         enabled = [
             t for t in targets
             if t.get("enabled", True) and all(field in t for field in ("name", "address", "check_type"))
         ]
+        with self._lock:
+            before = self._targets_by_name
+            self._targets_by_name = {str(t.get("name", "")): t.copy() for t in targets if t.get("name")}
+            self._forget_unmonitored(before, {MonitorDatabase.target_key(t) for t in enabled})
         self.platform_events.set_enabled_checks(MonitorDatabase.target_key(t) for t in enabled)
         self.platform_events.set_baselines({
             MonitorDatabase.target_key(t): str(t["name"]) for t in enabled if as_bool(t.get("baseline"), default=False)
@@ -240,6 +242,18 @@ class AlertEngine:
         dispatch = self._platform_dispatch
         if self.platform_events.has_unmonitored() and not (dispatch is not None and dispatch()):
             self._platform_step(self.platform_events.drop_unmonitored)
+
+    def _forget_unmonitored(self, before: dict[str, dict[str, Any]], enabled: set[str]) -> None:
+        """What is not monitored any more suppresses nobody, and starts counting anew if it comes
+        back. A fault that was reported stays: its recovery is still to be told."""
+        for name in list(self._latest_status_by_name):
+            old, new = before.get(name), self._targets_by_name.get(name)
+            if old is None or new is None or self._key(old) != self._key(new) or self._key(new) not in enabled:
+                del self._latest_status_by_name[name]
+        for key, state in self._states.items():
+            if key not in enabled and not state["alerted"] and not state["notifying"]:
+                state["failures"] = 0
+        self._slow_streaks = {key: count for key, count in self._slow_streaks.items() if key in enabled}
 
     def _restore_platform_events(self) -> None:
         if self._state_store is None:

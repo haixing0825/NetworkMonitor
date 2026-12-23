@@ -26,8 +26,9 @@ _NEVER = -1  # the generation of a check that was asked for something no longer 
 
 def _what_is_checked(target: dict[str, Any]) -> str:
     """Everything that decides what a result means. Names of parents, intervals or alert switches do not."""
-    return repr(sorted((key, value) for key, value in target.items()
-                       if key == "device_role" or key.startswith(("snmp_", "http_"))))
+    check_type = str(target.get("check_type", "")).lower()
+    return repr(sorted((key, str(value)) for key, value in target.items()
+                       if key.startswith(f"{check_type}_") or (key == "device_role" and check_type == "snmp")))
 
 
 class ResultGate:

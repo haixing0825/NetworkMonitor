@@ -380,8 +380,41 @@ class ChangedTargetTests(_Live):
         self._check("timeout")
         self.assertEqual(self._rows(), 3)
 
+    def test_parent_that_is_gone_suppresses_nothing(self) -> None:
+        child = {**B, "parent": "A"}
+        gone = {"disabled": [{**A, "enabled": False}], "deleted": [],
+                "address": [{**A, "address": "https://new.example.com"}]}
+        for name, rest in gone.items():
+            with self.subTest(change=name):
+                self.setUp()
+                self.runtime.update_targets([dict(A), dict(child)])
+                self._down(3)
+                self._check("timeout", child)
+                self.assertEqual(self._told(ALERT), 1)  # held back: A is down
+                self.runtime.update_targets([*rest, dict(child)])
+                for _ in range(3):
+                    self._check("timeout", child)
+                self.assertEqual(self._told(ALERT), 2)
+
+    def test_counting_starts_again_for_a_target_that_was_off(self) -> None:
+        for failures, alerts in ((2, 0), (3, 1)):
+            with self.subTest(failures=failures):
+                self.setUp()
+                self._down(failures)
+                self.runtime.update_targets([{**A, "enabled": False}, dict(B)])
+                self.runtime.update_targets([dict(A), dict(B)])
+                self.assertEqual(self.engine._states[KEY]["alerted"], alerts == 1)  # a reported fault stays
+                if failures == 2:
+                    self._down(2)
+                    self.assertEqual((self._told(ALERT), self.beep.call_count), (0, 0))
+                    self._down(1)
+                    self.assertEqual((self._told(ALERT), self.beep.call_count), (1, 1))
+                else:
+                    self._check("ok")
+                    self.assertEqual(self._told(RECOVERY), 1)
+
     def test_other_changes_keep_the_result(self) -> None:
-        for change in ({"interval": 5}, {"baseline": True}, {}):
+        for change in ({"interval": 5}, {"baseline": True}, {"snmp_port": 161, "device_role": "other"}, {}):
             with self.subTest(change=change):
                 self.setUp()
                 self._down(2)

@@ -826,7 +826,7 @@ class MonitorEngine:
         with self._lock:
             if key in self._inflight:
                 self._recheck.add(key)
-        result = make_result(INTERNAL, error_msg="检测期间监控暂停过或目标已更改，结果作废，请重测")
+        result = make_result(INTERNAL, error_msg="检测期间监控暂停过或目标已更改，结果作废，请重新巡检")
         result["check_time"] = datetime.now().isoformat(timespec="seconds")
         self._record_inspection(inspection_run_id, target, result)
 
