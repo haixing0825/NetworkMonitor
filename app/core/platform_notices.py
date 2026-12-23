@@ -4,7 +4,8 @@ States of an open notification, kept per episode (event id) and never per rule:
 
     pending --claim--> sending --ok--> delivered
        ^                  |
-       +---- failed ------+        an episode that ends or is merged while pending: cancelled
+       +---- failed ------+        an episode that ends or is merged while pending, or whose
+                                   checks are all disabled: cancelled
 
 ``delivered`` is stored on the event; ``sending`` is an entry in ``_sending``; everything else
 is pending. A recovery is its own notice: it waits for the opening of its episode when that is
@@ -145,6 +146,9 @@ class NoticeQueue:
         gone = [r for r in self._recoveries if r.rule_key == rule_key]
         self._recoveries = [r for r in self._recoveries if r.rule_key != rule_key]
         return gone
+
+    def remove(self, recovery: Recovery) -> None:
+        self._recoveries = [r for r in self._recoveries if r is not recovery]
 
     def drop_stale(self, now: float, state: Callable[[Recovery], str]) -> list[Recovery]:
         """Take out what is not to be sent any more: too old, or an open event speaks for its

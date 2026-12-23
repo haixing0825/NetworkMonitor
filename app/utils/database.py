@@ -314,6 +314,19 @@ class MonitorDatabase:
         return self._platform_event_rows(
             "WHERE closed_at >= ? AND detail_json LIKE '%\"recovery_pending\": true%'", (since,), limit, with_state=True)
 
+    def update_platform_recovery(self, row_id: int, *, title: str, affected: Any, detail: dict[str, Any]) -> None:
+        """The waiting recovery of a closed event is about fewer checks now; not once it is settled."""
+        connection = self._connect()
+        try:
+            connection.execute(
+                """UPDATE platform_events SET title = ?, detail_json = ?
+                WHERE id = ? AND detail_json LIKE '%"recovery_pending": true%'""",
+                (title, self._event_detail(affected, detail), int(row_id)),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
     def settle_platform_recovery(self, row_id: int) -> None:
         """The recovery of this event was delivered or is no longer worth sending."""
         connection = self._connect()

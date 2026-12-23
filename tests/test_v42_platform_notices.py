@@ -334,7 +334,7 @@ class DispatchTests(_Notices):
         entered, leave = self.channel.hold("A")
         ticker = self._in_thread(self.engine.tick_platform_events)
         self.assertTrue(entered.wait(5))
-        MonitorEngine([], self.db, self.engine, self.events, mock.Mock()).shutdown()
+        MonitorEngine(self.targets, self.db, self.engine, self.events, mock.Mock()).shutdown()
         leave.set()
         self._done(ticker)
         self.assertEqual(len(self.channel.arrived), 1)  # what was under way, nothing after it

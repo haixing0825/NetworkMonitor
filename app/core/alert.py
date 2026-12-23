@@ -235,6 +235,11 @@ class AlertEngine:
         self.platform_events.set_baselines({
             MonitorDatabase.target_key(t): str(t["name"]) for t in enabled if as_bool(t.get("baseline"), default=False)
         })
+        # Nothing is sent any more about what is gone; the records follow. The caller may hold a
+        # lock, so the platform worker writes them if there is one.
+        dispatch = self._platform_dispatch
+        if self.platform_events.has_unmonitored() and not (dispatch is not None and dispatch()):
+            self._platform_step(self.platform_events.drop_unmonitored)
 
     def _restore_platform_events(self) -> None:
         if self._state_store is None:
@@ -286,7 +291,8 @@ class AlertEngine:
         recovering = state.get("recovering")
         return PlatformEvent(
             str(row["rule_key"]), str(row["title"]), tuple(row.get("affected") or ()),
-            open_notified=bool(row.get("open_notified")), row_id=row.get("id"), opened_at=row.get("opened_at"),
+            open_notified=bool(row.get("open_notified")) and not state.get("unheard"),
+            unheard=bool(state.get("unheard")), row_id=row.get("id"), opened_at=row.get("opened_at"),
             merged_from=tuple(merged or ()), age_seconds=age,
             keys=_names_by_key(state.get("keys")), left=_names_by_key(state.get("left")),
             recovering={str(key): _number(seconds) for key, seconds in recovering.items()}
@@ -317,7 +323,8 @@ class AlertEngine:
             self.platform_events.restart_wait()
         with self._platform_io_lock:
             self._write_platform_state()
-        self._platform_step(self.platform_events.tick if evaluate else lambda: ([], []), progress=True)
+        self._platform_step(self.platform_events.tick if evaluate else self.platform_events.drop_unmonitored,
+                            progress=True)
         self._send_platform_notices()
 
     def restart_platform_wait(self) -> None:
@@ -362,6 +369,8 @@ class AlertEngine:
         self._store_told()
         for event in self.platform_events.take_changed(progress=progress, everything=everything):
             self._store_platform("更新", event.title, lambda e=event: self._update_platform_row(e))
+        for event in self.platform_events.take_shrunk():
+            self._store_platform("更新恢复通知的", event.title, lambda e=event: self._update_recovery_row(e))
         for event in self.platform_events.take_settled():
             self._settle_recovery(event)
 
@@ -430,7 +439,7 @@ class AlertEngine:
                 "since": since.isoformat(timespec="seconds"), "age": round(event.age_seconds),
                 "left": dict(event.left), "unkeyed": list(event.unkeyed) if event.keys or event.left else [],
                 "recovering": {key: round(seconds, 1) for key, seconds in event.recovering.items()},
-                "merged_from": list(event.merged_from)}
+                "merged_from": list(event.merged_from), **({"unheard": True} if event.unheard else {})}
 
     def _update_platform_row(self, event: PlatformEvent) -> None:
         row_id = self._platform_row(event)
@@ -438,14 +447,24 @@ class AlertEngine:
             self._state_store.update_platform_event(
                 row_id, title=event.title, affected=event.affected, detail=self._platform_detail(event))
 
+    def _update_recovery_row(self, event: PlatformEvent) -> None:
+        row_id = self._platform_row(event)
+        if row_id is not None:
+            self._state_store.update_platform_recovery(
+                row_id, title=event.title, affected=event.affected, detail=self._recovery_detail(event))
+
+    @staticmethod
+    def _recovery_detail(event: PlatformEvent) -> dict[str, Any]:
+        """What a restart needs to send the recovery of a closed event."""
+        return {"merged_from": list(event.merged_from), "recovery_pending": True, "keys": dict(event.keys),
+                "causes": [list(cause) for cause in event.causes], "left": dict(event.left)}
+
     def _close_arguments(self, event: PlatformEvent, stamp: str) -> dict[str, Any]:
         return {
             "rule_key": event.rule_key, "closed_at": stamp, "title": event.title, "affected": event.affected,
             "row_id": self._platform_row(event), "note": self._silent_note(event),
-            "detail": {"merged_from": list(event.merged_from), **({
-                "recovery_pending": True, "keys": dict(event.keys), "causes": [list(cause) for cause in event.causes],
-                "left": dict(event.left),
-            } if self._recovery_matters(event) else {})},
+            "detail": self._recovery_detail(event) if self._recovery_matters(event)
+            else {"merged_from": list(event.merged_from)},
         }
 
     @classmethod

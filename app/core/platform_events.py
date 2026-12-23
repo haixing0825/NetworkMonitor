@@ -39,10 +39,14 @@ A check of an open common or global event is, for that event, in one of these st
 * recovering - also in ``recovering``: it works again, but may only be flapping. The time is
   what was observed, first to last working result, summed over restarts. Time in which the
   app was off, paused or asleep proves nothing and does not count;
-* left       - also in ``left``: it worked for more than WINDOW_SECONDS, or is no longer
-  monitored. This is decided and stored when it happens. A new failure is another matter;
+* left       - also in ``left``: it worked for more than WINDOW_SECONDS. This is decided and stored when it happens. A new failure is another matter;
   so is a failure for another reason, once it has replaced the event's for that long;
 * a failure while recovering makes it affected again, silently.
+
+A check that is no longer monitored is no member of anything (``set_enabled_checks``). An event
+without members is cancelled: nothing is sent about it any more, neither opening nor recovery.
+Only a message already handed to the channel cannot be called back; its outcome is recorded for
+the event it was about, never for one that opens after the check has come back.
 
 Freshness: a result collected before monitoring stood still, or for a target that has changed
 since, is not recorded at all (``result_gate``). Only results since monitoring last began or
@@ -127,6 +131,16 @@ class PlatformEvent:
     remaining: tuple[str, ...] = field(default=(), compare=False)
     # Set on a recovery that is sent: checks that have not reported since the app started.
     unseen: tuple[str, ...] = field(default=(), compare=False)
+    # On an open event: its notification arrived, but every check it named is no longer monitored.
+    unheard: bool = field(default=False, compare=False)
+
+
+def _name_of_key(key: str) -> str:
+    return key.rsplit("|", 2)[0]
+
+
+def _baseline_title(count: int) -> str:
+    return f"全部内网基准点异常：{count} 个基准点无响应"
 
 
 def _common_title(kind: str, check_type: str, count: int) -> str:
@@ -178,12 +192,16 @@ class _OpenEvent:
     attempted: bool = False
     serial: int = 0
     row_id: int | None = None
+    # None of its checks is monitored any more: it closes without a word, and covers nothing.
+    cancelled: bool = False
+    unheard: bool = False
 
     def covers(self, key: str, name: str | None, cause: tuple[str, str]) -> bool:
         return self.has(key, name) and (self.causes is None or cause in self.causes)
 
     def has(self, key: str, name: str | None) -> bool:
-        return (key in self.affected or (self.restored and name in self.restored_names)) and key not in self.left
+        return not self.cancelled and key not in self.left \
+            and (key in self.affected or (self.restored and name in self.restored_names))
 
     def is_failure(self, cause: tuple[str, str] | None) -> bool:
         """A check that reports ``cause`` has what this event is about."""
@@ -193,6 +211,26 @@ class _OpenEvent:
 
     def names(self) -> frozenset[str]:
         return self.restored_names | self.former_names | frozenset(self.affected.values())
+
+    def forget(self, gone: Callable[[str], bool], names: frozenset[str]) -> bool:
+        """Take out the checks that are ``gone``, and names without a key other than ``names``.
+        If nobody is left the event is cancelled, and keeps its names for the record."""
+        keys = {key for key in self.affected if gone(key)}
+        unkeyed = self.restored_names | self.former_names
+        if self.cancelled or not (keys or unkeyed - names):
+            return False
+        self.changed, self.stored_at = True, float("-inf")
+        if len(keys) == len(self.affected) and not unkeyed & names:
+            self.cancelled = True
+            return True
+        for key in keys:
+            del self.affected[key]
+            self.recovering.pop(key, None)
+        self.left -= keys
+        self.restored_names &= names
+        self.former_names &= names
+        self.restored = self.restored and bool(self.restored_names)
+        return True
 
     def leave(self, key: str, name: str) -> None:
         self.recovering.pop(key, None)
@@ -215,7 +253,8 @@ class _OpenEvent:
                              recovering={key: clear.seconds() for key, clear in self.recovering.items()},
                              unkeyed=tuple(sorted(self.restored_names)),
                              causes=tuple(sorted(self.causes or ())),
-                             age_seconds=max(0.0, now - self.onset), remaining=remaining)
+                             age_seconds=max(0.0, now - self.onset), remaining=remaining,
+                             unheard=self.unheard)
 
 
 def _check_type_of_key(key: str) -> str:
@@ -242,8 +281,11 @@ class PlatformEventEngine:
         self._told = Told()
         # What a notice being sent says: checks not called working, and entries of those that are.
         self._claimed: dict[int, tuple[dict[str, str], dict[str, Any]]] = {}
+        # Openings being sent whose checks have all been disabled since: they inform nobody.
+        self._void: set[int] = set()
         self._rest_asked, self._rest_due_at = False, float("-inf")
         self._settled: list[PlatformEvent] = []  # closed events whose recovery is not sent any more
+        self._shrunk: dict[int, PlatformEvent] = {}  # closed events whose recovery is about fewer checks now
         self._stopped = False
         self._lock = threading.Lock()
         self._window: collections.deque[tuple[float, str, str, str]] = collections.deque()
@@ -280,6 +322,9 @@ class PlatformEventEngine:
         return min(high, max(low, value))
 
     def set_enabled_checks(self, keys: Iterable[str]) -> None:
+        """Declare what is monitored. A check that is not (disabled, deleted, or replaced under
+        another key) is taken out of everything at once: what waits to be sent, what is being
+        sent and the open events. If it comes back it starts anew."""
         enabled = frozenset(keys)
         with self._lock:
             now = self._clock()
@@ -292,15 +337,96 @@ class PlatformEventEngine:
                     del state[key]
             self._fresh &= enabled
             self._told.keep_only(enabled)
-            for event in self._shared_events():
-                for key in [key for key in event.affected if key not in enabled and key not in event.left]:
-                    event.leave(key, event.affected[key])
+            self._window = collections.deque(record for record in self._window if record[3] in enabled)
+            names = frozenset(map(_name_of_key, enabled))
+            self._forget_sending(enabled)
+            for event in self._open.values():
+                if event.rule_key.startswith("unknown:") and event.rule_key != GLOBAL_RULE:
+                    if event.rule_key[len("unknown:"):] not in enabled:
+                        event.cancelled = True
+                elif event.rule_key != BASELINE_RULE and event.forget(lambda key: key not in enabled, names):
+                    self._after_forgetting(event, now)
+            for recovery in self._notices.recoveries():
+                self._shrink_recovery(recovery, enabled, names)
+
+    def _forget_sending(self, enabled: frozenset[str]) -> None:
+        for event_id, claimed in self._claimed.items():
+            had = bool(claimed[0])
+            for checks in claimed:
+                for key in [key for key in checks if key not in enabled]:
+                    del checks[key]
+            if had and not claimed[0]:
+                self._void.add(event_id)
+
+    def _after_forgetting(self, event: _OpenEvent, now: float) -> None:
+        """The event goes on with fewer checks; what still has to be said about it is about them."""
+        if event.cancelled:
+            return
+        event.answers_for -= self._void
+        members = [key for key in event.affected if key not in event.left]
+        if event.notified and members and not event.restored \
+                and not any(key in self._told.entries for key in members):
+            # They had joined without a message because another check had been reported.
+            event.notified, event.unheard = False, True
+            event.due_at, event.attempted = now, False
+        if event.rule_key == GLOBAL_RULE and not event.notified and members and self._enabled:
+            event.title = self._global_title(len(members))
+
+    def _global_title(self, count: int) -> str:
+        return f"{count * 100 // len(self._enabled or (1,))}% 的检查项无法采集"
+
+    def _shrink_recovery(self, recovery: Recovery, enabled: frozenset[str], names: frozenset[str]) -> None:
+        event = recovery.event
+        known = self._keys_of(event)
+        gone = {key for key in known if key not in enabled}
+        stay = {name for key, name in known.items() if key not in gone}
+        affected = tuple(name for name in event.affected
+                         if name in stay or (name in names and name not in known.values()))
+        if not gone and affected == event.affected:
+            return
+        self._shrunk.pop(event.event_id, None)
+        if not affected:
+            self._notices.remove(recovery)
+            self._settled.append(event)
+            return
+        title = event.title
+        if event.rule_key == BASELINE_RULE:
+            title = _baseline_title(len(affected))
+        elif event.rule_key.startswith("common:"):
+            title = _common_title(*event.rule_key.split(":", 2)[1:], len(affected))
+        recovery.event = self._shrunk[event.event_id] = replace(
+            event, title=title, affected=affected,
+            keys={key: name for key, name in event.keys.items() if key not in gone},
+            left={key: name for key, name in event.left.items() if key not in gone},
+            remaining=tuple(name for name in event.remaining if name in affected))
+
+    def drop_unmonitored(self) -> tuple[list[PlatformEvent], list[PlatformEvent]]:
+        """Close the events none of whose checks is monitored any more. Judges nothing else, so
+        it may run while monitoring is paused. Returns (events opened, events closed) like ``tick``."""
+        with self._lock:
+            now, closed = self._clock(), []
+            for rule in [rule for rule, event in self._open.items() if event.cancelled]:
+                closed.append(replace(self._snapshot(self._open.pop(rule), now), dropped=True))
+            return [], closed
+
+    def has_unmonitored(self) -> bool:
+        """Something about checks that are no longer monitored has to be stored."""
+        with self._lock:
+            return bool(self._settled or self._shrunk or self._told.changed) or any(
+                event.changed or event.cancelled for event in self._open.values())
 
     def set_baselines(self, baselines: dict[str, str]) -> None:
         """Declare the enabled LAN baseline points (check key -> name)."""
         with self._lock:
             self._baselines = dict(baselines)
             self._baselines_known = True
+            event = self._open.get(BASELINE_RULE)
+            if event is not None:
+                if len(baselines) < 2:
+                    event.cancelled = True
+                elif event.forget(lambda key: key not in baselines, frozenset(baselines.values())) \
+                        and not event.cancelled and not event.notified:
+                    event.title = _baseline_title(len(event.names()))
 
     def restore_told(self, checks: Mapping[str, str]) -> None:
         """Adopt what ``take_told`` gave before the restart."""
@@ -340,7 +466,7 @@ class PlatformEventEngine:
                     onset=now - event.age_seconds, opened_at=event.opened_at, merged_from=event.merged_from,
                     restored=bool(names) or not known, restored_names=names,
                     former_names=frozenset(event.affected) - names - set(members.values()),
-                    notified=event.open_notified, due_at=now + NOTIFY_RETRY_SECONDS, attempted=True,
+                    unheard=event.unheard, notified=event.open_notified, due_at=now + NOTIFY_RETRY_SECONDS, attempted=True,
                     serial=next(self._serials), row_id=event.row_id,
                 )
 
@@ -369,6 +495,12 @@ class PlatformEventEngine:
             self._settled.append(recovery.event)
             if now >= recovery.expires_at:
                 self._told.take_out(self._entries_of(recovery.event))
+
+    def take_shrunk(self) -> list[PlatformEvent]:
+        """Closed events whose waiting recovery is about fewer checks since the last call."""
+        with self._lock:
+            shrunk, self._shrunk = list(self._shrunk.values()), {}
+            return shrunk
 
     def take_settled(self) -> list[PlatformEvent]:
         """Closed events whose recovery was dropped since the last call."""
@@ -464,7 +596,7 @@ class PlatformEventEngine:
         self._drop_recoveries(now)
         best: _OpenEvent | None = None
         for event in self._open.values():
-            if event.notified or now < event.due_at or (fresh_only and event.attempted) or self._is_sending(event) \
+            if event.cancelled or event.notified or now < event.due_at or (fresh_only and event.attempted) or self._is_sending(event) \
                     or (best is not None and (best.attempted, best.due_at) <= (event.attempted, event.due_at)) \
                     or self._notices.busy(event.rule_key):
                 continue
@@ -514,6 +646,8 @@ class PlatformEventEngine:
         """
         with self._lock:
             broken, working = self._claimed.pop(event_id, ({}, {}))
+            void = event_id in self._void
+            self._void.discard(event_id)
             if delivered:
                 self._told.take_out(working)
                 self._told.add({key: name for key, name in broken.items()
@@ -527,10 +661,14 @@ class PlatformEventEngine:
             found = self._find(event_id)
             if found is None:
                 return None
-            if delivered:
-                found.notified, found.answers_for = True, frozenset()
+            if delivered and not void:
+                found.changed |= found.unheard  # stored as unheard until now
+                found.notified, found.answers_for, found.unheard = True, frozenset(), False
                 return found.serial
             found.answers_for -= {event_id}
+            if void:  # those who have joined meanwhile are still to be reported
+                found.due_at, found.attempted = self._clock(), False
+                return None
             found.attempted = True
             found.due_at = (self._clock() if claimed_at is None else claimed_at) + NOTIFY_RETRY_SECONDS
             return None
@@ -752,6 +890,8 @@ class PlatformEventEngine:
 
     def _dropped(self, event: _OpenEvent) -> bool:
         """None of its checks is monitored any more: they were disabled, removed or renamed."""
+        if event.cancelled:
+            return True
         if event.rule_key == BASELINE_RULE:
             return not any(key in self._status and self._status[key] != "down" for key in self._baselines)
         return self._enabled is not None and bool(event.affected) and not set(event.affected) & self._enabled
@@ -832,7 +972,7 @@ class PlatformEventEngine:
         if BASELINE_RULE in self._open or not self._baselines_all_down():
             return None
         return _OpenEvent(
-            BASELINE_RULE, f"全部内网基准点异常：{len(self._baselines)} 个基准点无响应", dict(self._baselines))
+            BASELINE_RULE, _baseline_title(len(self._baselines)), dict(self._baselines))
 
     def _common_due(self, kind: str, check_type: str) -> _OpenEvent | None:
         """A common cause among checks that an open event of the same rule does not cover."""
@@ -882,8 +1022,7 @@ class PlatformEventEngine:
             return None
         if self._hold(GLOBAL_RULE, now, self._common_cause_forming(set(counted))):
             return None
-        percent = len(counted) * 100 // len(enabled)
-        return _OpenEvent(GLOBAL_RULE, f"{percent}% 的检查项无法采集", {key: self._names[key] for key in counted},
+        return _OpenEvent(GLOBAL_RULE, self._global_title(len(counted)), {key: self._names[key] for key in counted},
                           causes=frozenset(cause for key in counted if (cause := self._cause(key))),
                           onset=min(self._onset[key] for key in counted))
 
@@ -911,6 +1050,8 @@ class PlatformEventEngine:
         return False
 
     def _is_over(self, event: _OpenEvent) -> bool:
+        if event.cancelled:
+            return True
         if event.rule_key == BASELINE_RULE:
             if not self._baselines_known:
                 return False  # restored before the target list was loaded
