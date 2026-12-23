@@ -289,6 +289,14 @@ class ComingBackTests(_Disabled):
         self._later()
         self.assertEqual((self.channel.arrived, self._open_rows()), ([], []))
 
+    def test_cancelled_shared_event_covers_nobody(self) -> None:
+        self._common_down(delivered=True)
+        self.engine.set_platform_dispatch(lambda: True)
+        self._use(*OTHERS)
+        self._use(A, B, C, D, *OTHERS)
+        self.engine.platform_events._latest[MonitorDatabase.target_key(A)] = "dns_fail"
+        self.assertFalse(self.engine.platform_events._covered(MonitorDatabase.target_key(A)))
+
     def test_enabled_again_starts_anew(self) -> None:
         for delivered in (False, True):
             with self.subTest(delivered=delivered):

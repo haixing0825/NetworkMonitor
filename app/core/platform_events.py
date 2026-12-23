@@ -874,7 +874,8 @@ class PlatformEventEngine:
         if cause is None:
             return False
         shared = (self._open.get(rule) for rule in (f"common:{cause[0]}:{cause[1]}", GLOBAL_RULE))
-        return f"unknown:{key}" in self._open or any(
+        single = self._open.get(f"unknown:{key}")
+        return (single is not None and not single.cancelled) or any(
             event is not None and event.covers(key, self._names.get(key), cause) for event in shared)
 
     def _same_fault(self, keys: Iterable[str], event: _OpenEvent) -> bool:
