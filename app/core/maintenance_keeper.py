@@ -89,13 +89,32 @@ class MaintenanceKeeper:
             self._follow_ups[key] = _FollowUp(ended, parse_utc(due) or now())
         self._rebase = bool(self._follow_ups)  # nobody knows how the targets are now
 
-    def configure(self, targets: list[dict[str, Any]], windows: list[Window], grace_seconds: int) -> None:
+    def saves_held(self) -> threading.Lock:
+        """While it is held nothing is written here: the stored state is getting other keys."""
+        return self._save_lock
+
+    def configure(self, targets: list[dict[str, Any]], windows: list[Window], grace_seconds: int,
+                  *, renames: dict[str, str] | None = None) -> None:
+        """``renames``: old key -> new key of targets with a new name or address."""
         with self._lock:
+            if renames:
+                self._rename_keys(renames)
             self._targets = {target_ref(target): target for target in targets if as_bool(target.get("enabled", True))}
             self._calendar = Calendar(windows)
             self._grace_seconds = max(0, int(grace_seconds))
             self._changed = self._configured = True
             self._quiet = None
+
+    def _rename_keys(self, renames: dict[str, str]) -> None:
+        left = {*renames.values()} - {*renames}  # what an earlier target with such a key left behind
+
+        def now(key: str) -> str:
+            return renames.get(key, key)
+        self._running = {now(key): value for key, value in self._running.items() if key not in left}
+        self._follow_ups = {now(key): value for key, value in self._follow_ups.items() if key not in left}
+        self._unsaved_spans = {(now(key), start): (now(key), *row[1:])
+                               for (key, start), row in self._unsaved_spans.items() if key not in left}
+        self._unsaved_follow_ups = {now(key) for key in self._unsaved_follow_ups} | {*renames, *renames.values()}
 
     def rebase(self) -> None:
         """Checks stood still for a while: the grace periods begin anew with the next tick."""

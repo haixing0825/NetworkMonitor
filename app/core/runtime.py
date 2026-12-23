@@ -24,10 +24,13 @@ import logging
 import queue
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
+from app.core.identity import Plan, moved_keys
+from app.core.identity_sync import move_backup_folders, new_names, store_identity
 from app.core.maintenance import Calendar, grace_seconds, parse_windows, to_utc_text
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import Ticket, held
@@ -371,16 +374,26 @@ class MonitorRuntime:
         self._save(targets=None, settings=settings)
 
     def _save(self, *, targets: list[dict[str, Any]] | None, settings: dict[str, Any] | None) -> None:
-        with self._lock:
+        with self._lock, self.maintenance.saves_held() if self.maintenance is not None else nullcontext():
+            before, plan = self._targets, None
             new_targets = [dict(t) for t in targets] if targets is not None else self._targets
             new_settings = dict(settings) if settings is not None else self._settings
             # Persist first: a failed write must leave memory and disk in agreement.
             if targets is not None:
-                self.config.save_targets(new_targets)
-            if settings is not None:
-                self.config.save_settings(new_settings)
+                new_targets, plan, undo = store_identity(self.database, new_targets, before)
+            try:
+                if targets is not None:
+                    self.config.save_targets(new_targets)
+                if settings is not None:
+                    self.config.save_settings(new_settings)
+            except Exception:
+                if targets is not None:
+                    self._take_back(before, undo)
+                raise
             self._targets, self._settings = new_targets, new_settings
-            self._apply_saved_config(new_targets, new_settings)
+            self._apply_saved_config(new_targets, new_settings, plan)
+            if targets is not None:
+                self._follow_names(new_names(before, new_targets))
             active_alerts = dict(self._active_alerts)
             self._tray_dirty = True
         if settings is not None and self.on_settings_saved is not None:
@@ -391,19 +404,54 @@ class MonitorRuntime:
         self.logger.info("配置已更新")
         self.broadcast({"type": "state_changed", "reason": "config", "active_alerts": active_alerts})
 
-    def _configure_maintenance(self, targets: list[dict[str, Any]], settings: dict[str, Any]) -> None:
+    def _take_back(self, targets: list[dict[str, Any]], undo: Callable[[], None]) -> None:
+        """The files could not be written: they may have the new targets by now, but not the settings."""
+        try:
+            undo()
+            self.config.save_targets(targets)
+        except Exception:
+            self.logger.exception("保存失败，且设备身份未能还原，下次启动时按配置文件重新核对")
+
+    def _follow_names(self, names: dict[str, str]) -> None:
+        """Map position and saved configurations go by name."""
+        if not names:
+            return
+        positions = moved_keys(self._positions, names)
+        if positions != self._positions:
+            try:
+                self.config.save_topology_layout(positions)
+                self._positions = positions
+            except OSError:
+                self.logger.exception("设备改名后，拓扑坐标未能保存")
+        move_backup_folders(self.config.config_backups_dir, names, self.logger)
+
+    def _configure_maintenance(
+        self, targets: list[dict[str, Any]], settings: dict[str, Any], renames: dict[str, str] | None = None,
+    ) -> None:
         windows, problems = parse_windows(settings.get("maintenance_windows"))
         self._calendar = Calendar(windows)
         if self.maintenance is None:
             return
         for problem in problems:
             self.logger.warning("%s", problem)
-        self.maintenance.configure(targets, windows, grace_seconds(settings.get("maintenance_grace_seconds")))
+        self.maintenance.configure(targets, windows, grace_seconds(settings.get("maintenance_grace_seconds")),
+                                   renames=renames)
 
-    def _apply_saved_config(self, targets: list[dict[str, Any]], settings: dict[str, Any]) -> None:
+    def _apply_saved_config(self, targets: list[dict[str, Any]], settings: dict[str, Any], plan: Plan | None = None) -> None:
         """Called under the lock: push saved config to the engines and prune stale state."""
-        self._configure_maintenance(targets, settings)
-        self.monitor.update_targets(targets)
+        renames = plan.renames if plan is not None else {}
+        self._configure_maintenance(targets, settings, renames)
+        if renames and plan is not None:
+            self.monitor.update_targets(targets, plan.moved)
+            self._policy.rename_keys(renames)
+            # The last result says nothing about another address.
+            self._live_results = moved_keys(self._live_results, {
+                "|".join(old): "|".join(new) for old, new in plan.moved.items() if old[1] == new[1]})
+            self._storage_errors = moved_keys(self._storage_errors, renames)
+            names = {"|".join(new): new[0] for new in plan.moved.values()}
+            self._active_alerts = {key: names.get(key, name) for key, name in moved_keys(self._active_alerts, renames).items()}
+        else:
+            self.monitor.update_targets(targets)
         self.alert_engine.settings = settings
         update_notifier = getattr(self.notifier, "update_settings", None)
         if callable(update_notifier):

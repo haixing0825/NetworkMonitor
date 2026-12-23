@@ -8,6 +8,7 @@ from typing import Any
 
 from app.core.alert import AlertEngine
 from app.core.config_backup import backup_targets_batch, summarize_backup_results
+from app.core.identity_sync import identify_at_start
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.monitor import MonitorEngine
 from app.core.runtime import MonitorRuntime
@@ -50,6 +51,7 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
         logger.info("已清理 %d 条过期检测历史", removed)
 
     targets, settings = config.absorb_old_mutes(config.load_targets(), settings)
+    targets, settings = identify_at_start(config, database, targets, settings, logger)
     event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     notifier = MultiChannelNotifier(settings, logger, log=database)
     maintenance = MaintenanceKeeper(database, logger)

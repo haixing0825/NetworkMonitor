@@ -15,11 +15,12 @@ import json
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 Triple = tuple[str, str, str]
 IDS = ("asset_id", "check_id")
 LEDGER_FIELDS = ("asset_tag", "location", "owner", "warranty_until")
+V = TypeVar("V")
 ALWAYS = ""  # an alias that is valid since before anything was recorded
 
 
@@ -57,8 +58,13 @@ class Plan:
         return not (self.assets or self.checks or self.retired_checks or self.retired_assets or self.closed or self.opened)
 
     @property
+    def moved(self) -> dict[Triple, Triple]:
+        return {alias.triple: triple for alias, triple in self.moves}
+
+    @property
     def renames(self) -> dict[str, str]:
-        return {"|".join(alias.triple): "|".join(triple) for alias, triple in self.moves}
+        """``moved`` with the keys as text."""
+        return {"|".join(old): "|".join(new) for old, new in self.moved.items()}
 
 
 def new_id() -> str:
@@ -174,3 +180,18 @@ def _retire(plan: Plan, known: Known, by_asset: dict[str, list[dict[str, Any]]],
     for asset, (_described_as, retired) in known.assets.items():
         if asset not in by_asset and not retired:
             plan.retired_assets[asset] = successor.get(asset)
+
+
+def moved_keys(values: dict[str, V], moves: dict[str, str]) -> dict[str, V]:
+    """``values`` with the keys as they are now. Works for targets that swapped theirs."""
+    taken = set(moves) | set(moves.values())
+    return {**{key: value for key, value in values.items() if key not in taken},
+            **{new: values[old] for old, new in moves.items() if old in values}}
+
+
+def ranges_by_key(aliases: list[Alias]) -> dict[Triple, list[tuple[str, str | None]]]:
+    """Under which keys, and when, a check was recorded before results had ids."""
+    ranges: dict[Triple, list[tuple[str, str | None]]] = {}
+    for alias in aliases:
+        ranges.setdefault(alias.triple, []).append((alias.valid_from, alias.valid_to))
+    return ranges

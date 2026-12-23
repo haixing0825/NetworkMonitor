@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.availability import CYCLES_PER_RESULT, Shares, local_spans, measure
-from app.core.identity import Known, Plan, Triple
+from app.core.identity import Alias, Known, Plan, Triple, ranges_by_key
 from app.core.result_kinds import KIND_LABELS, ensure_kind
 from app.utils import identity_store
 from app.version import APP_VERSION
@@ -253,8 +253,9 @@ class MonitorDatabase:
         # Hourly aggregates of already-finished hours never change (results
         # are stamped with their completion time), so the dashboard only
         # re-aggregates the current hour on each refresh. See _hourly_rows.
+        self._known_aliases: dict[str, list[Alias]] | None = None
         self._hourly_cache_lock = threading.Lock()
-        self._hourly_cache_targets: frozenset[str] | None = None
+        self._hourly_cache_targets: frozenset[tuple[Any, ...]] | None = None
         self._hourly_cache_max_id = 0
         self._hourly_cache: dict[str, list[tuple[Any, ...]]] = {}
         self.initialize()
@@ -540,16 +541,31 @@ class MonitorDatabase:
         with closing(self._connect()) as connection:
             return identity_store.load(connection)
 
+    def _aliases(self) -> dict[str, list[Alias]]:
+        """The keys each check has had; only ``apply_identity`` changes them."""
+        known = self._known_aliases
+        if known is None:
+            known = {}
+            for alias in self.load_identity().aliases:
+                known.setdefault(alias.check_id, []).append(alias)
+            self._known_aliases = known
+        return known
+
     def last_seen(self, triple: Triple) -> str | None:
         """When a result under this key was last stored."""
         with closing(self._connect()) as connection:
             return identity_store.last_seen(connection, triple)
+
+    def keys_now(self) -> dict[str | None, str]:
+        """The key of every check, by its id; the last one for a check that is gone."""
+        return {check: "|".join(aliases[-1].triple) for check, aliases in self._aliases().items()}
 
     def apply_identity(self, plan: Plan) -> None:
         """Store who is who, and let what is kept by key follow the targets with a new one; all or nothing."""
         with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             identity_store.apply(connection, plan)
+        self._known_aliases = None
 
     def list_assets(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as connection:
@@ -701,12 +717,13 @@ class MonitorDatabase:
             connection.execute(
                 """INSERT INTO check_history
                 (target_name, target_addr, check_type, status, latency, error_msg, check_time, detail, metrics_json,
-                 error_kind, check_interval)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 error_kind, check_interval, check_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     target["name"], target["address"], target["check_type"], result["status"],
                     result.get("latency"), result.get("error_msg", ""), result["check_time"],
                     result.get("detail", ""), metrics_json, result.get("error_kind") or None, _interval(target),
+                    target.get("check_id") or None,
                 ),
             )
             connection.commit()
@@ -924,6 +941,8 @@ class MonitorDatabase:
         """Build the dashboard view from saved results without new network I/O."""
         current_time = now or datetime.now()
         target_by_key = {self.target_key(target): target for target in targets}
+        aliases = self._aliases()
+        wanted = frozenset(row for target in target_by_key.values() for row in _snapshot_rows(target, aliases))
         connection = self._connect()
         try:
             if target_by_key:
@@ -936,22 +955,20 @@ class MonitorDatabase:
                         target_name TEXT NOT NULL,
                         target_addr TEXT NOT NULL,
                         check_type TEXT NOT NULL,
-                        PRIMARY KEY (target_name, target_addr, check_type)
+                        name_now TEXT NOT NULL, addr_now TEXT NOT NULL, type_now TEXT NOT NULL,
+                        check_id TEXT NOT NULL,
+                        valid_from TEXT NOT NULL, valid_to TEXT NOT NULL,
+                        PRIMARY KEY (target_name, target_addr, check_type, check_id, valid_from)
                     ) WITHOUT ROWID"""
                 )
                 connection.execute("DELETE FROM snapshot_targets")
                 connection.executemany(
-                    "INSERT OR IGNORE INTO snapshot_targets (target_name, target_addr, check_type) VALUES (?, ?, ?)",
-                    [
-                        (target["name"], target["address"], target["check_type"])
-                        for target in target_by_key.values()
-                    ],
-                )
+                    "INSERT OR IGNORE INTO snapshot_targets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", list(wanted))
                 # ORDER BY id DESC LIMIT 1 walks idx_history_target_latest
                 # backwards and stops at the first row; a correlated MAX(id)
                 # scans every row of the target instead.
                 latest_rows = connection.execute(
-                    """SELECT history.target_name, history.target_addr, history.check_type, history.status,
+                    f"""SELECT t.name_now, t.addr_now, t.type_now, history.status,
                         history.latency, history.error_msg, history.check_time, history.detail, history.metrics_json,
                         history.error_kind
                     FROM snapshot_targets AS t
@@ -959,9 +976,11 @@ class MonitorDatabase:
                         SELECT h.id FROM check_history AS h
                         WHERE h.target_name = t.target_name
                             AND h.target_addr = t.target_addr
-                            AND h.check_type = t.check_type
+                            AND h.check_type = t.check_type AND {_OWN_ROW}
                         ORDER BY h.id DESC LIMIT 1
-                    )"""
+                    )
+                    WHERE t.target_addr = t.addr_now
+                    ORDER BY history.id"""
                 ).fetchall()
                 history_by_key = {
                     f"{row[0]}|{row[1]}|{row[2]}": {
@@ -978,7 +997,7 @@ class MonitorDatabase:
                 # One bounded aggregate powers both the original 24-hour
                 # success-rate table and the wall's hourly history.
                 hourly_rows = self._hourly_rows(
-                    connection, frozenset(target_by_key), heatmap_start, heatmap_end, current_time,
+                    connection, wanted, heatmap_start, heatmap_end, current_time,
                 )
             else:
                 history_by_key = {}
@@ -1091,7 +1110,7 @@ class MonitorDatabase:
         # becomes one idx_history_target_time range seek instead of a
         # skip-scan over the whole history index.
         return connection.execute(
-            """SELECT h.target_name, h.target_addr, h.check_type,
+            f"""SELECT t.name_now, t.addr_now, t.type_now,
                 substr(h.check_time, 1, 13) || ':00:00',
                 SUM(CASE WHEN h.status = 'up' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN h.status = 'down' THEN 1 ELSE 0 END),
@@ -1102,15 +1121,15 @@ class MonitorDatabase:
                 ON h.target_name = t.target_name
                 AND h.target_addr = t.target_addr
                 AND h.check_type = t.check_type
-            WHERE h.check_time >= ? AND h.check_time < ?
-            GROUP BY h.target_name, h.target_addr, h.check_type, substr(h.check_time, 1, 13)""",
+            WHERE h.check_time >= ? AND h.check_time < ? AND {_OWN_ROW}
+            GROUP BY t.name_now, t.addr_now, t.type_now, substr(h.check_time, 1, 13)""",
             [start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")],
         ).fetchall()
 
     def _hourly_rows(
         self,
         connection: sqlite3.Connection,
-        target_keys: frozenset[str],
+        target_keys: frozenset[tuple[Any, ...]],
         window_start: datetime,
         window_end: datetime,
         now: datetime,
@@ -1192,13 +1211,17 @@ class MonitorDatabase:
         connection = self._connect()
         try:
             rows = connection.execute(
-                """SELECT target_name, target_addr, check_type, MIN(check_time)
+                """SELECT target_name, target_addr, check_type, check_id, MIN(check_time)
                 FROM check_history
                 WHERE status = 'down' AND check_time >= ? AND check_time < ?
-                GROUP BY target_name, target_addr, check_type""",
+                GROUP BY target_name, target_addr, check_type, check_id ORDER BY MIN(check_time)""",
                 (start, end),
             ).fetchall()
-            return {f"{row[0]}|{row[1]}|{row[2]}": str(row[3]) for row in rows}
+            keys = self.keys_now()
+            found: dict[str, str] = {}
+            for name, address, check_type, check, first in rows:
+                found.setdefault(keys.get(check, f"{name}|{address}|{check_type}"), str(first))
+            return found
         finally:
             connection.close()
 
@@ -1231,7 +1254,7 @@ class MonitorDatabase:
         connection = self._connect()
         try:
             return connection.execute(
-                """SELECT target_name, target_addr, check_type, status, latency, error_msg, check_time, detail
+                """SELECT target_name, target_addr, check_type, status, latency, error_msg, check_time, detail, check_id
                 FROM check_history ORDER BY id DESC"""
             ).fetchall()
         finally:
@@ -1258,25 +1281,27 @@ class MonitorDatabase:
         """
         stored = self.load_maintenance_spans(*(
             moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for moment in (start, end)))
+        aliases = self._aliases()
         connection = self._connect()
         try:
             shares: dict[str, Shares] = {}
             for target in targets:
                 key = self.target_key(target)
+                source, interval = history_source(target, aliases), _interval(target)
                 copied = stats is not None
                 if stats is not None:
-                    _copy_target_rows(connection, target, start)
-                    stats[key] = _target_window_stats(connection, target, start.isoformat(timespec="seconds"), copied=True)
+                    _copy_target_rows(connection, source, interval, start)
+                    stats[key] = _target_window_stats(connection, source, start.isoformat(timespec="seconds"), copied=True)
                 first = connection.execute(
-                    f"SELECT MIN(check_time) FROM check_history WHERE {_ONE_TARGET}", _one_target(target)).fetchone()[0]
+                    f"SELECT MIN(check_time) FROM {source[0]}", source[1]).fetchone()[0]
                 if first is None:
                     shares[key] = Shares()
                     continue
                 begin = max(start, datetime.fromisoformat(str(first)))
                 shares[key] = measure(
                     # Maintenance is short: the index finds its rows faster than a look at the whole copy.
-                    lambda since, until, target=target, whole=(begin, end), copied=copied: _known_seconds(
-                        connection, target, since, until, copied=copied and (since, until) == whole),
+                    lambda since, until, source=source, interval=interval, whole=(begin, end), copied=copied: _known_seconds(
+                        connection, source, interval, since, until, copied=copied and (since, until) == whole),
                     local_spans(stored.get(key, ()), begin, end), begin, end)
             return shares
         finally:
@@ -1293,11 +1318,10 @@ class MonitorDatabase:
         cutoff = (datetime.now() - timedelta(hours=max(1, int(hours)))).isoformat(timespec="seconds")
         connection = self._connect()
         try:
-            sql = """SELECT status, latency, error_msg, detail, check_time, metrics_json
-                FROM check_history
-                WHERE target_name = ? AND target_addr = ? AND check_type = ? AND check_time >= ?
-                ORDER BY check_time DESC"""
-            params: list[Any] = [target["name"], target["address"], str(target["check_type"]).lower(), cutoff]
+            source, own = history_source(target, self._aliases())
+            sql = f"""SELECT status, latency, error_msg, detail, check_time, metrics_json
+                FROM {source} WHERE check_time >= ? ORDER BY check_time DESC"""
+            params: list[Any] = [*own, cutoff]
             if limit is not None:
                 sql += " LIMIT ?"
                 params.append(max(1, int(limit)))
@@ -1321,11 +1345,42 @@ class MonitorDatabase:
 _HAS_WINDOW_FUNCTIONS = sqlite3.sqlite_version_info >= (3, 25, 0)
 
 
-_ONE_TARGET = "target_name = ? AND target_addr = ? AND check_type = ?"
+Source = tuple[str, tuple[Any, ...]]  # what to read instead of ``check_history``, and its parameters
 
 
-def _one_target(target: dict[str, Any]) -> tuple[str, str, str]:
-    return target["name"], target["address"], str(target["check_type"]).lower()
+def history_source(target: dict[str, Any], aliases: dict[str, list[Alias]]) -> Source:
+    """The results of one target, whatever it was called when they were stored (``app.core.identity``)."""
+    triple = str(target["name"]), str(target["address"]), str(target["check_type"]).lower()
+    one_key = "SELECT * FROM check_history WHERE target_name = ? AND target_addr = ? AND check_type = ?"
+    check = target.get("check_id")
+    known = aliases.get(str(check)) if check else None
+    if not known:
+        return f"({one_key})", triple
+    parts: list[str] = []
+    params: list[Any] = []
+    for key, ranges in ranges_by_key(known).items():
+        older = []
+        params += [key[0], key[1], key[2].lower(), check]
+        for valid_from, valid_to in ranges:
+            older.append("check_time >= ?" + (" AND check_time < ?" if valid_to is not None else ""))
+            params += [valid_from] if valid_to is None else [valid_from, valid_to]
+        parts.append(f"{one_key} AND (check_id = ? OR check_id IS NULL AND ({' OR '.join(older)}))")
+    return f"({' UNION ALL '.join(parts)})", tuple(params)
+
+
+_ANY = "*"  # as check id: the target has none, all results under its key are its own
+# Whether the result ``h`` belongs to ``t`` (snapshot_targets).
+_OWN_ROW = "(h.check_id = t.check_id OR t.check_id = '*' OR h.check_id IS NULL AND h.check_time >= t.valid_from AND h.check_time < t.valid_to)"
+
+
+def _snapshot_rows(target: dict[str, Any], aliases: dict[str, list[Alias]]) -> list[tuple[Any, ...]]:
+    now = target["name"], target["address"], target["check_type"]
+    check = str(target.get("check_id") or "")
+    if check not in aliases:
+        return [(*now, *now, _ANY, "", "")]
+    # The id goes with the first range of a key only, or its results would count twice.
+    return [(*key, *now, check if number == 0 else f"-{check}", valid_from, valid_to or "~")
+            for key, ranges in ranges_by_key(aliases[check]).items() for number, (valid_from, valid_to) in enumerate(ranges)]
 
 
 _SECONDS = "unixepoch(check_time)" if sqlite3.sqlite_version_info >= (3, 38) else "CAST(strftime('%s', check_time) AS INTEGER)"
@@ -1339,12 +1394,16 @@ def _interval(target: dict[str, Any]) -> int:
 
 
 # From the result that was the last one at the beginning of a period.
-_SINCE = f"check_time >= COALESCE((SELECT MAX(check_time) FROM check_history WHERE {_ONE_TARGET} AND check_time <= ?), '')"
+def _since(source: str) -> str:
+    return f"check_time >= COALESCE((SELECT MAX(check_time) FROM {source} WHERE check_time <= ?), '')"
+
+
+
 # How long a result stands for at most; results from before V4.2 do not know their interval.
 _CAP = f"{CYCLES_PER_RESULT} * COALESCE(check_interval, ?) AS cap"
 
 
-def _copy_target_rows(connection: sqlite3.Connection, target: dict[str, Any], start: datetime) -> None:
+def _copy_target_rows(connection: sqlite3.Connection, source: Source, interval: int, start: datetime) -> None:
     """The rows of one target from the last one before ``start``, in memory: a report asks for them three
     times, and in the history they are spread over the whole file."""
     connection.execute("PRAGMA temp_store = MEMORY")
@@ -1352,12 +1411,12 @@ def _copy_target_rows(connection: sqlite3.Connection, target: dict[str, Any], st
     connection.execute("DELETE FROM copied")
     connection.execute(
         f"""INSERT INTO copied SELECT id, status, latency, CASE WHEN status = 'up' THEN '' ELSE error_msg END, check_time, {_SECONDS}, {_CAP}
-        FROM check_history WHERE {_ONE_TARGET} AND {_SINCE}""",
-        (_interval(target), *_one_target(target), *_one_target(target), start.isoformat(timespec="seconds")))
+        FROM {source[0]} WHERE {_since(source[0])}""",
+        (interval, *source[1], *source[1], start.isoformat(timespec="seconds")))
 
 
 def _known_seconds(
-    connection: sqlite3.Connection, target: dict[str, Any], start: datetime, end: datetime, *, copied: bool = False,
+    connection: sqlite3.Connection, source: Source, interval: int, start: datetime, end: datetime, *, copied: bool = False,
 ) -> tuple[float, float]:
     """The seconds (up, down) between two local times; see ``app.core.availability``."""
     epoch = datetime(1970, 1, 1)
@@ -1365,9 +1424,9 @@ def _known_seconds(
     params: tuple[Any, ...] = (end.isoformat(timespec="microseconds"),)
     rows = "SELECT id, status, check_time, begin, cap FROM copied WHERE check_time < ?"
     if not copied:
-        rows = f"""SELECT id, status, check_time, {_SECONDS} AS begin, {_CAP} FROM check_history
-            WHERE {_ONE_TARGET} AND {_SINCE} AND check_time < ?"""
-        params = (_interval(target), *_one_target(target), *_one_target(target), start.isoformat(timespec="seconds"), *params)
+        rows = f"""SELECT id, status, check_time, {_SECONDS} AS begin, {_CAP} FROM {source[0]}
+            WHERE {_since(source[0])} AND check_time < ?"""
+        params = (interval, *source[1], *source[1], start.isoformat(timespec="seconds"), *params)
     known = {"up": 0.0, "down": 0.0}
     if _HAS_WINDOW_FUNCTIONS:
         for status, total in connection.execute(
@@ -1387,12 +1446,12 @@ def _known_seconds(
 
 
 def _target_window_stats(
-    connection: sqlite3.Connection, target: dict[str, Any], since: str, *, copied: bool = False,
+    connection: sqlite3.Connection, source: Source, since: str, *, copied: bool = False,
 ) -> dict[str, Any]:
     """Aggregate availability counts and status-change rows for one target over a window."""
-    params = (since,) if copied else (*_one_target(target), since)
-    where = "check_time >= ?" if copied else f"{_ONE_TARGET} AND check_time >= ?"
-    table = "copied" if copied else "check_history"
+    params = (since,) if copied else (*source[1], since)
+    where = "check_time >= ?"
+    table = "copied" if copied else source[0]
     total, up, down, latency_sum, latency_count = connection.execute(
         f"""SELECT COUNT(*),
             SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END),

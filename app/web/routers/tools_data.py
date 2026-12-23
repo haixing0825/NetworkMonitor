@@ -563,7 +563,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
     # -- data exports, incident reviews, config bundle -------------------------
     @router.get("/data/export-history.csv")
     def export_history() -> StreamingResponse:
-        headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情", "维护期间"]
+        headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情", "维护期间", "检查项编号"]
         spans = {
             key: [(start.isoformat(), end.isoformat()) for start, end in local_spans(stored, datetime.min, datetime.max)]
             for key, stored in database.load_maintenance_spans("", "~").items()}
@@ -571,10 +571,11 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         starts = {key: [start for start, _end in own] for key, own in spans.items()}
 
         def rows() -> Any:
-            for record in database.export_rows():
-                key = f"{record[0]}|{record[1]}|{record[2]}"
+            keys = database.keys_now()
+            for *record, check in database.export_rows():
+                key = keys.get(check, f"{record[0]}|{record[1]}|{record[2]}")
                 last = bisect_right(starts.get(key, ()), record[6]) - 1
-                yield (*record, "是" if last >= 0 and record[6] < spans[key][last][1] else "")
+                yield (*record, "是" if last >= 0 and record[6] < spans[key][last][1] else "", check or "")
 
         return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
                                  headers=_attachment("monitor_report.csv"))

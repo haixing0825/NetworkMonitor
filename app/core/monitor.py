@@ -13,6 +13,7 @@ from typing import Any
 from app.core import http_check, ping_check, snmp_check, tcp_check
 from app.core.alert import AlertEngine
 from app.core.daily_report import build_daily_report
+from app.core.identity import Triple
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import ResultGate, Ticket
 from app.core.result_kinds import INTERNAL, ensure_kind, make_result
@@ -320,15 +321,16 @@ class MonitorEngine:
         with self._lock:
             return self._last_inspection_run_id
 
-    def update_targets(self, targets: list[dict[str, Any]]) -> None:
+    def update_targets(self, targets: list[dict[str, Any]], renames: dict[Triple, Triple] | None = None) -> None:
         """Replace the scheduler's targets after GUI configuration is saved."""
         self.gate.set_targets(targets)
+        # Before the first check under a new name can bring a result.
+        if hasattr(self.alert_engine, "update_targets_topology"):
+            self.alert_engine.update_targets_topology(targets, *([renames] if renames else []))
         with self._lock:
             self.targets = targets
             self._next_run.clear()
             self._backlog &= {MonitorDatabase.target_key(t) for t in targets}
-        if hasattr(self.alert_engine, "update_targets_topology"):
-            self.alert_engine.update_targets_topology(targets)
         self._wake_event.set()
 
     def check_now(self, target_name: str | None = None, check_type: str | None = None) -> int:

@@ -52,6 +52,11 @@ class DesktopAlertPolicy:
             if state is not None and not target.get("enabled", True) and not state["outage_open"]:
                 state["failures"] = 0
 
+    def rename_keys(self, renames: dict[str, str]) -> None:
+        """Targets got another name or address; an outage goes on."""
+        states = {key: state for key, state in self._states.items() if key not in renames and key not in renames.values()}
+        self._states = {**states, **{new: self._states[old] for old, new in renames.items() if old in self._states}}
+
     @staticmethod
     def _key(target: dict[str, Any]) -> str:
         return "|".join(
