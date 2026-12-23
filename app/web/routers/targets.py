@@ -197,6 +197,9 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         items = body.get("items")
         if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
             raise HTTPException(status_code=400, detail="请选择要确认的目标。")
+        same = [item.get("check_id") for item in items if item.get("action") == "update"]
+        if len(same) != len({str(check) for check in same}):
+            raise HTTPException(status_code=400, detail="有两个目标都被选为与同一个检查项相同，请只选一个。")
         with edit_lock:
             targets, settings = current_targets(), runtime.get_state_snapshot()["settings"]
             for item in items:

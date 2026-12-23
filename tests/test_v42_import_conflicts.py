@@ -118,6 +118,11 @@ class BatchImportTests(ApiCase):
         answer = self._import("SW1,10.0.0.9\nSW1,10.0.0.1", _0={"action": "update", "with": KEY})
         self.assertEqual((answer["updated"], answer["created"], answer["skipped"]), (["SW1"], ["SW1 (10.0.0.1)"], []))
 
+    def test_two_lines_cannot_be_the_same_one(self) -> None:
+        both = {"action": "update", "with": KEY}
+        answer = self._import("SW1,10.0.0.8\nSW1,10.0.0.9", _0=both, _1=both)
+        self.assertEqual((answer["updated"], len(answer["errors"]), self._targets()[0]["address"]), (["SW1"], 1, "10.0.0.8"))
+
     def test_decisions_that_do_not_fit(self) -> None:
         for text, decision in (("SW1,10.0.0.9", {"action": "update", "with": "gone|x|ping"}), ("SW1,10.0.0.9", {"action": "same_asset"}),
                                ("新,10.0.0.1,tcp", {"action": "update", "with": KEY}), ("自由,10.9.9.9", {"action": "update", "with": KEY})):
@@ -163,6 +168,28 @@ class ResolveTests(ApiCase):
         self.rt.update_targets([*self._targets(), {"name": "子", "address": "c", "check_type": "ping", "parent": "核心"}])
         self._resolve(row, "update")
         self.assertEqual((self._targets()[0]["name"], self._targets()[0]["check_id"], self._targets()[-1]["parent"]), ("核心", old["check_id"], "核心"))
+
+    def test_two_cannot_be_the_same_one(self) -> None:
+        rows = [self._marked("SW1,10.0.0.8"), self._marked("SW1,10.0.0.9")]
+        before = self._targets()
+        check = before[0]["check_id"]
+        self._post("/targets/unclaimed/resolve", {"items": [{"key": r["key"], "action": "update", "check_id": check} for r in rows]}, 400)
+        self.assertEqual(self._targets(), before)
+
+    def test_joined_by_hand(self) -> None:
+        row = self._marked("新,10.0.0.1,tcp")
+        self.client.put(f"/api/local/targets/{KEY}/asset", json={"with": row["key"]}, headers=self.hdrs)
+        rows = self._rows()
+        self.assertEqual((rows["新"]["asset_id"], rows["新"]["unclaimed"]), (rows["SW1"]["asset_id"], []))
+
+    def test_same_device_as_a_deleted_one(self) -> None:
+        old = self._targets()[0]
+        row = self._marked("新,10.0.0.1,tcp")
+        self.client.delete(f"/api/local/targets/{KEY}", headers=self.hdrs)
+        self._resolve(row, "same_asset")
+        self.assertEqual(self._rows()["新"]["asset_id"], old["asset_id"])
+        (asset,) = [a for a in self.rt.database.list_assets() if a["asset_id"] == old["asset_id"]]
+        self.assertIsNone(asset["retired_at"])
 
     def test_the_other_one_was_deleted_meanwhile(self) -> None:
         old = self._targets()[0]

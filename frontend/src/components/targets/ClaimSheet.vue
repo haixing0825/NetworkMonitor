@@ -39,7 +39,7 @@ async function submit(): Promise<void> {
 </script>
 
 <template>
-  <NmSheet v-model:open="open" title="确认设备归属" :width="560" description="这些目标可能与已有设备重复。它们一直在正常监控；名称或地址相同只是线索，由您决定是不是同一台。">
+  <NmSheet v-model:open="open" title="确认设备归属" :width="560" description="这些目标可能与已有设备重复。它们一直在正常监控；名称或地址相同只是线索，由您决定是不是同一台。选“就是某个目标”后，待认领期间单独积累的记录不会并入它的历史。">
     <p v-if="!questions.length" class="muted-text">没有待认领的目标。</p>
     <ConflictList v-else v-model="chosen" :questions="questions" />
     <template #footer>

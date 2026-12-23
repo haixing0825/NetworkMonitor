@@ -137,7 +137,18 @@ def join_asset(targets: list[Target], index: int, asset: str, like: Target | Non
     joined = {**claimed(targets[index]), "asset_id": asset}
     if like is not None:
         joined.update({name: like.get(name) or joined.get(name, "") for name in LEDGER_FIELDS})
-    return share_ledger([joined if at == index else target for at, target in enumerate(targets)], index)
+    result = share_ledger([joined if at == index else target for at, target in enumerate(targets)], index)
+    own = {target.get("check_id") for target in result if target.get("asset_id") == asset}
+    return [_decided(target, own) if target.get("asset_id") == asset else target for target in result]
+
+
+def _decided(target: Target, own: set[Any]) -> Target:
+    """Without the marks for checks that are known to be of the same device now."""
+    marks = target.get("unclaimed")
+    if not isinstance(marks, list):
+        return target
+    left = [item for item in marks if not (isinstance(item, dict) and item.get("check_id") in own)]
+    return {**target, "unclaimed": left} if left else claimed(target)
 
 
 def moved_target(old: Target, new: Target, kind: str) -> Target:
@@ -166,6 +177,7 @@ def merge(new: list[Target], existing: list[Target], decisions: dict[str, Any],
     where = {id(target): at for at, target in enumerate(existing)}  # in the new list; nothing is taken out of it
     places = {triple_of(target): at for at, target in enumerate(existing)}
     names = {str(target.get("name", "")) for target in existing}
+    updated: set[int] = set()
     for index, target in enumerate(new):
         decision = decisions.get(str(index))
         decision = decision if isinstance(decision, dict) else {}
@@ -180,14 +192,19 @@ def merge(new: list[Target], existing: list[Target], decisions: dict[str, Any],
         if action == UPDATE and chosen is not None and (
                 chosen.kind == "other_protocol" or where[id(chosen.other)] >= len(existing)):
             chosen = None
+        if action == UPDATE and chosen is not None and where[id(chosen.other)] in updated:
+            done.errors.append(f"{name}：前面已有一行被选为与「{chosen.other.get('name')}」是同一个")
+            continue
         if action not in (SEPARATE, UNCLAIMED) and chosen is None:
             done.errors.append(f"{name}：所选的设备已不存在，请重新预检")
             continue
         try:
             if chosen is not None and action == UPDATE:
-                at = where[id(target)] = where[id(chosen.other)]
+                at = where[id(chosen.other)]
                 old = done.targets[at]
                 done.targets[at] = validate(moved_target(old, target, chosen.kind), names - {str(old["name"])})
+                updated.add(at)
+                where[id(target)] = at
                 places.pop(triple_of(old), None)
                 places[triple_of(done.targets[at])] = at
                 names = names - {str(old["name"])} | {str(done.targets[at]["name"])}
