@@ -74,33 +74,51 @@ def _utc(local: str) -> str:
     return datetime.fromisoformat(local).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _put_away(connection: sqlite3.Connection, key: str, since: str) -> None:
+    """A target gets a key that a target which is gone has had: what that one left is not its own."""
+    connection.execute("DELETE FROM alert_states WHERE target_key = ? AND updated_at <= ?", (key, since))
+    connection.execute("DELETE FROM maintenance_follow_ups WHERE target_key = ?", (key,))
+    connection.execute(
+        """UPDATE maintenance_spans SET target_key = '已停用#' || rowid || '|' || target_key,
+            end_utc = CASE WHEN running THEN MAX(start_utc, MIN(end_utc, ?)) ELSE end_utc END, running = 0
+        WHERE target_key = ? AND start_utc < ?""", (_utc(since), key, _utc(since)))
+    connection.execute(
+        """UPDATE incident_notes SET incident_id = '已停用#' || rowid || '|' || incident_id
+        WHERE substr(incident_id, 1, ?) = ? AND substr(incident_id, ?) < ?""", (len(key) + 1, f"{key}|", len(key) + 2, since))
+
+
 def _move_state(connection: sqlite3.Connection, plan: Plan) -> None:
-    """First everything is taken out and then put back, since two targets may have swapped their keys."""
-    gone = {_key(alias.triple) for alias, _new in plan.moves} | {_key(new) for _alias, new in plan.moves}
+    """What is stored under a key belongs to the target that has it, and all of it goes along. First
+    everything is taken out and then put back, since two targets may have swapped their keys."""
+    since = {_key(alias.triple): alias.valid_from for alias in plan.opened}  # new key -> its own from then on
+    moves = [(_key(alias.triple), _key(new)) for alias, new in plan.moves]
+    vacated = {old for old, _new in moves}
+    for _old, new in moves:
+        if new not in vacated:
+            _put_away(connection, new, since.get(new, plan.now))
     for table in ("alert_states", "maintenance_follow_ups"):
         columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})") if row[1] != "target_key"]
         names, marks = ", ".join(columns), ", ".join("?" * (len(columns) + 1))
-        rows = [(_key(new), *row) for alias, new in plan.moves for row in connection.execute(
-            f"SELECT {names} FROM {table} WHERE target_key = ?", (_key(alias.triple),))]
-        connection.executemany(f"DELETE FROM {table} WHERE target_key = ?", [(key,) for key in gone])
-        connection.executemany(f"INSERT INTO {table} (target_key, {names}) VALUES ({marks})", rows)
+        rows = [(new, *row) for old, new in moves for row in connection.execute(
+            f"SELECT {names} FROM {table} WHERE target_key = ?", (old,))]
+        connection.executemany(f"DELETE FROM {table} WHERE target_key = ?", [(key,) for key in vacated])
+        # What is still there is newer: an older version of the program has looked after the target.
+        connection.executemany(f"INSERT OR IGNORE INTO {table} (target_key, {names}) VALUES ({marks})", rows)
 
     moved: dict[str, list[tuple[int, str]]] = {"maintenance_spans": [], "incident_notes": [], "inspection_items": []}
     today = datetime.now().date()
-    for alias, new in plan.moves:
-        old_key, new_key = _key(alias.triple), _key(new)
-        moved["maintenance_spans"] += [(row[0], new_key) for row in connection.execute(
-            "SELECT rowid FROM maintenance_spans WHERE target_key = ? AND COALESCE(end_utc, '9') >= ?", (old_key, _utc(alias.valid_from)))]
+    for old, new in moves:
+        moved["maintenance_spans"] += [(row[0], new) for row in connection.execute(
+            "SELECT rowid FROM maintenance_spans WHERE target_key = ?", (old,))]
         # The id of a note is the key of the target and the beginning of the outage.
-        moved["incident_notes"] += [(row[0], f"{new_key}|{row[1]}") for row in connection.execute(
-            """SELECT rowid, substr(incident_id, ?) FROM incident_notes
-            WHERE substr(incident_id, 1, ?) = ? AND substr(incident_id, ?) >= ?""",
-            (len(old_key) + 2, len(old_key) + 1, f"{old_key}|", len(old_key) + 2, alias.valid_from))]
+        moved["incident_notes"] += [(row[0], f"{new}|{row[1]}") for row in connection.execute(
+            "SELECT rowid, substr(incident_id, ?) FROM incident_notes WHERE substr(incident_id, 1, ?) = ?",
+            (len(old) + 2, len(old) + 1, f"{old}|"))]
         # Only the inspection of today can still go on; older ones tell how things were.
-        moved["inspection_items"] += [(row[0], new_key) for row in connection.execute(
+        moved["inspection_items"] += [(row[0], new) for row in connection.execute(
             """SELECT rowid FROM inspection_items WHERE target_key = ? AND run_id IN (
                 SELECT run_id FROM inspection_runs WHERE started_at >= ? AND started_at < ?)""",
-            (old_key, today.isoformat(), (today + timedelta(days=1)).isoformat()))]
+            (old, today.isoformat(), (today + timedelta(days=1)).isoformat()))]
     for table, column in (("maintenance_spans", "target_key"), ("incident_notes", "incident_id"), ("inspection_items", "target_key")):
         connection.executemany(f"UPDATE {table} SET {column} = 'moving' || rowid WHERE rowid = ?", [(row,) for row, _key_ in moved[table]])
         connection.executemany(f"UPDATE OR REPLACE {table} SET {column} = ? WHERE rowid = ?", [(key, row) for row, key in moved[table]])

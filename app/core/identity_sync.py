@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -62,12 +61,17 @@ def move_backup_folders(root: Path, names: dict[str, str], logger: logging.Logge
     for aside, dest in waiting:
         old = root / next(_safe_device_dir_name(name) for name, new in names.items() if _safe_device_dir_name(new) == dest.name)
         try:
-            if dest.exists():
-                raise OSError(f"{dest.name} 已存在")
+            if dest.exists():  # of a device with that name that is gone
+                kept = root / f"{dest.name} (原设备 {datetime.now():%Y%m%d-%H%M%S})"
+                dest.rename(kept)
+                logger.warning("名为「%s」的原设备的配置备份已改存为 %s", dest.name, kept.name)
             aside.rename(dest)
         except OSError as error:
             logger.warning("配置备份文件夹 %s 无法改名：%s", old.name, error)
-            aside.rename(old)
+            try:
+                aside.rename(old)
+            except OSError:
+                logger.exception("配置备份文件夹 %s 暂存为 %s，请手动改回", old.name, aside.name)
 
 
 def identify_at_start(config: ConfigManager, database: MonitorDatabase, targets: Targets, settings: dict[str, Any],
@@ -113,15 +117,8 @@ def follow_windows(settings: dict[str, Any], plan: Plan) -> dict[str, Any]:
         for window in windows]}
 
 
-def store_identity(database: MonitorDatabase, targets: Targets, before: Targets) -> tuple[Targets, Plan, Callable[[], None]]:
-    """For targets about to be saved: the targets with their ids, what changed, and how to take it back."""
+def identify(database: MonitorDatabase, targets: Targets, before: Targets) -> tuple[Targets, Plan]:
+    """For targets about to be saved: the targets with their ids, and what changes with them."""
     names = new_names(before, targets)
     plan = reconcile(targets, database.load_identity(), now_text())
-    if not plan.is_empty:
-        database.apply_identity(plan)
-
-    def undo() -> None:
-        back = reconcile(before, database.load_identity(), now_text())
-        if not back.is_empty:
-            database.apply_identity(back)
-    return follow_parents(plan.targets, names, before), plan, undo
+    return follow_parents(plan.targets, names, before), plan

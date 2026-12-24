@@ -3,8 +3,10 @@
 Real scheduler check path, alert engine, runtime and database; see ``MaintenanceLive``."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import sqlite3
 from typing import Any
 from unittest import mock
 
@@ -154,6 +156,67 @@ class RenameTests(MaintenanceLive):
                              {(x.check_id, x.triple) for x in before if x.valid_to is None})
 
 
+    def _kept(self) -> dict[str, tuple[int, list[str]]]:
+        """By name: spans that count, and notes."""
+        spans = self.db.load_maintenance_spans("2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z")
+        notes = self.db.load_incident_notes()
+        return {t["name"]: (len(spans.get(self.db.target_key(t), [])), [text for key, text in notes.items() if key.startswith(self.db.target_key(t))])
+                for t in self._targets()}
+
+    def _leave(self, target: dict[str, Any], text: str) -> None:
+        key = self.db.target_key(target)
+        self.db.save_maintenance([(key, "2026-12-01T01:00:00Z", "2026-12-01T02:00:00Z", False)], [], [])
+        self.db.save_incident_note(f"{key}|2026-12-01T09:10:00", text)
+
+    def test_what_is_kept_follows_every_rename(self) -> None:
+        self._leave(self.a, "fix")
+        for name in ("X", "Y", A["name"], "Z"):
+            self._change(name=name)
+            self.assertEqual(self._kept()[name], (1, ["fix"]))
+
+    def test_nothing_moves_when_the_files_cannot_be_written(self) -> None:
+        self._leave(self.a, "a")
+        self._leave(self.b, "b")
+        self.db.save_alert_state(self.db.target_key(self.b), {"failures": 3, "alerted": True, "last_alert": None})
+        settings, assets = self.runtime.get_state_snapshot()["settings"], self.db.list_assets()
+        before, states = self._kept(), self.db.load_alert_states()
+        for targets in ([{**self.a, "name": NEW}, self.b], [{**self.a, "name": B["name"], "address": B["address"], "check_type": B["check_type"]}],
+                        [self.a, self.b, {**A, "name": "neu"}]):
+            for method in ("save_targets", "save_settings"):
+                with mock.patch.object(self.config, method, side_effect=_fails_once(getattr(self.config, method))), self.assertRaises(OSError):
+                    self.runtime.save_targets_and_settings(targets, settings)
+                self.assertEqual((self._kept(), self.db.load_alert_states(), self.db.list_assets()), (before, states, assets))
+                self.assertEqual(self.config.load_targets(), [self.a, self.b])
+
+    def test_database_that_cannot_be_written(self) -> None:
+        settings = self.runtime.get_state_snapshot()["settings"]
+        saved = self.config.load_settings()
+        real = self.db.identity_change
+
+        @contextlib.contextmanager
+        def broken(plan: Any) -> Any:
+            with real(plan):
+                yield
+                raise sqlite3.OperationalError("disk I/O error")
+        with mock.patch.object(self.db, "identity_change", broken), self.assertRaises(sqlite3.OperationalError):
+            self.runtime.save_targets_and_settings([{**self.a, "name": NEW}, self.b], {**settings, "timeout": 9})
+        self.assertEqual((self._targets(), self.config.load_targets(), self.config.load_settings()), ([self.a, self.b], [self.a, self.b], saved))
+
+    def test_the_key_of_a_deleted_target(self) -> None:
+        self._leave(self.b, "of b")
+        self.db.save_maintenance([(self.db.target_key(self.b), "2026-12-02T01:00:00Z", "9999-12-31T23:59:59Z", True)], [], [])
+        folder = self.config.config_backups_dir
+        for name in (A["name"], B["name"]):
+            (folder / name).mkdir(parents=True)
+            (folder / name / "x.txt").write_text(name, encoding="utf-8")
+        self.runtime.update_targets([self.a])
+        self.runtime.update_targets([{**self.a, **{name: B[name] for name in ("name", "address", "check_type")}}])
+        self.assertEqual(self._kept(), {B["name"]: (0, [])})
+        self.assertEqual(self.db.load_running_maintenance(), {})
+        self.assertEqual((folder / B["name"] / "x.txt").read_text(encoding="utf-8"), A["name"])
+        self.assertEqual(sorted((p / "x.txt").read_text(encoding="utf-8") for p in folder.iterdir()), sorted([A["name"], B["name"]]))
+
+
 def _fails_once(real: Any) -> Any:
     errors = [OSError("disk")]
 
@@ -209,6 +272,20 @@ class StartTests(MaintenanceLive):
         self.assertEqual(self.started_settings["maintenance_windows"][0]["ref"], self.db.target_key(renamed))
         self.assertEqual(json.loads(config.settings_path.read_text(encoding="utf-8"))["maintenance_windows"][0]["ref"],
                          self.db.target_key(renamed))
+
+    def test_kept_by_an_older_version_under_the_new_name(self) -> None:
+        config = self.runtime.config
+        config.save_targets([dict(A)])
+        (a,) = self._start()
+        self.db.save_result(a, {"status": "up", "check_time": "2026-12-20T10:00:00", "latency": 1.0, "error_msg": ""})
+        renamed = {**a, "name": NEW}
+        config.save_targets([renamed])
+        key = self.db.target_key(renamed)
+        self.db.save_incident_note(f"{key}|2026-12-20T11:00:00", "seen by the older version")
+        self.db.save_alert_state(key, {"failures": 3, "alerted": True, "last_alert": None})
+        self._start()
+        self.assertEqual(list(self.db.load_incident_notes()), [f"{key}|2026-12-20T11:00:00"])
+        self.assertEqual(self.db.load_alert_states()[key]["failures"], 3)
 
     def test_database_not_available(self) -> None:
         with mock.patch.object(self.db, "apply_identity", side_effect=OSError("locked")), self.assertLogs("test", "ERROR"):

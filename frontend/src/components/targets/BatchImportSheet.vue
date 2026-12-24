@@ -16,12 +16,12 @@ const checkType = ref("ping");
 const role = ref("other");
 const busy = ref(false);
 const result = ref<{ created: string[]; updated: string[]; unclaimed: string[]; skipped: string[]; errors: string[] } | null>(null);
-const preview = ref<{ items: ImportItem[]; errors: string[] } | null>(null);
+const preview = ref<{ items: ImportItem[]; repeated?: number; errors: string[] } | null>(null);
 const chosen = ref<Record<string, string>>({});
 
 const questions = computed(() => (preview.value?.items ?? []).filter((item) => item.conflicts.length).map(questionOf));
-const known = computed(() => (preview.value?.items ?? []).filter((item) => item.exists).length);
-const fresh = computed(() => (preview.value?.items.length ?? 0) - known.value - questions.value.length);
+const known = computed(() => (preview.value?.items ?? []).filter((item) => item.exists).length + (preview.value?.repeated ?? 0));
+const fresh = computed(() => (preview.value?.items ?? []).filter((item) => !item.exists).length - questions.value.length);
 const body = () => ({ text: text.value, default_group: group.value, default_check_type: checkType.value, default_role: role.value });
 
 watch(open, (isOpen) => { if (isOpen) { result.value = null; preview.value = null; } });
@@ -62,14 +62,14 @@ async function submit(): Promise<void> {
 
 <template>
   <NmSheet v-model:open="open" title="批量导入目标" :width="560" description="每行一个：「名称,地址,检测方式」或「名称,地址」，也可只写 IP / IP 段（如 10.0.0.1-20）。# 开头的行会被忽略。">
-    <textarea v-model="text" class="bulk num" rows="12" placeholder="核心交换机,10.0.0.1,snmp&#10;OA 门户,https://oa.local,http&#10;10.0.1.1-30" />
+    <textarea v-model="text" :disabled="busy" class="bulk num" rows="12" placeholder="核心交换机,10.0.0.1,snmp&#10;OA 门户,https://oa.local,http&#10;10.0.1.1-30" />
     <div class="opts">
-      <label>默认分组<input v-model.trim="group" placeholder="默认" /></label>
+      <label>默认分组<input v-model.trim="group" :disabled="busy" placeholder="默认" /></label>
       <label>默认检测方式
-        <select v-model="checkType" class="apple-select"><option value="ping">Ping</option><option value="tcp">TCP</option><option value="http">网页</option><option value="snmp">SNMP</option></select>
+        <select v-model="checkType" :disabled="busy" class="apple-select"><option value="ping">Ping</option><option value="tcp">TCP</option><option value="http">网页</option><option value="snmp">SNMP</option></select>
       </label>
       <label>默认角色
-        <select v-model="role" class="apple-select"><option value="switch">交换机</option><option value="server">服务器</option><option value="other">其他</option></select>
+        <select v-model="role" :disabled="busy" class="apple-select"><option value="switch">交换机</option><option value="server">服务器</option><option value="other">其他</option></select>
       </label>
     </div>
     <section v-if="preview && questions.length" class="preview">

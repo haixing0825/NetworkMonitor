@@ -80,6 +80,22 @@ describe("batch import", () => {
     expect(imports()[0].body.decisions).toEqual({ 1: { action: "update", with: OLD.key } });
   });
 
+  it("cannot be edited while it is looked at", async () => {
+    let finish: (value: Response) => void = () => {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    mount(BatchImportSheet, { props: { open: true }, attachTo: document.body });
+    await flushPromises();
+    const text = document.querySelector("textarea")!;
+    text.value = "SW1,10.0.0.9";
+    text.dispatchEvent(new Event("input"));
+    await flushPromises();
+    await press("导入");
+    expect(text.disabled).toBe(true);
+    finish(new Response(JSON.stringify({ items: [item], errors: [] }), { headers: { "content-type": "application/json" } }));
+    await flushPromises();
+    expect(text.disabled).toBe(false);
+  });
+
   it("looks again after the text was changed", async () => {
     await start([item]);
     const text = document.querySelector("textarea")!;
@@ -127,6 +143,24 @@ describe("the device of a target", () => {
     expect(document.body.textContent).toContain("原设备资产编号 A-1");
     await press("拆分为单独的设备");
     expect(calls.find((c) => c.method === "PUT")).toMatchObject({ url: "/api/local/targets/SW1/asset", body: { with: null } });
+  });
+
+  it("joins another one only when asked to, and again after a failure", async () => {
+    let status = 500;
+    calls = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (init?.method === "PUT") calls.push({ method: "PUT", url: String(url), body: JSON.parse(String(init.body)) });
+      return new Response(JSON.stringify({ detail: "x", summary: {}, history: [], transitions: [], critical_ports: [] }), { status: init?.method === "PUT" ? status : 200, headers: { "content-type": "application/json" } });
+    });
+    useMonitorStore().targets = [T({ name: "SW1" }), T({ name: "web" })];
+    mount(TargetDetailSheet, { props: { open: true, readonlyMode: false, target: T({ name: "SW1" }) }, attachTo: document.body });
+    await flushPromises();
+    await pick(document.querySelector<HTMLSelectElement>("#same-device")!, "web");
+    expect(calls).toHaveLength(0);
+    await press("归为同一台");
+    status = 200;
+    await press("归为同一台");
+    expect(calls.map((c) => c.body)).toEqual([{ with: "web" }, { with: "web" }]);
   });
 
   it("is not shown on the read-only page", async () => {

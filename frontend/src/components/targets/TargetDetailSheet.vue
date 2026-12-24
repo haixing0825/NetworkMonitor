@@ -65,6 +65,8 @@ const row = computed<TargetRow | null>(() => {
   return store.targets.find((t) => t.key === props.target!.key) ?? props.target;
 });
 const assetBusy = ref(false);
+const joinWith = ref("");
+watch(() => row.value?.key, () => { joinWith.value = ""; });
 const others = computed(() => store.targets.filter((t) => t.key !== row.value?.key).sort((a, b) => a.name.localeCompare(b.name, "zh")));
 /** The ledger (number, place, owner, warranty) belongs to the device: its checks share it. */
 async function setAsset(other: string | null): Promise<void> {
@@ -73,6 +75,7 @@ async function setAsset(other: string | null): Promise<void> {
   try {
     await api.put(`/targets/${encodeKey(row.value.key)}/asset`, { with: other });
     await store.fetchSnapshotOnce();
+    joinWith.value = "";
     showToast(other ? "已归为同一台设备" : "已拆分为单独的设备");
   } catch (error) {
     toastError(error, "修改所属设备失败");
@@ -345,12 +348,16 @@ defineExpose({ startDiag: (kind: "ping" | "traceroute") => terminal.value?.start
         <div class="sheet-card">
           <p v-if="row.unclaimed?.length">待认领：{{ row.unclaimed.map((m) => `${m.label}（「${m.name}」）`).join("；") }}。<button type="button" class="link-btn" @click="emit('claim', row)">确认归属…</button></p>
           <p v-if="row.asset_checks?.length">同一台设备的其他检查项：{{ row.asset_checks.map((c) => `「${c.name}」`).join("、") }}。<button type="button" class="link-btn" :disabled="assetBusy" @click="setAsset(null)">拆分为单独的设备</button></p>
-          <label v-else class="join">与其他目标是同一台设备
-            <select class="apple-select" value="" :disabled="assetBusy" aria-label="选择同一台设备的目标" @change="setAsset(($event.target as HTMLSelectElement).value)">
-              <option value="">选择目标…</option>
-              <option v-for="t in others" :key="t.key" :value="t.key">{{ t.name }}（{{ t.address }}）</option>
-            </select>
-          </label>
+          <div v-else class="join">
+            <label for="same-device">与其他目标是同一台设备时，资产编号、位置、负责人和维保以所选目标为准</label>
+            <div class="join-row">
+              <select id="same-device" v-model="joinWith" class="apple-select" :disabled="assetBusy">
+                <option value="">选择目标…</option>
+                <option v-for="t in others" :key="t.key" :value="t.key">{{ t.name }}（{{ t.address }}）</option>
+              </select>
+              <NmButton size="sm" :disabled="!joinWith" :loading="assetBusy" @click="setAsset(joinWith)">归为同一台</NmButton>
+            </div>
+          </div>
           <p v-for="old in detail?.replaces ?? []" :key="old.asset_id" class="muted-text">{{ formatCheckTime(old.retired_at) }} 更换了硬件，原设备{{ old.asset_tag ? `资产编号 ${old.asset_tag}` : "没有资产编号" }}</p>
         </div>
       </section>
@@ -369,7 +376,9 @@ defineExpose({ startDiag: (kind: "ping" | "traceroute") => terminal.value?.start
 <style scoped>
 .device .sheet-card { display: grid; gap: 8px; font-size: 13px; }
 .device p { margin: 0; overflow-wrap: anywhere; }
-.join { display: grid; gap: 4px; font-size: 12.5px; color: var(--ink-secondary); }
+.join { display: grid; gap: 6px; font-size: 12.5px; color: var(--ink-secondary); }
+.join-row { display: flex; gap: 8px; align-items: center; }
+.join-row select { flex: 1; min-width: 0; }
 .link-btn { border: 0; background: none; padding: 0; color: var(--accent); font-size: 13px; cursor: pointer; }
 .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 14px; }
 .facts > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

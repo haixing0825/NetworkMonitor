@@ -86,7 +86,7 @@ def _described(targets: list[dict[str, Any]]) -> str:
                        **{name: str(first.get(name) or "") for name in LEDGER_FIELDS}}, ensure_ascii=False)
 
 
-def _id(target: dict[str, Any], name: str) -> str:
+def valid_id(target: dict[str, Any], name: str) -> str:
     value = target.get(name)
     return value if isinstance(value, str) and 0 < len(value) <= 64 else ""
 
@@ -102,14 +102,14 @@ def reconcile(targets: list[dict[str, Any]], known: Known, now: str, *,
     open_by_check = {alias.check_id: alias for alias in known.aliases if alias.valid_to is None}
     open_by_triple = {alias.triple: alias for alias in open_by_check.values()}
     owners = _owners(targets, open_by_check)
-    claimed = {_id(targets[index], "check_id") for index in owners}
+    claimed = {valid_id(targets[index], "check_id") for index in owners}
 
     plan = Plan([], now)
     by_asset: dict[str, list[dict[str, Any]]] = {}
     for index, target in enumerate(targets):
         triple = triple_of(target)
-        check = _id(target, "check_id") if index in owners else ""
-        asset = _id(target, "asset_id") if check or not _id(target, "check_id") else ""
+        check = valid_id(target, "check_id") if index in owners else ""
+        asset = valid_id(target, "asset_id") if check or not valid_id(target, "check_id") else ""
         if not check and (alias := open_by_triple.get(triple)) is not None and alias.check_id not in claimed:
             check = alias.check_id
             claimed.add(check)
@@ -139,7 +139,7 @@ def _owners(targets: list[dict[str, Any]], open_by_check: dict[str, Alias]) -> s
     """Of targets with the same check id (copied by hand or by an older version) only one keeps it."""
     owner: dict[str, int] = {}
     for index, target in enumerate(targets):
-        check = _id(target, "check_id")
+        check = valid_id(target, "check_id")
         if not check:
             continue
         alias = open_by_check.get(check)

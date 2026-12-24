@@ -20,7 +20,7 @@ from app.core.maintenance import Window
 from app.core.assets import validate_warranty_date, warranty_days_left
 from app.core.identity import LEDGER_FIELDS, new_id, triple_of, without_ids
 from app.core.import_conflicts import (
-    already_there, claimed, find_conflicts, join_asset, merge, resolve, share_ledger, unclaimed_view,
+    already_there, claimed, find_conflicts, join_asset, merge, redirect_marks, resolve, share_ledger, unclaimed_view,
 )
 from app.core.target_probe import extract_snmp_sys_name, probe_target_once
 from app.core.target_schema import normalize_target, parse_batch_targets, validate_target
@@ -146,11 +146,11 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             suggested = extract_snmp_sys_name(str(result.get("detail") or ""))
         return {"result": result, "suggested_name": suggested}
 
-    def parsed_import(body: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    def parsed_import(body: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str], list[str]]:
         text = str(body.get("text") or "")
         if len(text) > MAX_BATCH_TEXT_CHARS:
             raise HTTPException(status_code=400, detail="导入内容过长，请分批导入。")
-        parsed, _skipped, errors = parse_batch_targets(
+        parsed, repeated, errors = parse_batch_targets(
             text, set(),
             default_group=str(body.get("default_group") or ""),
             default_check_type=str(body.get("default_check_type") or "ping"),
@@ -158,12 +158,12 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             default_snmp_community=str(body.get("default_snmp_community") or "public"),
             same_names=True,
         )
-        return parsed, errors
+        return parsed, repeated, errors
 
     @router.post("/targets/batch-import/preview")
     def preview_import(body: JsonBody) -> dict[str, Any]:
         """What an import would meet; nothing is stored. ``index`` counts the lines that were understood."""
-        parsed, errors = parsed_import(body)
+        parsed, repeated, errors = parsed_import(body)
         targets = current_targets()
         places, present, items = {triple_of(t): at for at, t in enumerate(targets)}, {id(t) for t in targets}, []
         for index, (target, conflicts) in enumerate(zip(parsed, find_conflicts(parsed, targets), strict=True)):
@@ -172,13 +172,13 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             items.append({"index": index, "name": target["name"], "address": target["address"], "check_type": target["check_type"],
                           "exists": there, "conflicts": [] if there else [
                               found.view(present=id(found.other) in present, skip=True) for found in conflicts]})
-        return {"items": items, "errors": errors}
+        return {"items": items, "repeated": len(repeated), "errors": errors}
 
     @router.post("/targets/batch-import")
     def batch_import(body: JsonBody) -> dict[str, Any]:
         """``decisions`` for the conflicts of the preview, see ``app.core.import_conflicts``; without one
         a target is taken in on its own and marked as unclaimed."""
-        parsed, errors = parsed_import(body)
+        parsed, repeated, errors = parsed_import(body)
         decisions = body.get("decisions") if isinstance(body.get("decisions"), dict) else {}
         with edit_lock:
             targets = current_targets()
@@ -188,7 +188,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
                 settings = moved_windows(settings, target_key(old), target_key(new)) or settings
             if done.created or done.updated:
                 runtime.save_targets_and_settings(done.targets, settings)
-        return {"created": done.created, "updated": done.updated, "unclaimed": done.unclaimed, "skipped": done.skipped,
+        return {"created": done.created, "updated": done.updated, "unclaimed": done.unclaimed, "skipped": repeated + done.skipped,
                 "errors": errors + done.errors}
 
     @router.post("/targets/unclaimed/resolve")
@@ -197,18 +197,14 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         items = body.get("items")
         if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
             raise HTTPException(status_code=400, detail="请选择要确认的目标。")
-        same = [item.get("check_id") for item in items if item.get("action") == "update"]
-        if len(same) != len({str(check) for check in same}):
-            raise HTTPException(status_code=400, detail="有两个目标都被选为与同一个检查项相同，请只选一个。")
         with edit_lock:
-            targets, settings = current_targets(), runtime.get_state_snapshot()["settings"]
-            for item in items:
-                try:
-                    targets, renamed = resolve(targets, find(targets, str(item.get("key") or "")), item)
-                except ValueError as error:
-                    raise _bad_request(error) from None
-                for old, new in renamed.items():
-                    settings = moved_windows(settings, old, new) or settings
+            settings = runtime.get_state_snapshot()["settings"]
+            try:
+                targets, changed = resolve(current_targets(), items)
+            except ValueError as error:
+                raise _bad_request(error) from None
+            for old, new in changed:
+                settings = moved_windows(settings, old, new) or settings
             runtime.save_targets_and_settings(targets, settings)
         return {"resolved": len(items)}
 
@@ -316,9 +312,11 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         with edit_lock:
             targets = current_targets()
             old, asset = targets[find(targets, key)].get("asset_id"), new_id()
-            runtime.update_targets([
+            replaced = [
                 {**claimed(t), **changes, "asset_id": asset, "check_id": new_id()}
-                if target_key(t) == key or old and t.get("asset_id") == old else t for t in targets])
+                if target_key(t) == key or old and t.get("asset_id") == old else t for t in targets]
+            runtime.update_targets(redirect_marks(replaced, {
+                before["check_id"]: now for before, now in zip(targets, replaced, strict=True) if before is not now}))
             return {"target": saved(targets[find(targets, key)])}
 
     @router.get("/targets/{key:path}/detail")

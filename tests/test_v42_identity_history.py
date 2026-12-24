@@ -12,6 +12,22 @@ from tests.test_v42_identity import IdentityCase
 SW = {"name": "SW1", "address": "10.0.0.1", "check_type": "ping", "interval": 60, "enabled": True}
 
 
+class CacheTests(IdentityCase):
+    def test_read_while_it_changes(self) -> None:
+        (sw,) = reconcile([dict(SW)], self.db.load_identity(), "2026-12-23T10:00:00").targets
+        self.db.apply_identity(reconcile([sw], self.db.load_identity(), "2026-12-23T10:00:00"))
+        real = self.db.load_identity
+
+        def slow() -> Any:
+            known = real()
+            self.db.load_identity = real  # type: ignore[method-assign]
+            self.db.apply_identity(reconcile([{**sw, "name": "X"}], known, "2026-12-23T11:00:00"))
+            return known
+        self.db.load_identity = slow  # type: ignore[method-assign]
+        self.db.keys_now()
+        self.assertEqual(self.db.keys_now(), {sw["check_id"]: "X|10.0.0.1|ping"})
+
+
 class HistoryTests(IdentityCase):
     def setUp(self) -> None:
         super().setUp()
@@ -114,3 +130,14 @@ class HistoryTests(IdentityCase):
     def test_targets_without_ids_read_as_before(self) -> None:
         self._run(SW, 0, 60, ids=False)
         self.assertEqual(self._figures(SW), (3600, 0, 60, 60))
+
+    def test_first_failure_of_the_day(self) -> None:
+        self.start = datetime.combine(datetime.now().date(), datetime.min.time())
+        self._run(SW, 1, 2, "down", ids=False)  # before the upgrade
+        (sw,) = self._set(5, SW)
+        (sw,) = self._set(10, {**sw, "name": "Z"})
+        self.assertEqual(self.db.get_first_failures(), {"Z|10.0.0.1|ping": self._at(1)})
+        (other,) = self._set(20, {**SW, "name": "neu", "address": "n"})
+        (other,) = self._set(30, {**other, "name": "Z", "address": "10.0.0.1"})
+        self._run(other, 40, 41, "down")
+        self.assertEqual(self.db.get_first_failures(), {"Z|10.0.0.1|ping": self._at(40)})

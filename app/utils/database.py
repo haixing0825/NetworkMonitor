@@ -5,8 +5,8 @@ import json
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -254,6 +254,8 @@ class MonitorDatabase:
         # are stamped with their completion time), so the dashboard only
         # re-aggregates the current hour on each refresh. See _hourly_rows.
         self._known_aliases: dict[str, list[Alias]] | None = None
+        self._identity_changes = 0
+        self._identity_lock = threading.Lock()
         self._hourly_cache_lock = threading.Lock()
         self._hourly_cache_targets: frozenset[tuple[Any, ...]] | None = None
         self._hourly_cache_max_id = 0
@@ -543,12 +545,14 @@ class MonitorDatabase:
 
     def _aliases(self) -> dict[str, list[Alias]]:
         """The keys each check has had; only ``apply_identity`` changes them."""
-        known = self._known_aliases
+        known, change = self._known_aliases, self._identity_changes
         if known is None:
             known = {}
             for alias in self.load_identity().aliases:
                 known.setdefault(alias.check_id, []).append(alias)
-            self._known_aliases = known
+            with self._identity_lock:
+                if change == self._identity_changes:  # or else they may have been read before the change
+                    self._known_aliases = known
         return known
 
     def last_seen(self, triple: Triple) -> str | None:
@@ -562,10 +566,20 @@ class MonitorDatabase:
 
     def apply_identity(self, plan: Plan) -> None:
         """Store who is who, and let what is kept by key follow the targets with a new one; all or nothing."""
+        with self.identity_change(plan):
+            pass
+
+    @contextmanager
+    def identity_change(self, plan: Plan) -> Iterator[None]:
+        """``apply_identity``, but it counts only if the block does not fail. Others wait with their
+        writes meanwhile, so nothing in it may wait for them."""
         with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             identity_store.apply(connection, plan)
-        self._known_aliases = None
+            yield
+        with self._identity_lock:
+            self._identity_changes += 1
+            self._known_aliases = None
 
     def list_assets(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as connection:
@@ -1217,10 +1231,28 @@ class MonitorDatabase:
                 GROUP BY target_name, target_addr, check_type, check_id ORDER BY MIN(check_time)""",
                 (start, end),
             ).fetchall()
-            keys = self.keys_now()
+            aliases = self._aliases()
+            taken = {alias.triple: check for check, own in aliases.items() for alias in own if alias.valid_to is None}
+            by_triple: dict[Triple, list[Alias]] = {}
+            for alias in (alias for own in aliases.values() for alias in own):
+                by_triple.setdefault((*alias.triple[:2], alias.triple[2].lower()), []).append(alias)
+            firsts: list[tuple[str, str]] = []
+            for *triple, check, first in rows:
+                own = by_triple.get(tuple(triple), []) if check is None else []
+                for alias in own:  # from before there were ids: whose key it was then
+                    moment = connection.execute(
+                        """SELECT MIN(check_time) FROM check_history WHERE target_name = ? AND target_addr = ? AND check_type = ?
+                        AND check_time >= ? AND check_time < ? AND status = 'down' AND check_id IS NULL""",
+                        (*triple, max(start, alias.valid_from), min(end, alias.valid_to or end))).fetchone()[0]
+                    if moment is not None:
+                        firsts.append((alias.check_id, str(moment)))
+                if not own:
+                    firsts.append((check if check in aliases else "|".join(triple), str(first)))
             found: dict[str, str] = {}
-            for name, address, check_type, check, first in rows:
-                found.setdefault(keys.get(check, f"{name}|{address}|{check_type}"), str(first))
+            for check, first in sorted(firsts, key=lambda item: item[1]):
+                now = aliases[check][-1].triple if check in aliases else None
+                if now is None or taken.get(now, check) == check:  # a target that is gone may have had the same key
+                    found.setdefault("|".join(now) if now else check, first)
             return found
         finally:
             connection.close()

@@ -30,7 +30,7 @@ from typing import Any, Callable
 
 from app.core.desktop_alert import DesktopAlertPolicy, as_bool
 from app.core.identity import Plan, moved_keys
-from app.core.identity_sync import move_backup_folders, new_names, store_identity
+from app.core.identity_sync import identify, move_backup_folders, new_names
 from app.core.maintenance import Calendar, grace_seconds, parse_windows, to_utc_text
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import Ticket, held
@@ -380,15 +380,17 @@ class MonitorRuntime:
             new_settings = dict(settings) if settings is not None else self._settings
             # Persist first: a failed write must leave memory and disk in agreement.
             if targets is not None:
-                new_targets, plan, undo = store_identity(self.database, new_targets, before)
+                new_targets, plan = identify(self.database, new_targets, before)
             try:
-                if targets is not None:
-                    self.config.save_targets(new_targets)
-                if settings is not None:
-                    self.config.save_settings(new_settings)
+                # The database keeps the change only once the files are written.
+                with self.database.identity_change(plan) if plan is not None and not plan.is_empty else nullcontext():
+                    if targets is not None:
+                        self.config.save_targets(new_targets)
+                    if settings is not None:
+                        self.config.save_settings(new_settings)
             except Exception:
                 if targets is not None:
-                    self._take_back(before, undo)
+                    self._take_back(before, self._settings if settings is not None else None)
                 raise
             self._targets, self._settings = new_targets, new_settings
             self._apply_saved_config(new_targets, new_settings, plan)
@@ -404,13 +406,14 @@ class MonitorRuntime:
         self.logger.info("配置已更新")
         self.broadcast({"type": "state_changed", "reason": "config", "active_alerts": active_alerts})
 
-    def _take_back(self, targets: list[dict[str, Any]], undo: Callable[[], None]) -> None:
-        """The files could not be written: they may have the new targets by now, but not the settings."""
+    def _take_back(self, targets: list[dict[str, Any]], settings: dict[str, Any] | None) -> None:
+        """Not everything could be written: the files may be new by now, but the database is not."""
         try:
-            undo()
             self.config.save_targets(targets)
+            if settings is not None:
+                self.config.save_settings(settings)
         except Exception:
-            self.logger.exception("保存失败，且设备身份未能还原，下次启动时按配置文件重新核对")
+            self.logger.exception("保存失败，且配置文件未能还原，下次启动时按配置文件重新核对")
 
     def _follow_names(self, names: dict[str, str]) -> None:
         """Map position and saved configurations go by name."""

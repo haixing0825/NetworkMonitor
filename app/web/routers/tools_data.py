@@ -687,7 +687,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         upload = form.get("file")
         try:
             decisions = json.loads(str(form.get("decisions") or "{}"))
-        except ValueError:
+        except (ValueError, RecursionError):
             decisions = None
         if not isinstance(decisions, dict):
             raise _bad("对冲突的选择格式无效，请重新预检。")
@@ -743,6 +743,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
                 current = runtime.get_state_snapshot()["targets"]
                 matched = match(normalized, current)
                 runtime.save_targets_and_settings(matched.targets, new_settings)
+        warnings += [f"「{name}」与「{first}」是同一台设备，资产信息以「{first}」为准" for name, first in matched.overruled]
         present = {id(target) for target in current}
         conflicts = [
             {"index": index, **{name: normalized[index][name] for name in ("name", "address", "check_type")},

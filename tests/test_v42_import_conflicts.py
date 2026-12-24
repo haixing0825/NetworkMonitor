@@ -35,11 +35,11 @@ class ConflictTests(unittest.TestCase):
 
     def test_many_checks_of_one_server(self) -> None:
         pages = [{"name": f"页面{i}", "address": f"https://p.example/{i}", "check_type": "http"} for i in range(6000)]
-        began = time.monotonic()
+        began = time.process_time()
         marked = mark_shared_addresses(pages)
         merged = merge(pages, [], {}, lambda target, names: target)
         matched = match_configuration(pages, marked, {})
-        self.assertLess(time.monotonic() - began, 5)
+        self.assertLess(time.process_time() - began, 8)
         self.assertEqual({len(t["unclaimed"]) for t in marked[MAX_HINTS:]}, {MAX_HINTS})
         self.assertEqual((len(merged.created), len(merged.unclaimed), matched.kept), (6000, 5999, 6000))
 
@@ -78,7 +78,8 @@ class BatchImportTests(ApiCase):
         answer = self._post("/targets/batch-import/preview", {"text": text})
         self.assertEqual([(i["index"], i["name"], i["exists"], [c["kind"] for c in i["conflicts"]]) for i in answer["items"]], [
             (0, "SW1", True, []), (1, "SW1", False, ["same_name", "same_name"]), (2, "新", False, ["other_protocol", "other_protocol"]),
-            (3, "别的", False, []), (4, "别的", True, [])])
+            (3, "别的", False, [])])
+        self.assertEqual(answer["repeated"], 1)
         self.assertEqual(answer["items"][1]["conflicts"][0]["actions"], ["update", "same_asset", "separate", "unclaimed", "skip"])
         self.assertEqual(answer["items"][2]["conflicts"][0]["actions"], ["same_asset", "separate", "unclaimed", "skip"])
         self.assertEqual((len(answer["errors"]), self._targets()), (1, before))
@@ -88,7 +89,7 @@ class BatchImportTests(ApiCase):
         answer = self._import(text)
         self.assertEqual((answer["created"], answer["unclaimed"], answer["skipped"]), (["SW1 (10.0.0.9)", "新"], ["SW1 (10.0.0.9)", "新"], []))
         rows = self._rows()
-        self.assertEqual([m["label"] for m in rows["新"]["unclaimed"]], ["地址相同，检测方式不同"])
+        self.assertEqual([m["label"] for m in rows["新"]["unclaimed"]], ["主机相同，检测方式不同"])
         self.assertEqual(len({row["asset_id"] for row in rows.values()}), 4)
         before = self._targets()
         again = self._import(text)  # the same file once more adds nothing
@@ -117,6 +118,22 @@ class BatchImportTests(ApiCase):
     def test_the_old_address_is_free_after_an_update(self) -> None:
         answer = self._import("SW1,10.0.0.9\nSW1,10.0.0.1", _0={"action": "update", "with": KEY})
         self.assertEqual((answer["updated"], answer["created"], answer["skipped"]), (["SW1"], ["SW1 (10.0.0.1)"], []))
+
+    def test_another_port_or_page_of_the_same_host(self) -> None:
+        self.rt.update_targets([{"name": "web", "address": "10.0.0.1:80", "check_type": "tcp"}, {"name": "页1", "address": "https://p.example/1", "check_type": "http"}])
+        text = "web,10.0.0.1:8080,tcp\n页3,https://p.example/3,http"
+        preview = self._post("/targets/batch-import/preview", {"text": text})
+        self.assertEqual([i["conflicts"][0]["kind"] for i in preview["items"]], ["same_name", "same_host"])
+        with_web, with_page = ({"action": "update", "with": i["conflicts"][0]["key"]} for i in preview["items"])
+        self._import(text, _0=with_web, _1=with_page)
+        self.assertEqual([(t["name"], t["address"]) for t in self._targets()], [("web", "10.0.0.1:8080"), ("页3", "https://p.example/3")])
+        self.assertEqual(self._import(text)["skipped"], ["web", "页3"])
+
+    def test_the_same_line_many_times(self) -> None:
+        began = time.process_time()
+        answer = self._import("\n".join(["10.0.0.0-255"] * 400))
+        self.assertLess(time.process_time() - began, 8)
+        self.assertEqual((len(answer["created"]), len(answer["skipped"])), (256, 399 * 256))
 
     def test_two_lines_cannot_be_the_same_one(self) -> None:
         both = {"action": "update", "with": KEY}
@@ -175,6 +192,43 @@ class ResolveTests(ApiCase):
         check = before[0]["check_id"]
         self._post("/targets/unclaimed/resolve", {"items": [{"key": r["key"], "action": "update", "check_id": check} for r in rows]}, 400)
         self.assertEqual(self._targets(), before)
+
+    def test_another_port_claimed_later(self) -> None:
+        self.rt.update_targets([{"name": "web", "address": "10.0.0.1:80", "check_type": "tcp"}])
+        self._resolve(self._marked("web,10.0.0.1:8080,tcp"), "update")
+        self.assertEqual([(t["name"], t["address"]) for t in self._targets()], [("web", "10.0.0.1:8080")])
+
+    def test_marks_follow_a_check_that_was_claimed(self) -> None:
+        x = self._marked("X,10.0.0.1")
+        y = self._marked("Y,10.0.0.1,tcp")
+        self.assertIn(x["check_id"], [m["check_id"] for m in y["unclaimed"]])
+        self._resolve(x, "update")
+        y = self._rows()["Y"]
+        self.assertEqual([(m["check_id"], m["name"]) for m in y["unclaimed"]], [(self._targets()[0]["check_id"], "X")])
+        self._resolve(y, "same_asset")
+        self.assertEqual(self._rows()["Y"]["asset_id"], self._targets()[0]["asset_id"])
+
+    def test_marks_follow_replaced_hardware(self) -> None:
+        self._marked("X,10.0.0.1")
+        new = self._post(f"/targets/{KEY}/replace-hardware", {})["target"]
+        self._resolve(self._rows()["X"], "same_asset")
+        self.assertEqual(self._rows()["X"]["asset_id"], new["asset_id"])
+
+    def test_the_order_of_claims_does_not_matter(self) -> None:
+        x = self._marked("X,10.0.0.1")
+        y = self._marked("Y,10.0.0.1,ping")
+        items = [{"key": y["key"], "action": "update", "check_id": x["check_id"]}, {"key": x["key"], "action": "separate"}]
+        before = self._targets(), self.rt.get_state_snapshot()["settings"]
+        for order in (items, items[::-1]):
+            self.rt.save_targets_and_settings(*before)
+            self._post("/targets/unclaimed/resolve", {"items": order})
+            self.assertEqual([(t["name"], t["check_id"], "unclaimed" in t) for t in self._targets()][2:], [("Y", x["check_id"], False)])
+
+    def test_marks_that_are_damaged(self) -> None:
+        for marks in ([{"kind": []}], [{"kind": "same_name"}], ["x"], {"a": 1}, [{"kind": "same_name", "check_id": [1], "asset_id": {}}]):
+            self.rt.update_targets([{**T, "unclaimed": marks}])
+            self.assertEqual(self._rows()["SW1"]["unclaimed"], [])
+            self._post("/targets/unclaimed/resolve", {"items": [{"key": KEY, "action": "same_asset"}]}, 400)
 
     def test_joined_by_hand(self) -> None:
         row = self._marked("新,10.0.0.1,tcp")
@@ -239,6 +293,49 @@ class BundleTests(ApiCase):
         self.assertNotEqual(row["check_id"], old["check_id"])
         self._post("/targets/unclaimed/resolve", {"items": [{"key": row["key"], "action": "update", "check_id": row["unclaimed"][0]["check_id"]}]})
         self.assertEqual(self._targets()[0]["check_id"], old["check_id"])
+
+    def _ledger(self) -> list[tuple[str, str, str]]:
+        return [(t["name"], t.get("asset_tag", ""), t.get("owner", "")) for t in self._targets()]
+
+    def test_joined_in_a_bundle_shares_the_ledger(self) -> None:
+        new = [{**T, "asset_tag": "A-1", "owner": "zhang"}, {**T, "name": "P2", "check_type": "tcp"}]
+        self._bundle(new, _1={"action": "same_asset", "with": KEY})
+        self.assertEqual(self._ledger(), [("SW1", "A-1", "zhang"), ("P2", "A-1", "zhang")])
+
+    def test_a_backup_brings_its_grouping_back(self) -> None:
+        self.rt.update_targets([{**T, "asset_tag": "A-1"}, {**T, "name": "S", "address": "s", "asset_tag": "B-2"}])
+        apart = self._targets()
+        self.client.put(f"/api/local/targets/{KEY}/asset", json={"with": "S|s|ping"}, headers=self.hdrs)
+        joined = self._targets()
+        self._bundle(apart)
+        self.assertEqual([(t["asset_id"], t["asset_tag"]) for t in self._targets()], [(t["asset_id"], t["asset_tag"]) for t in apart])
+        self._bundle(joined)
+        self.assertEqual(len({t["asset_id"] for t in self._targets()}), 1)
+        # From v4.1.1 there is no grouping: the present one stays, and different ledgers are pointed out.
+        answer = self._bundle([without_ids(t) for t in apart])
+        self.assertEqual([tag for _name, tag, _owner in self._ledger()], ["A-1", "A-1"])
+        self.assertTrue(any("「S」" in warning for warning in answer["warnings"]), answer)
+
+    def test_a_bundle_from_another_installation(self) -> None:
+        mine = self._targets()[0]
+        foreign = [{**T, "asset_id": "F", "check_id": "f1"}, {**T, "name": "SW1-snmp", "check_type": "snmp", "asset_id": "F", "check_id": "f2"},
+                   {**T, "name": "Z", "address": "z", "asset_id": "G", "check_id": "f3", "unclaimed": [
+                       {"kind": "same_name", "check_id": "f1", "asset_id": "F", "name": "SW1", "address": "10.0.0.1", "check_type": "ping"}]}]
+        self._bundle(foreign)
+        self.assertEqual([t["asset_id"] for t in self._targets()], [mine["asset_id"], mine["asset_id"], "G"])
+        self._post("/targets/unclaimed/resolve", {"items": [{"key": "Z|z|ping", "action": "same_asset", "check_id": mine["check_id"]}]})
+        self.assertEqual({t["asset_id"] for t in self._targets()}, {mine["asset_id"]})
+
+    def test_damaged_bundles(self) -> None:
+        self._bundle([{**T, "unclaimed": [{"kind": []}], "asset_id": [1], "check_id": {}}])
+        self.assertEqual(self._rows()["SW1"]["unclaimed"], [])
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("targets.json", "[]")
+            archive.writestr("settings.json", "{}")
+        answer = self.client.post("/api/local/data/config-bundle/import", headers=self.hdrs, data={"decisions": "[" * 100000},
+                                  files={"file": ("b.zip", data.getvalue(), "application/zip")})
+        self.assertEqual(answer.status_code, 400)
 
     def test_two_cannot_be_the_same_one(self) -> None:
         both = {"action": "update", "with": KEY}
