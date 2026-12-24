@@ -99,11 +99,12 @@ def _mark(kind: str, other: Target) -> dict[str, str]:
 
 
 def marks_of(target: Target) -> list[dict[str, str]]:
-    """The open questions of a target, without what is damaged: files and bundles may say anything."""
+    """The open questions of a target, without what is damaged or asks whether it is itself: files and
+    bundles may say anything."""
     marks = target.get("unclaimed")
     return [{name: item[name] for name in ("kind", *MARK_FIELDS)} for item in marks
             if isinstance(item, dict) and all(isinstance(item.get(name), str) for name in ("kind", *MARK_FIELDS))
-            and item["kind"] in KINDS and item["check_id"] and item["asset_id"]] if isinstance(marks, list) else []
+            and item["kind"] in KINDS and item["check_id"] not in ("", target.get("check_id")) and item["asset_id"]] if isinstance(marks, list) else []
 
 
 def with_marks(target: Target, marks: list[dict[str, str]]) -> Target:
@@ -376,6 +377,8 @@ def resolve(targets: list[Target], items: list[dict[str, Any]]) -> tuple[list[Ta
     if not all(key in by_key for key in keys) or len(set(keys)) != len(keys):
         raise ValueError("有目标已不存在或重复，请刷新后重试。")
     checks = [by_key[key].get("check_id") for key in keys]
+    if not all(checks):
+        raise ValueError("目标还没有标识，请重启程序后重试。")
     became: dict[str, str] = {}  # check -> the one that it was all along
     updated: dict[str, str] = {}  # check -> name of the target that it was claimed by
     changed: list[tuple[str, str | None]] = []
@@ -389,7 +392,7 @@ def resolve(targets: list[Target], items: list[dict[str, Any]]) -> tuple[list[Ta
             targets = [claimed(target) if at == index else other for at, other in enumerate(targets)]
             continue
         wanted = item.get("check_id") if isinstance(item.get("check_id"), str) else ""
-        while wanted in became:
+        while wanted in became:  # ends: nothing became itself, nor what is gone by now
             wanted = became[wanted]
         chosen = next((found for found in marks if found["check_id"] == wanted), None)
         if chosen is None or action not in (SAME_ASSET, UPDATE):

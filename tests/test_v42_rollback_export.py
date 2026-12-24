@@ -174,6 +174,17 @@ class RollbackExportTests(unittest.TestCase):
         self.assertEqual(self._csv(folder, "检测历史")[-1]["地址"], "http://***@10.0.0.9/a@b")
         self.assertNotIn("pw123", "".join(p.read_text("utf-8-sig") for p in folder.iterdir()))
 
+    def test_every_form_of_an_address_with_a_password(self) -> None:
+        for given, shown in (
+            ("http://admin:p@ss@h/x@y", "http://***@h/x@y"), ("http://admin:pw@h?q=a@b", "http://***@h?q=a@b"),
+            ("GET http://a:b@h/ failed, tell x@y", "GET http://***@h/ failed, tell x@y"),
+            ("admin:p@ss@h:80/x", "***@h:80/x"), ("web|admin:p@ss@h/|http", "web|***@h/|http"),
+            ("web|http://admin:p@ss@h/|http|2026-12-23T10:00:00", "web|http://***@h/|http|2026-12-23T10:00:00"),
+            ("10.0.0.1:80", "10.0.0.1:80"), ("SW1|10.0.0.1:80|tcp", "SW1|10.0.0.1:80|tcp"),
+        ):
+            self.assertEqual(rollback_export.without_login(given, address=not given.startswith("GET")), shown)
+        self.assertEqual(rollback_export.without_login("联系:a@b.com"), "联系:a@b.com")
+
     def test_restoring_twice(self) -> None:
         backup = self._upgraded()
         self._restore()

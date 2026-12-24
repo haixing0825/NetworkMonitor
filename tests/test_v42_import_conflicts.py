@@ -208,6 +208,21 @@ class ResolveTests(ApiCase):
         self._resolve(y, "same_asset")
         self.assertEqual(self._rows()["Y"]["asset_id"], self._targets()[0]["asset_id"])
 
+    def test_marks_about_oneself_or_in_a_circle(self) -> None:
+        a, b = self._targets()
+        mark = {"kind": "same_name", "name": "?", "address": "?", "check_type": "ping"}
+        about = {t["check_id"]: {**mark, "check_id": t["check_id"], "asset_id": t["asset_id"]} for t in (a, b)}
+        self.rt.config.save_targets([{**a, "unclaimed": [about[a["check_id"]], about[b["check_id"]]]}, {**b, "unclaimed": [about[a["check_id"]]]}])
+        self.rt._targets = self.rt.config.load_targets()
+        rows = {row["check_id"]: row for row in self._rows().values()}
+        self.assertEqual([m["check_id"] for m in rows[a["check_id"]]["unclaimed"]], [b["check_id"]])
+
+        def item(target: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+            return {"key": rows[target["check_id"]]["key"], "action": "update", "check_id": other["check_id"]}
+        for items in ([item(a, a)], [item(a, a), item(b, a)], [item(a, b), item(b, a)]):
+            self._post("/targets/unclaimed/resolve", {"items": items}, 400)
+            self.assertEqual(len(self._targets()), 2)
+
     def test_marks_follow_replaced_hardware(self) -> None:
         self._marked("X,10.0.0.1")
         new = self._post(f"/targets/{KEY}/replace-hardware", {})["target"]
