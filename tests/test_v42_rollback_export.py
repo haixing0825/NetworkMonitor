@@ -104,6 +104,76 @@ class RollbackExportTests(unittest.TestCase):
         self.assertEqual((code, self._folders()), (0, [first]))
         self.assertIn(str(first), text)
 
+    def _write(self, count: int, name: str = "later") -> None:
+        with contextlib.closing(sqlite3.connect(self.db)) as con, con:
+            con.executemany("INSERT INTO check_history (target_name, target_addr, check_type, status, check_time) VALUES (?, 'x', 'ping', 'up', ?)",
+                            [(name, f"2026-12-23T10:00:{second:02d}") for second in range(count)])
+
+    def test_written_after_a_restore_that_was_cut(self) -> None:
+        backup = self._upgraded()
+        real, calls = upgrade_guard.write_state, []
+
+        def cut(path: Path, state: dict) -> None:
+            calls.append(state["state"])
+            if len(calls) == 3:  # the files are back, but that is not recorded
+                raise OSError("cut")
+            real(path, state)
+        with mock.patch.object(upgrade_guard, "write_state", cut), self.assertRaises(UpgradeBlocked):
+            restore_backup(self.root, backup)
+        self._write(5)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_restore_command(self.root, str(backup)), 0)
+        folders = self._folders()
+        self.assertEqual(sorted(len(self._csv(folder, "检测历史")) for folder in folders), [3, 5])
+        for folder in folders:
+            self.assertIn(str(folder), out.getvalue())
+
+    def test_marker_that_cannot_be_written(self) -> None:
+        backup = self._upgraded()
+        for _ in range(2):
+            with mock.patch.object(upgrade_guard, "write_state", side_effect=OSError(28, "No space left")), self.assertRaises(UpgradeBlocked):
+                restore_backup(self.root, backup)
+            self.assertEqual(self._folders(), [])
+
+    def test_killed_while_exporting(self) -> None:
+        part = self.root / "data" / "rollback-export-20261201-000000.part"
+        part.mkdir()
+        (part / "检测历史.csv").write_text("x", encoding="utf-8")
+        backup = self._upgraded()
+        self.assertFalse(part.exists())  # gone with the next start
+        part.mkdir()
+        restore_backup(self.root, backup)
+        self.assertFalse(part.exists())
+
+    def test_histories_that_went_apart(self) -> None:
+        backup = self._upgraded() / "monitor.db"
+        other = self.root / "other.db"
+        shutil.copy(backup, other)
+        with contextlib.closing(sqlite3.connect(other)) as con, con:
+            con.executemany("INSERT INTO check_history (target_name, target_addr, check_type, status, check_time) VALUES ('o', 'x', 'ping', 'up', '2026-12-23')", [()] * 50)
+        self.assertEqual([r["名称"] for r in self._csv(export_since(self.root, other), "检测历史")], ["'=核心"] * 3)
+        with contextlib.closing(sqlite3.connect(self.db)) as con, con:  # the retention time is over
+            con.execute("DELETE FROM check_history WHERE id <= 20")
+        self.assertEqual(len(self._csv(export_since(self.root, backup), "检测历史")), 3)
+
+    def test_equal_rows_and_passwords_in_addresses(self) -> None:
+        self._upgraded()
+        with contextlib.closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("DELETE FROM notification_log")
+            old = self.root / "old.db"
+            con.commit()
+            con.execute("VACUUM INTO ?", (str(old),))
+            for _ in range(2):
+                con.execute("INSERT INTO notification_log (sent_at, kind, subject, channel, ok) VALUES ('t', 'alert', 's', 'c', 1)")
+            con.execute("INSERT INTO check_history (target_name, target_addr, check_type, status, check_time, error_msg) VALUES "
+                        "('w', 'http://admin:pw123@10.0.0.9/a@b', 'http', 'down', '2026-12-23', 'GET http://admin:pw123@10.0.0.9/ failed')")
+        (self.root / "config" / "targets.json").write_text(json.dumps([{**TARGET, "address": "http://admin:pw123@10.0.0.9/"}]), encoding="utf-8")
+        folder = export_since(self.root, old)
+        self.assertEqual(len(self._csv(folder, "通知记录")), 2)
+        self.assertEqual(self._csv(folder, "检测历史")[-1]["地址"], "http://***@10.0.0.9/a@b")
+        self.assertNotIn("pw123", "".join(p.read_text("utf-8-sig") for p in folder.iterdir()))
+
     def test_restoring_twice(self) -> None:
         backup = self._upgraded()
         self._restore()

@@ -20,7 +20,7 @@ from typing import Any
 from app.utils.config import CONFIG_VERSION, CONFIG_VERSION_HINT
 from app.utils.database import SCHEMA_VERSION
 from app.utils.fs_retry import fsync_directory, fsync_file, replace_with_retry, unlink_with_retry
-from app.utils.rollback_export import export_since
+from app.utils.rollback_export import export_since, remove_unfinished
 from app.utils.upgrade_identity import (
     BackupUnreadable,
     Origin,
@@ -827,6 +827,7 @@ def _remove_staged_restore(root: Path) -> None:
             path.unlink(missing_ok=True)
         except OSError as exc:
             _logger.warning("无法删除残留文件 %s：%s", path, exc)
+    remove_unfinished(root)
 
 
 def _remove_restore_marker(root: Path) -> None:
@@ -1043,6 +1044,7 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
     manifest_files = read_state(backup_dir / "manifest.json")["files"]
     targets = {rel: root / "data" / rel if rel == "monitor.db" else root / rel for rel in files}
     staged: dict[str, Path] = {}
+    fresh: Path | None = None
     try:
         try:
             for rel, source in files.items():
@@ -1062,13 +1064,18 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
             # A retry goes on with the name of the first try: the parts of a database stay together.
             aside = unfinished.info.get("aside") if unfinished is not None and unfinished.info else None
             tried = unfinished.info if unfinished is not None and unfinished.info else {}
-            if tried.get("manifest_sha256") == record["manifest_sha256"]:
-                record.update({key: tried[key] for key in ("export", "export_failed") if tried.get(key)})
-            if db_target is not None and not set_aside and not record.get("export"):
+            if tried.get("export_failed"):
+                record["export_failed"] = True
+            record["exports"] = [name for name in tried.get("exports") or []
+                                 if isinstance(name, str) and (root / "data" / name).is_dir()]
+            # The export of the first try is enough only for the database that it was made from.
+            exported = bool(record["exports"]) and tried.get("manifest_sha256") == record["manifest_sha256"] \
+                and (tried.get("before") or {}).get("monitor.db") == before.get("monitor.db")
+            if db_target is not None and not set_aside and not exported:
                 try:
-                    folder = export_since(root, files["monitor.db"])
-                    if folder is not None:
-                        record["export"] = folder.name
+                    fresh = export_since(root, files["monitor.db"])
+                    if fresh is not None:
+                        record["exports"].append(fresh.name)
                 except Exception:  # whatever it was: nothing may be lost that is not saved elsewhere
                     _logger.exception("无法导出升级后的记录，将另存原来的数据库")
                     record["export_failed"] = set_aside = True
@@ -1077,6 +1084,7 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
             if aside is not None:
                 record["aside"] = aside
             write_state(restore_marker_path(root), {**record, "state": RESTORING, "before": before})
+            fresh = None  # from now on it is on record
             # From here to the "restored" record a cut leaves a mix: startup refuses it until
             # the restore has been run again.
             write_state(record_path(root), {**record, "state": RESTORING, "before": before})
@@ -1096,6 +1104,8 @@ def restore_backup(root: Path, backup_dir: Path, *, manifest_sha: str | None = N
         except OSError as exc:
             raise UpgradeBlocked(f"恢复失败：{exc}", "部分文件可能已恢复，请直接重新执行恢复命令。备份目录未被改动。") from exc
     finally:
+        if fresh is not None:  # nothing was replaced; the next try makes it again
+            shutil.rmtree(fresh, ignore_errors=True)
         for temp in staged.values():
             try:
                 temp.unlink(missing_ok=True)
@@ -1414,9 +1424,9 @@ def _record_of(root: Path) -> dict[str, Any]:
 
 
 def _exported(root: Path) -> str:
-    folder = Path(root) / "data" / str(_record_of(root).get("export") or "")
-    return (f"\n升级之后的记录在旧版本中看不到，已导出到 {folder}（CSV 文件，其中的“说明.txt”写明了时段）。"
-            if _record_of(root).get("export") and folder.is_dir() else "")
+    names = _record_of(root).get("exports")
+    folders = [str(Path(root) / "data" / name) for name in names if (Path(root) / "data" / name).is_dir()] if isinstance(names, list) else []
+    return (f"\n升级之后的记录在旧版本中看不到，已导出到 {'、'.join(folders)}（CSV 文件，其中的“说明.txt”写明了时段）。" if folders else "")
 
 
 def run_restore_command(root: Path, directory: str | None) -> int:

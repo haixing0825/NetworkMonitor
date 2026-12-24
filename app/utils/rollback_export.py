@@ -7,36 +7,39 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import re
 import shutil
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from app.utils import identity_store
 from app.utils.csv_cells import safe_row
+from app.utils.fs_retry import fsync_directory, fsync_file
 
 EXPORT_PREFIX = "rollback-export-"
 README = "说明.txt"
 MAX_SHEET_ROWS = 1_048_575  # what a spreadsheet can show below the header
+_LOGIN = re.compile(r"://[^/\s@]*@")
 _logger = logging.getLogger(__name__)
 
-# file name, table, order, and (header, column). History comes first: it is by far the largest.
-_HISTORY = ("检测历史", "check_history", "id", (
-    ("名称", "target_name"), ("地址", "target_addr"), ("检测类型", "check_type"), ("状态", "status"), ("延迟(ms)", "latency"),
-    ("错误信息", "error_msg"), ("检测时间", "check_time"), ("详情", "detail"), ("检查项标识", "check_id")))
+# file name, table, what identifies a row, order, and (header, column). History comes first: it is by far the largest.
 _TABLES = (
-    ("平台事件", "platform_events", "opened_at", (
+    ("检测历史", "check_history", ("id",), "id", (
+        ("名称", "target_name"), ("地址", "target_addr"), ("检测类型", "check_type"), ("状态", "status"), ("延迟(ms)", "latency"),
+        ("错误信息", "error_msg"), ("检测时间", "check_time"), ("详情", "detail"), ("检查项标识", "check_id"))),
+    ("平台事件", "platform_events", ("id",), "opened_at", (
         ("开始时间", "opened_at"), ("结束时间", "closed_at"), ("事件", "title"), ("明细", "detail_json"))),
-    ("通知记录", "notification_log", "sent_at", (
+    ("通知记录", "notification_log", ("id",), "sent_at", (
         ("时间", "sent_at"), ("类别", "kind"), ("主题", "subject"), ("通道", "channel"), ("是否成功", "ok"), ("错误", "error"))),
-    ("网页巡检", "inspection_items", "check_time", (
+    ("网页巡检", "inspection_items", ("run_id", "target_key"), "check_time", (
         ("巡检编号", "run_id"), ("名称", "target_name"), ("地址", "target_addr"), ("检测类型", "check_type"), ("状态", "status"),
         ("延迟(ms)", "latency"), ("错误信息", "error_msg"), ("详情", "detail"), ("检测时间", "check_time"), ("检测次数", "attempts"))),
-    ("故障复盘", "incident_notes", "updated_at", (
+    ("故障复盘", "incident_notes", ("incident_id",), "updated_at", (
         ("故障", "incident_id"), ("结论", "resolution"), ("更新时间", "updated_at"))),
-    ("维护记录", "maintenance_spans", "start_utc", (
+    ("维护记录", "maintenance_spans", ("target_key", "start_utc"), "start_utc", (
         ("目标", "target_key"), ("开始(UTC)", "start_utc"), ("结束(UTC)", "end_utc"))),
 )
 
@@ -56,31 +59,43 @@ def export_since(root: Path, backup_db: Path, *, now: datetime | None = None) ->
     while folder.exists():
         folder, number = database.with_name(f"{EXPORT_PREFIX}{stamp}-{number}"), number + 1
     part = folder.with_name(folder.name + ".part")
-    shutil.rmtree(part, ignore_errors=True)
+    remove_unfinished(root)
     # Immutable: reading must not leave -wal or -shm files beside a database that is about to be replaced.
     connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
     try:
         connection.execute("ATTACH ? AS old", (f"{Path(backup_db).resolve().as_uri()}?mode=ro&immutable=1",))
-        part.mkdir()
+        part.mkdir(mode=0o700)
         written: dict[str, int] = {}
-        for name, table, order, columns in (_HISTORY, *_TABLES):
+        period: list[str] = []
+        for name, table, keys, order, columns in _TABLES:
             if not _columns(connection, "main", table):
                 continue
-            query = _new_history(connection, columns) if table == "check_history" else _difference(connection, table, order, columns)
-            count = _write(part / f"{name}.csv", [header for header, _column in columns], connection.execute(query))
+            rows = connection.execute(_new_rows(connection, table, keys, order, columns))
+            if table == "check_history":
+                rows = _noting(rows, [column for _header, column in columns].index("check_time"), period)
+            count = _write(part / f"{name}.csv", [header for header, _column in columns], rows)
             if count:
                 written[name] = count
             else:
                 (part / f"{name}.csv").unlink()
         if not written:
             return None
-        period = _period(connection)
         ledger = _ledger(Path(root), connection, part)
         (part / README).write_text(_explain(written, period, ledger), encoding="utf-8-sig", newline="\r\n")
+        for path in part.iterdir():  # soon it is the only copy
+            fsync_file(path)
+        fsync_directory(part)
         part.replace(folder)
+        fsync_directory(folder.parent)
         return folder
     finally:
         connection.close()
+        shutil.rmtree(part, ignore_errors=True)
+
+
+def remove_unfinished(root: Path) -> None:
+    """What an export left that was killed; the database was still in place then."""
+    for part in (Path(root) / "data").glob(f"{EXPORT_PREFIX}*.part"):
         shutil.rmtree(part, ignore_errors=True)
 
 
@@ -93,28 +108,17 @@ def _select(connection: sqlite3.Connection, schema: str, table: str, columns: It
     return f"SELECT {', '.join(column if column in there else 'NULL' for _header, column in columns)} FROM {schema}.{table}"
 
 
-def _after(connection: sqlite3.Connection) -> int:
-    """The id of the last row that is in the backup too."""
-    last = connection.execute("SELECT MAX(id) FROM old.check_history").fetchone()[0] \
-        if _columns(connection, "old", "check_history") else None
-    if last is None:
-        return -1
-    row = "SELECT target_name, target_addr, check_type, check_time FROM {}.check_history WHERE id = ?"
-    here, there = (connection.execute(row.format(schema), (last,)).fetchone() for schema in ("main", "old"))
-    # Another row under that number: the backup is not of this database, and all rows count as new.
-    return int(last) if here is None or here == there else -1
-
-
-def _new_history(connection: sqlite3.Connection, columns: tuple[tuple[str, str], ...]) -> str:
-    return f"{_select(connection, 'main', 'check_history', columns)} WHERE id > {_after(connection)} ORDER BY id"
-
-
-def _difference(connection: sqlite3.Connection, table: str, order: str, columns: tuple[tuple[str, str], ...]) -> str:
+def _new_rows(connection: sqlite3.Connection, table: str, keys: tuple[str, ...], order: str,
+              columns: tuple[tuple[str, str], ...]) -> str:
+    """Rows that the backup does not have, or has otherwise. The number of a row alone says nothing: the
+    backup may be from a time when the history went another way."""
     query = _select(connection, "main", table, columns)
-    if _columns(connection, "old", table):
-        query += f" EXCEPT {_select(connection, 'old', table, columns)}"
-    position = [column for _header, column in columns].index(order) + 1
-    return f"{query} ORDER BY {position}"
+    here, there = _columns(connection, "main", table), _columns(connection, "old", table)
+    if set(keys) <= there:
+        same = [f"was.{key} = main.{table}.{key}" for key in keys]
+        same += [f"was.{column} IS main.{table}.{column}" for _header, column in columns if column in here & there]
+        query += f" WHERE NOT EXISTS (SELECT 1 FROM old.{table} AS was WHERE {' AND '.join(same)})"
+    return f"{query} ORDER BY {order}"
 
 
 def _write(path: Path, headers: list[str], rows: Iterable[tuple[Any, ...]]) -> int:
@@ -123,15 +127,22 @@ def _write(path: Path, headers: list[str], rows: Iterable[tuple[Any, ...]]) -> i
         writer = csv.writer(handle)
         writer.writerow(headers)
         for row in rows:
-            writer.writerow(safe_row(["" if value is None else value for value in row]))
+            writer.writerow(safe_row(["" if value is None else _without_login(value) for value in row]))
             count += 1
     return count
 
 
-def _period(connection: sqlite3.Connection) -> tuple[str, str] | None:
-    first, last = connection.execute(
-        f"SELECT MIN(check_time), MAX(check_time) FROM check_history WHERE id > {_after(connection)}").fetchone()
-    return (str(first), str(last)) if first is not None else None
+def _without_login(value: Any) -> Any:
+    """An address may be http://name:password@host."""
+    return _LOGIN.sub("://***@", value) if isinstance(value, str) and "://" in value else value
+
+
+def _noting(rows: Iterable[tuple[Any, ...]], at: int, period: list[str]) -> Iterator[tuple[Any, ...]]:
+    """Pass the rows on; ``period`` becomes the first and the last time in them."""
+    for row in rows:
+        moment = str(row[at])
+        period[:] = [min(period[0], moment), max(period[1], moment)] if period else [moment, moment]
+        yield row
 
 
 def _ledger(root: Path, connection: sqlite3.Connection, part: Path) -> bool:
@@ -142,7 +153,9 @@ def _ledger(root: Path, connection: sqlite3.Connection, part: Path) -> bool:
     try:
         targets = json.loads((root / "config" / "targets.json").read_text(encoding="utf-8"))
         assets = identity_store.assets(connection) if _columns(connection, "main", "assets") else []
-        export_asset_ledger_csv(path, [target for target in targets if isinstance(target, dict)], assets=assets)
+        export_asset_ledger_csv(path, [
+            {**target, "address": _without_login(str(target.get("address", "")))} for target in targets if isinstance(target, dict)],
+            assets=[{**asset, "address": _without_login(asset["address"])} for asset in assets])
     except (ValueError, TypeError) as exc:  # a damaged file; one that cannot be written ends the export
         _logger.warning("无法导出设备台账：%s", exc)
         path.unlink(missing_ok=True)
@@ -152,10 +165,10 @@ def _ledger(root: Path, connection: sqlite3.Connection, part: Path) -> bool:
     return True
 
 
-def _explain(written: dict[str, int], period: tuple[str, str] | None, ledger: bool) -> str:
+def _explain(written: dict[str, int], period: list[str], ledger: bool) -> str:
     lines = ["网哨回退前的数据导出", "",
              "恢复升级前的备份后，升级之后产生的记录不在旧版本的数据库里，旧版本也无法显示它们。", "这里保存的就是这部分记录。", ""]
-    if period is not None:
+    if period:
         lines += [f"旧版本中看不到的时段：{period[0].replace('T', ' ')[:19]} 至 {period[1].replace('T', ' ')[:19]}", ""]
     lines += ["文件："]
     lines += [f"  {name}.csv    {count} 条" + ("（超过一张电子表格能显示的行数，请用数据库或文本工具打开）" if count > MAX_SHEET_ROWS else "")
