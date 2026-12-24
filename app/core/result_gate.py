@@ -36,8 +36,8 @@ class ResultGate:
         self._lock = threading.Lock()
         self._epoch = 0
         self._generations = 0
-        # target key -> generation, and what is checked under that key
-        self._targets: dict[str, tuple[int, frozenset[str]]] = {}
+        # target key -> generation, what is checked under that key, and the ids of these checks
+        self._targets: dict[str, tuple[int, frozenset[str], frozenset[str]]] = {}
         # Gives something that identifies a sleep nobody has reported yet, else None.
         self.asleep: Callable[[], Hashable | None] = lambda: None
         self._known_sleep: Hashable | None = None
@@ -54,19 +54,22 @@ class ResultGate:
 
     def set_targets(self, targets: Iterable[dict[str, Any]]) -> None:
         """Declare the enabled targets. One that comes back, or changed, is a new one."""
-        wanted: dict[str, frozenset[str]] = {}
+        wanted: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         for target in targets:
             if target.get("enabled", True) and all(field in target for field in ("name", "address", "check_type")):
                 key = MonitorDatabase.target_key(target)
-                wanted[key] = wanted.get(key, frozenset()) | {_what_is_checked(target)}
+                checked, ids = wanted.get(key, (frozenset(), frozenset()))
+                wanted[key] = checked | {_what_is_checked(target)}, ids | {str(target.get("check_id") or "")}
         with self._lock:
             targets_now = {}
-            for key, checked in wanted.items():
+            for key, declared in wanted.items():
                 known = self._targets.get(key)
-                if known is None or known[1] != checked:
+                # Getting an id for the first time does not make it another check.
+                if known is None or known[1] != declared[0] or known[2] != declared[1] and known[2] != {""}:
                     self._generations += 1
-                    known = (self._generations, checked)
-                targets_now[key] = known
+                    targets_now[key] = (self._generations, *declared)
+                else:
+                    targets_now[key] = (known[0], *declared)
             self._targets = targets_now
 
     def issue(self, target: dict[str, Any], *, epoch: int | None = None, listed: bool = False) -> Ticket:
@@ -74,14 +77,14 @@ class ResultGate:
 
         ``listed``: the target was taken from the configuration, so it has to be there still.
         """
-        key, checked = MonitorDatabase.target_key(target), _what_is_checked(target)
+        key, checked, check = MonitorDatabase.target_key(target), _what_is_checked(target), target.get("check_id")
         with self._lock:
             self._notice_sleep()
             known = self._targets.get(key)
             if known is None:
                 generation = _NEVER if listed else None
             else:
-                generation = known[0] if checked in known[1] else _NEVER
+                generation = known[0] if checked in known[1] and (not check or check in known[2]) else _NEVER
             return Ticket(self, key, generation, self._epoch if epoch is None else epoch)
 
     def _notice_sleep(self) -> None:

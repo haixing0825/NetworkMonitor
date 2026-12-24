@@ -46,6 +46,7 @@ from app.core.ops_reports import (
     save_baseline,
 )
 from app.core.availability import NO_DATA, local_spans
+from app.core.import_conflicts import Matched, find_conflicts, mark, match_configuration, with_identity
 from app.core.maintenance import absorb_muted_until, group_ref, parse_windows, window_to_dict
 from app.core import port_scan
 from app.core.snmp_profiles import (
@@ -501,8 +502,10 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
                     "snmp_port": port, "snmp_version": version, "snmp_community": community,
                 }))
             if created:
+                created = [with_identity(target) for target in created]
+                created = [mark(target, found) for target, found in zip(created, find_conflicts(created, targets), strict=True)]
                 runtime.update_targets([*targets, *created])
-        return {"created": [t["name"] for t in created]}
+        return {"created": [t["name"] for t in created], "unclaimed": [t["name"] for t in created if t.get("unclaimed")]}
 
     # -- port test and live diagnostics ---------------------------------------
     @router.post("/tools/port-test")
@@ -563,7 +566,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
     # -- data exports, incident reviews, config bundle -------------------------
     @router.get("/data/export-history.csv")
     def export_history() -> StreamingResponse:
-        headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情", "维护期间"]
+        headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情", "检查项标识", "维护期间"]
         spans = {
             key: [(start.isoformat(), end.isoformat()) for start, end in local_spans(stored, datetime.min, datetime.max)]
             for key, stored in database.load_maintenance_spans("", "~").items()}
@@ -571,10 +574,11 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         starts = {key: [start for start, _end in own] for key, own in spans.items()}
 
         def rows() -> Any:
-            for record in database.export_rows():
-                key = f"{record[0]}|{record[1]}|{record[2]}"
+            keys = database.keys_now()
+            for *record, check in database.export_rows():
+                key = keys.get(check, f"{record[0]}|{record[1]}|{record[2]}")
                 last = bisect_right(starts.get(key, ()), record[6]) - 1
-                yield (*record, "是" if last >= 0 and record[6] < spans[key][last][1] else "")
+                yield (*record, check or "", "是" if last >= 0 and record[6] < spans[key][last][1] else "")
 
         return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
                                  headers=_attachment("monitor_report.csv"))
@@ -594,7 +598,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         targets = snapshot()["targets"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "assets.csv"
-            export_asset_ledger_csv(path, targets, snapshot=database.get_dashboard_snapshot(targets))
+            export_asset_ledger_csv(path, targets, snapshot=database.get_dashboard_snapshot(targets), assets=database.list_assets())
             data = path.read_bytes()
         name = f"network_monitor_assets_{datetime.now().strftime('%Y%m%d')}.csv"
         return Response(data, media_type="text/csv; charset=utf-8", headers=_attachment(name))
@@ -626,10 +630,11 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
                 yield (target.get("name", ""), target.get("address", ""), str(target.get("check_type", "")).upper(),
                        group_ref(target), (now - timedelta(seconds=own.total)).isoformat(sep=" ") if own.total else "",
                        *(NO_DATA if figures[name] is None else f"{figures[name]:.2f}" for name in (
-                           "coverage", "unknown_share", "maintenance_share", "availability", "clear_availability")))
+                           "coverage", "unknown_share", "maintenance_share", "availability", "clear_availability")),
+                       target.get("check_id", ""))
 
         headers = ["名称", "地址", "类型", "分组", "统计起点", "覆盖率(%)", "未知占比(%)", "维护占比(%)",
-                   "已观测可用率(%)", "扣除维护后可用率(%)"]
+                   "已观测可用率(%)", "扣除维护后可用率(%)", "检查项标识"]
         return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
                                  headers=_attachment(f"network_monitor_availability_{days}d_{now.strftime('%Y%m%d')}.csv"))
 
@@ -680,6 +685,19 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         except _UploadTooLarge:
             raise HTTPException(status_code=413, detail="配置包不能超过 20 MB。") from None
         upload = form.get("file")
+        try:
+            decisions = json.loads(str(form.get("decisions") or "{}"))
+        except (ValueError, RecursionError):
+            decisions = None
+        if not isinstance(decisions, dict):
+            raise _bad("对冲突的选择格式无效，请重新预检。")
+
+        def match(new: list[dict[str, Any]], current: list[dict[str, Any]]) -> Matched:
+            try:
+                return match_configuration(new, current, decisions)
+            except ValueError as error:
+                raise _bad(str(error)) from None
+
         if upload is None or isinstance(upload, str):
             raise _bad("请选择配置包文件。")
         data = await upload.read(MAX_IMPORT_BYTES + 1)
@@ -714,13 +732,24 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
             raise _bad(f"配置包中的系统设置无效：{error}") from None
         normalized = [normalize_target(t) for t in migrate_targets_list(new_targets)]
         snapshot = runtime.get_state_snapshot()
+        current = snapshot["targets"]
+        matched = await asyncio.to_thread(match, normalized, current)
         warnings += _secrets_cleared_by(snapshot["settings"], snapshot["targets"], new_settings, normalized)
         lost = [window for window in stored_windows(snapshot["settings"]) if window not in usable]
         if lost:
             warnings.append(f"当前的 {len(lost)} 个维护窗口不在配置包中，恢复后会失效")
         if not dry_run:
             with edit_lock:
-                runtime.save_targets_and_settings(normalized, new_settings)
-        return {"targets": len(normalized), "applied": not dry_run, "warnings": warnings}
+                current = runtime.get_state_snapshot()["targets"]
+                matched = match(normalized, current)
+                runtime.save_targets_and_settings(matched.targets, new_settings)
+        warnings += [f"「{name}」与「{first}」是同一台设备，资产信息以「{first}」为准" for name, first in matched.overruled]
+        present = {id(target) for target in current}
+        conflicts = [
+            {"index": index, **{name: normalized[index][name] for name in ("name", "address", "check_type")},
+             "conflicts": [found.view(present=id(found.other) in present) for found in own]}
+            for index, own in enumerate(matched.conflicts) if own]
+        return {"targets": len(normalized), "applied": not dry_run, "warnings": warnings, "conflicts": conflicts,
+                "kept": matched.kept, "added": len(normalized) - matched.kept, "gone": matched.gone}
 
     return router

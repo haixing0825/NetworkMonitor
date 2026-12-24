@@ -4,6 +4,8 @@ import { api, encodeKey } from "../api/client";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import { percentText, SHARE_LABELS, type Shares } from "../utils/availability";
+import ConflictList from "../components/targets/ConflictList.vue";
+import { decisionsOf, questionOf, type ImportItem } from "../utils/identity";
 import NmButton from "../components/ui/NmButton.vue";
 import NmDialog from "../components/ui/NmDialog.vue";
 import NmSegmented from "../components/ui/NmSegmented.vue";
@@ -22,7 +24,10 @@ const conclusion = ref("");
 const savingReview = ref(false);
 const fileInput = ref<HTMLInputElement | null>(null);
 const pendingFile = ref<File | null>(null);
-const preview = ref<{ targets: number; warnings: string[] } | null>(null);
+interface BundlePreview { targets: number; warnings: string[]; conflicts?: ImportItem[]; kept?: number; added?: number; gone?: string[] }
+const preview = ref<BundlePreview | null>(null);
+const chosen = ref<Record<string, string>>({});
+const questions = computed(() => (preview.value?.conflicts ?? []).map(questionOf));
 const restoring = ref(false);
 
 async function load(): Promise<void> {
@@ -82,6 +87,7 @@ async function onBundleChosen(event: Event): Promise<void> {
   if (!file) return;
   pendingFile.value = file;
   preview.value = null;
+  chosen.value = {};
   try {
     preview.value = await uploadBundle(file, true);
   } catch (e) {
@@ -89,10 +95,11 @@ async function onBundleChosen(event: Event): Promise<void> {
     toastError(e, "无法读取配置包");
   }
 }
-function uploadBundle(file: File, dryRun: boolean): Promise<{ targets: number; warnings: string[] }> {
+function uploadBundle(file: File, dryRun: boolean): Promise<BundlePreview> {
   const body = new FormData();
   body.append("file", file);
-  return api.upload<{ targets: number; warnings: string[] }>("/data/config-bundle/import", body, { dry_run: dryRun ? "true" : "false" });
+  if (Object.keys(chosen.value).length) body.append("decisions", JSON.stringify(decisionsOf(chosen.value)));
+  return api.upload<BundlePreview>("/data/config-bundle/import", body, { dry_run: dryRun ? "true" : "false" });
 }
 const restoreOpen = computed({ get: () => preview.value !== null, set: (v: boolean) => { if (!v) { preview.value = null; pendingFile.value = null; } } });
 async function restore(): Promise<void> {
@@ -180,11 +187,19 @@ async function restore(): Promise<void> {
     </NmDialog>
     <NmDialog v-model:open="restoreOpen" title="恢复配置包" :description="preview ? `将用「${pendingFile?.name}」中的 ${preview.targets} 个监控目标和系统设置覆盖当前配置，此操作无法撤销；建议先下载一份完整备份。` : ''" confirm-text="确认恢复" danger :busy="restoring" @confirm="restore">
       <ul v-if="preview?.warnings.length" class="warn-list"><li v-for="w in preview.warnings" :key="w">{{ w }}</li></ul>
+      <p v-if="preview?.gone?.length" class="gone">配置包中没有的现有目标将停止监控（历史保留）：{{ preview.gone.join("、") }}</p>
+      <div v-if="questions.length" class="matches">
+        <p>有 {{ questions.length }} 个目标可能是现有设备，请选择如何处理：</p>
+        <ConflictList v-model="chosen" :questions="questions" />
+      </div>
     </NmDialog>
   </main>
 </template>
 
 <style scoped>
+.gone, .matches p { font-size: 13px; margin: 8px 0; overflow-wrap: anywhere; }
+.gone { max-height: 96px; overflow: auto; }
+.matches { max-height: 40vh; overflow: auto; }
 .block { margin-bottom: 20px; }
 .block-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 14px 16px 10px; flex-wrap: wrap; }
 .block-head h2 { font-size: 15px; font-weight: 600; margin: 0; }

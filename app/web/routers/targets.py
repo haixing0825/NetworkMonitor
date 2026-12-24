@@ -18,6 +18,10 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from app.core import snmp_check
 from app.core.maintenance import Window
 from app.core.assets import validate_warranty_date, warranty_days_left
+from app.core.identity import LEDGER_FIELDS, new_id, triple_of, without_ids
+from app.core.import_conflicts import (
+    already_there, claimed, find_conflicts, join_asset, merge, redirect_marks, resolve, share_ledger, unclaimed_view,
+)
 from app.core.target_probe import extract_snmp_sys_name, probe_target_once
 from app.core.target_schema import normalize_target, parse_batch_targets, validate_target
 from app.utils.database import MonitorDatabase, downsample_history, extract_status_transitions
@@ -73,10 +77,24 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         else:
             runtime.save_targets_and_settings(targets, settings)
 
+    def saved(target: dict[str, Any], live: bool = False) -> dict[str, Any]:
+        """The row of a target that has just been stored: only now it has its ids."""
+        targets = current_targets()
+        key = target_key(target)
+        return with_asset(row(targets[find(targets, key)], runtime.get_live_result(key) if live else None), targets)
+
+    def with_asset(shown: dict[str, Any], targets: list[dict[str, Any]]) -> dict[str, Any]:
+        """The other checks of the same device."""
+        shown["asset_checks"] = [
+            {"key": target_key(t), "name": t["name"], "address": t["address"], "check_type": t["check_type"]}
+            for t in targets if t.get("asset_id") and t.get("asset_id") == shown.get("asset_id") and target_key(t) != shown["key"]]
+        return shown
+
     def row(target: dict[str, Any], live: dict[str, Any] | None) -> dict[str, Any]:
         enabled = bool(target.get("enabled", True))
         out = mask_target_secrets(target)
         out["key"] = target_key(target)
+        out["unclaimed"] = unclaimed_view(target)
         out["baseline"] = bool(target.get("baseline", False))
         out["maintenance"] = maintenance = runtime.maintenance_of(target)
         out["muted"] = maintenance is not None
@@ -95,6 +113,13 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         snapshot = runtime.database.get_dashboard_snapshot(targets)
         live = {str(r.get("key")): r for r in snapshot.get("targets", [])}
         rows = [row(t, live.get(target_key(t))) for t in targets]
+        devices: dict[str, list[dict[str, Any]]] = {}
+        for shown in rows:
+            devices.setdefault(str(shown.get("asset_id") or shown["key"]), []).append(shown)
+        for own in devices.values():
+            for shown in own:
+                shown["asset_checks"] = [{name: other[name] for name in ("key", "name", "address", "check_type")}
+                                         for other in own if other is not shown]
         return annotate_rows(rows, targets, runtime.get_state_snapshot()["settings"])
 
     router.rows_with_live = rows_with_live  # type: ignore[attr-defined]  # reused by bootstrap-state
@@ -121,31 +146,67 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             suggested = extract_snmp_sys_name(str(result.get("detail") or ""))
         return {"result": result, "suggested_name": suggested}
 
-    @router.post("/targets/batch-import")
-    def batch_import(body: JsonBody) -> dict[str, Any]:
+    def parsed_import(body: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str], list[str]]:
         text = str(body.get("text") or "")
         if len(text) > MAX_BATCH_TEXT_CHARS:
             raise HTTPException(status_code=400, detail="导入内容过长，请分批导入。")
+        parsed, repeated, errors = parse_batch_targets(
+            text, set(),
+            default_group=str(body.get("default_group") or ""),
+            default_check_type=str(body.get("default_check_type") or "ping"),
+            default_role=str(body.get("default_role") or "other"),
+            default_snmp_community=str(body.get("default_snmp_community") or "public"),
+            same_names=True,
+        )
+        return parsed, repeated, errors
+
+    @router.post("/targets/batch-import/preview")
+    def preview_import(body: JsonBody) -> dict[str, Any]:
+        """What an import would meet; nothing is stored. ``index`` counts the lines that were understood."""
+        parsed, repeated, errors = parsed_import(body)
+        targets = current_targets()
+        places, present, items = {triple_of(t): at for at, t in enumerate(targets)}, {id(t) for t in targets}, []
+        for index, (target, conflicts) in enumerate(zip(parsed, find_conflicts(parsed, targets), strict=True)):
+            there = already_there(target, places) is not None
+            places.setdefault(triple_of(target), index)
+            items.append({"index": index, "name": target["name"], "address": target["address"], "check_type": target["check_type"],
+                          "exists": there, "conflicts": [] if there else [
+                              found.view(present=id(found.other) in present, skip=True) for found in conflicts]})
+        return {"items": items, "repeated": len(repeated), "errors": errors}
+
+    @router.post("/targets/batch-import")
+    def batch_import(body: JsonBody) -> dict[str, Any]:
+        """``decisions`` for the conflicts of the preview, see ``app.core.import_conflicts``; without one
+        a target is taken in on its own and marked as unclaimed."""
+        parsed, repeated, errors = parsed_import(body)
+        decisions = body.get("decisions") if isinstance(body.get("decisions"), dict) else {}
         with edit_lock:
             targets = current_targets()
-            names = {str(t.get("name", "")) for t in targets}
-            parsed, skipped, errors = parse_batch_targets(
-                text, names,
-                default_group=str(body.get("default_group") or ""),
-                default_check_type=str(body.get("default_check_type") or "ping"),
-                default_role=str(body.get("default_role") or "other"),
-                default_snmp_community=str(body.get("default_snmp_community") or "public"),
-            )
-            created: list[dict[str, Any]] = []
-            for candidate in parsed:
-                try:
-                    created.append(validate_target(candidate, existing_names=names))
-                    names.add(candidate["name"])
-                except ValueError as error:
-                    errors.append(f"{candidate.get('name')}：{error}")
-            if created:
-                runtime.update_targets([*targets, *created])
-        return {"created": [t["name"] for t in created], "skipped": skipped, "errors": errors}
+            done = merge(parsed, targets, decisions, lambda target, names: validate_target(target, existing_names=names))
+            settings = runtime.get_state_snapshot()["settings"]
+            for old, new in zip(targets, done.targets, strict=False):  # new ones are at the end
+                settings = moved_windows(settings, target_key(old), target_key(new)) or settings
+            if done.created or done.updated:
+                runtime.save_targets_and_settings(done.targets, settings)
+        return {"created": done.created, "updated": done.updated, "unclaimed": done.unclaimed, "skipped": repeated + done.skipped,
+                "errors": errors + done.errors}
+
+    @router.post("/targets/unclaimed/resolve")
+    def resolve_unclaimed(body: JsonBody) -> dict[str, Any]:
+        """``items``: ``{"key", "action": separate | same_asset | update, "check_id": which of its hints}``."""
+        items = body.get("items")
+        if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+            raise HTTPException(status_code=400, detail="请选择要确认的目标。")
+        with edit_lock:
+            settings = runtime.get_state_snapshot()["settings"]
+            try:
+                targets, changed = resolve(current_targets(), items)
+            except ValueError as error:
+                raise _bad_request(error) from None
+            for old, new in changed:
+                settings = moved_windows(settings, old, new) or settings
+            runtime.save_targets_and_settings(targets, settings)
+        return {"resolved": len(items)}
 
     @router.post("/targets")
     def create_target(body: JsonBody) -> dict[str, Any]:
@@ -157,7 +218,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             except ValueError as error:
                 raise _bad_request(error) from None
             runtime.update_targets([*targets, target])
-        return {"target": row(target, None)}
+            return {"target": saved(target)}
 
     @router.post("/targets/{key:path}/duplicate")
     def duplicate_target(key: str) -> dict[str, Any]:
@@ -169,9 +230,9 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             name, counter = base, 2
             while name in names:
                 name, counter = f"{base} {counter}", counter + 1
-            clone = normalize_target({**original, "name": name})
+            clone = normalize_target({**claimed(without_ids(original)), "name": name})
             runtime.update_targets([*targets, clone])
-        return {"target": row(clone, None)}
+            return {"target": saved(clone)}
 
     @router.post("/targets/{key:path}/mute")
     def mute_target(key: str, body: OptionalJsonBody = None) -> dict[str, Any]:
@@ -220,8 +281,43 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             targets = [dict(t) for t in current_targets()]
             index = find(targets, key)
             targets[index] = normalize_target({**targets[index], **changes})
+            runtime.update_targets(share_ledger(targets, index) if set(changes) & set(LEDGER_FIELDS) else targets)
+            return {"target": saved(targets[index], live=True)}
+
+    @router.put("/targets/{key:path}/asset")
+    def set_asset(key: str, body: JsonBody) -> dict[str, Any]:
+        """``with``: the key of another check of the same device, or null for a device of its own."""
+        with edit_lock:
+            targets = current_targets()
+            index = find(targets, key)
+            other = targets[find(targets, str(body["with"]))] if body.get("with") else None
+            if other is targets[index]:
+                raise HTTPException(status_code=400, detail="请选择另一个目标。")
+            if other is not None:
+                targets = join_asset(targets, index, str(other["asset_id"]), other)
+            else:
+                targets = [{**claimed(t), "asset_id": new_id()} if at == index else t for at, t in enumerate(targets)]
             runtime.update_targets(targets)
-        return {"target": row(targets[index], runtime.get_live_result(key))}
+            return {"target": saved(targets[index], live=True)}
+
+    @router.post("/targets/{key:path}/replace-hardware")
+    def replace_hardware(key: str, body: JsonBody) -> dict[str, Any]:
+        """Another device under the same name and address: new ids for all its checks. The old one stays
+        in the ledger with its history, as replaced by the new one."""
+        changes = {name: str(body.get(name) or "").strip() for name in ("asset_tag", "warranty_until")}
+        try:
+            changes["warranty_until"] = validate_warranty_date(changes["warranty_until"])
+        except ValueError as error:
+            raise _bad_request(error) from None
+        with edit_lock:
+            targets = current_targets()
+            old, asset = targets[find(targets, key)].get("asset_id"), new_id()
+            replaced = [
+                {**claimed(t), **changes, "asset_id": asset, "check_id": new_id()}
+                if target_key(t) == key or old and t.get("asset_id") == old else t for t in targets]
+            runtime.update_targets(redirect_marks(replaced, {
+                before["check_id"]: now for before, now in zip(targets, replaced, strict=True) if before is not now}))
+            return {"target": saved(targets[find(targets, key)])}
 
     @router.get("/targets/{key:path}/detail")
     def target_detail(key: str, hours: int = Query(24), snmp_live: bool = Query(False)) -> dict[str, Any]:
@@ -252,7 +348,9 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         return {
             "key": key,
             "hours": hours,
-            "target": row(target, runtime.get_live_result(key)),
+            "target": with_asset(row(target, runtime.get_live_result(key)), targets),
+            "replaces": [asset for asset in runtime.database.list_assets()
+                         if asset["replaced_by"] and asset["replaced_by"] == target.get("asset_id")],
             "summary": {
                 "total": len(records),
                 "up": up,
@@ -274,13 +372,17 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             index = find(targets, key)
             original = targets[index]
             others = {str(t.get("name", "")) for pos, t in enumerate(targets) if pos != index}
-            merged = restore_target_secrets({**original, **_draft_fields(body)}, original)
+            draft = _draft_fields(body)
+            merged = restore_target_secrets({**original, **draft}, original)
             try:
                 updated = validate_target(merged, existing_names=others)
             except ValueError as error:
                 raise _bad_request(error) from None
-            save([updated if pos == index else t for pos, t in enumerate(targets)], key, target_key(updated))
-        return {"target": row(updated, None)}
+            changed = [updated if pos == index else t for pos, t in enumerate(targets)]
+            if any(updated.get(name) != original.get(name) for name in LEDGER_FIELDS):
+                changed = share_ledger(changed, index)
+            save(changed, key, target_key(updated))
+            return {"target": saved(updated)}
 
     @router.delete("/targets/{key:path}")
     def delete_target(key: str) -> dict[str, Any]:

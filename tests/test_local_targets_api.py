@@ -195,12 +195,13 @@ class LocalTargetsDetailTests(LocalApiHarness):
         self.assertEqual(bad.status_code, 400)
 
     def test_batch_import_reports_created_skipped_and_errors(self) -> None:
-        text = "核心SW,10.0.0.1\n汇聚,10.0.1.1,tcp\n坏行,10.0.1.2,telnet\n10.0.2.1-2"
+        text = "核心SW,10.0.0.1\n核心SW,10.0.0.1,snmp\n汇聚,10.0.1.1,tcp\n坏行,10.0.1.2,telnet\n10.0.2.1-2"
         res = self.client.post("/api/local/targets/batch-import", json={"text": text, "default_group": "二楼"}, headers=self.hdrs)
         body = res.json()
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(body["created"], ["汇聚", "10.0.2.1", "10.0.2.2"])
-        self.assertEqual(body["skipped"], ["核心SW"])
+        # The same name with another check may be that device, or not: it is taken in and marked.
+        self.assertEqual(body["created"], ["核心SW (10.0.0.1)", "汇聚", "10.0.2.1", "10.0.2.2"])
+        self.assertEqual((body["unclaimed"], body["skipped"]), (["核心SW (10.0.0.1)"], ["核心SW"]))
         self.assertEqual(len(body["errors"]), 1)
         self.assertEqual(self.stored("汇聚")["group"], "二楼")
 

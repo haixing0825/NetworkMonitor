@@ -218,9 +218,9 @@ class ExportTests(ToolsDataHarness):
     def test_availability_csv(self) -> None:
         header, *rows = self._csv("export-availability.csv?days=1")
         self.assertEqual(header, ["名称", "地址", "类型", "分组", "统计起点", "覆盖率(%)", "未知占比(%)", "维护占比(%)",
-                                  "已观测可用率(%)", "扣除维护后可用率(%)"])
+                                  "已观测可用率(%)", "扣除维护后可用率(%)", "检查项标识"])
         by_name = {row[0]: row for row in rows}
-        self.assertEqual((by_name["核心SW"][8], by_name["接入SW"][5:]), ("100.00", [NO_DATA] * 5))
+        self.assertEqual((by_name["核心SW"][8], by_name["接入SW"][5:10]), ("100.00", [NO_DATA] * 5))
 
     def test_history_csv_says_what_was_maintenance(self) -> None:
         header, *rows = self._csv("export-history.csv")

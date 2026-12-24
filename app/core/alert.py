@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from app.core.desktop_alert import as_bool
+from app.core.identity import Triple, moved_keys
 from app.core.maintenance import is_target_muted
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.ops_reports import find_down_ancestor
@@ -229,13 +230,19 @@ class AlertEngine:
         self._settings = value
         self.platform_events.settings = value
 
-    def update_targets_topology(self, targets: list[dict[str, Any]]) -> None:
-        """Sync target definitions so parent-dependency suppression stays current."""
+    def update_targets_topology(
+        self, targets: list[dict[str, Any]], renames: dict[Triple, Triple] | None = None,
+    ) -> None:
+        """Sync target definitions so parent-dependency suppression stays current.
+
+        ``renames``: targets that got another name or address; what is known about them stays."""
         enabled = [
             t for t in targets
             if t.get("enabled", True) and all(field in t for field in ("name", "address", "check_type"))
         ]
         with self._lock:
+            if renames:
+                self._rename_locked(renames, targets)
             before = self._targets_by_name
             self._targets_by_name = {str(t.get("name", "")): t.copy() for t in targets if t.get("name")}
             self._forget_unmonitored(before, {MonitorDatabase.target_key(t) for t in enabled})
@@ -263,6 +270,29 @@ class AlertEngine:
             self._declare_checks(self.maintenance.quiet_keys())
         if self.platform_events.has_unmonitored():
             self._platform_step(self.platform_events.drop_unmonitored)
+
+    def _rename_locked(self, renames: dict[Triple, Triple], targets: list[dict[str, Any]]) -> None:
+        keys = {"|".join(old): "|".join(new) for old, new in renames.items()}
+        self._states = moved_keys(self._states, keys)
+        self._slow_streaks = moved_keys(self._slow_streaks, keys)
+        self._warning_cooldowns = moved_keys(self._warning_cooldowns, keys)
+        self._recent_follow_ups = moved_keys(self._recent_follow_ups, keys)
+        self._together = {key: item for key, item in self._together.items() if key not in keys}  # the next failure brings it back
+        for old, new in renames.items():  # the last status says something only about the address it came from
+            if old[1] != new[1]:
+                self._latest_status_by_name.pop(old[0], None)
+        names = {old[0]: new[0] for old, new in renames.items() if old[0] != new[0]}
+        self._latest_status_by_name = moved_keys(self._latest_status_by_name, names)
+        current = {str(target.get("name", "")): target for target in targets}
+        self._targets_by_name = {**moved_keys(self._targets_by_name, names),
+                                 **{new: current[new].copy() for new in names.values() if new in current}}
+        # Stored under the old keys and moved a moment ago; what came in between is only here.
+        self._unsaved |= {key for key in keys.values() if key in self._states}
+        self._persist_unsaved_locked()
+
+    def _key_now(self, state: dict[str, Any]) -> str | None:
+        """A target may get another key while a message about it is being sent."""
+        return next((key for key, known in self._states.items() if known is state), None)
 
     def _forget_unmonitored(self, before: dict[str, dict[str, Any]], enabled: set[str]) -> None:
         """What is not monitored any more suppresses nobody, and starts counting anew if it comes
@@ -676,6 +706,7 @@ class AlertEngine:
                     target = self._with_current_switches(target)
                 before = self._latest_status_by_name.get(str(target.get("name", "")))
                 action, content = self._judge_device(target, result, baseline_down)
+                state = self._states.get(self._key(target), {})
                 below = self._down_below(str(target.get("name", ""))) \
                     if result.get("status") == "up" and before not in (None, "up") else []
             self._persist_unsaved_locked()  # not while the gate is held
@@ -707,12 +738,12 @@ class AlertEngine:
         delivered = self.notifier.send_markdown(content)
         correction_content = ""
         with self._lock:
-            state = self._states[self._key(target)]
-            if state.get("notifying") != action:
+            key = self._key_now(state)
+            if key is None or state.get("notifying") != action:
                 return None
             state["notifying"] = None
             if delivered and action == "alert":
-                self._settle_follow_up(target)
+                self._settle_follow_up(key)
                 state["alerted"] = True
                 state["last_alert"] = datetime.now()
             elif delivered and action == "recovery":
@@ -724,17 +755,17 @@ class AlertEngine:
                 else:
                     state.update({"failures": 0, "alerted": False, "last_alert": None})
             state["recovery_invalidated"] = False
-            self._persist_state_locked(self._key(target), state)
+            self._persist_state_locked(key, state)
         if correction_content:
             corrected = self.notifier.send_markdown(correction_content)
             with self._lock:
-                state = self._states[self._key(target)]
-                if state.get("notifying") == "alert":
+                key = self._key_now(state)
+                if key is not None and state.get("notifying") == "alert":
                     state["notifying"] = None
                     if corrected:
                         state["alerted"] = True
                         state["last_alert"] = datetime.now()
-                    self._persist_state_locked(self._key(target), state)
+                    self._persist_state_locked(key, state)
             return "alert" if corrected else "recovery"
         return action if delivered else None
 
@@ -786,9 +817,9 @@ class AlertEngine:
             self.maintenance.settle(self._key(target), "webhook")
         return self._reserve_notification(target, result, follow_up=phase is not None and phase.name == "due")
 
-    def _settle_follow_up(self, target: dict[str, Any]) -> None:
+    def _settle_follow_up(self, key: str) -> None:
         if self.maintenance is not None:
-            self.maintenance.settle(self._key(target), "webhook")
+            self.maintenance.settle(key, "webhook")
 
     def _send_follow_ups_together(self) -> None:
         """One message for many targets that maintenance is over for and that still fail. Only those
@@ -799,26 +830,26 @@ class AlertEngine:
                 and self._clock() - min(since) < _TOGETHER_AT_MOST_SECONDS:
             return
         while told := self._claim_follow_ups():
-            delivered = self.notifier.send_markdown(self._together_message([str(target["name"]) for target in told]))
+            delivered = self.notifier.send_markdown(self._together_message([name for name, _state in told]))
             with self._lock:
-                for target in told:
-                    state = self._states[self._key(target)]
-                    if state["notifying"] != "alert":
+                for _name, state in told:
+                    key = self._key_now(state)
+                    if key is None or state["notifying"] != "alert":
                         continue
                     state["notifying"] = None
                     if delivered:
-                        self._settle_follow_up(target)
+                        self._settle_follow_up(key)
                         state.update({"alerted": True, "last_alert": datetime.now()})
-                    self._unsaved.add(self._key(target))
+                    self._unsaved.add(key)
                 if not delivered:
                     self._together = {}
                 self._persist_unsaved_locked()
 
-    def _claim_follow_ups(self) -> list[dict[str, Any]]:
-        """Those of ``_together`` that are still to be told, as many as one message can name."""
+    def _claim_follow_ups(self) -> list[tuple[str, dict[str, Any]]]:
+        """Name and state of those of ``_together`` that are still to be told, as many as one message can name."""
         waiting_for_baselines = {key for key, (_moment, target) in list(self._together.items())
                                  if self.platform_events.holds_device_alert(target)}
-        told: list[dict[str, Any]] = []
+        told: list[tuple[str, dict[str, Any]]] = []
         size = 0
         with self._lock:
             for key, (_moment, checked) in list(self._together.items()):
@@ -833,7 +864,7 @@ class AlertEngine:
                     if told and size > _TOGETHER_NAME_BYTES:
                         break
                     self._states[key]["notifying"] = "alert"
-                    told.append(target)
+                    told.append((name, self._states[key]))
                 self._together.pop(key, None)
         return told
 
