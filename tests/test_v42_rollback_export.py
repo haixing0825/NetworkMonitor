@@ -168,7 +168,7 @@ class RollbackExportTests(unittest.TestCase):
                 con.execute("INSERT INTO notification_log (sent_at, kind, subject, channel, ok) VALUES ('t', 'alert', 's', 'c', 1)")
             con.execute("INSERT INTO check_history (target_name, target_addr, check_type, status, check_time, error_msg) VALUES "
                         "('w', 'http://admin:pw123@10.0.0.9/a@b', 'http', 'down', '2026-12-23', 'GET http://admin:pw123@10.0.0.9/ failed')")
-        (self.root / "config" / "targets.json").write_text(json.dumps([{**TARGET, "address": "http://admin:pw123@10.0.0.9/"}]), encoding="utf-8")
+        (self.root / "config" / "targets.json").write_text(json.dumps([{**TARGET, "name": "w (admin:pw123@10.0.0.9)", "address": "http://admin:pw123@10.0.0.9/", "group": "http://a:pw123@h"}]), encoding="utf-8")
         folder = export_since(self.root, old)
         self.assertEqual(len(self._csv(folder, "通知记录")), 2)
         self.assertEqual(self._csv(folder, "检测历史")[-1]["地址"], "http://***@10.0.0.9/a@b")
@@ -180,10 +180,13 @@ class RollbackExportTests(unittest.TestCase):
             ("GET http://a:b@h/ failed, tell x@y", "GET http://***@h/ failed, tell x@y"),
             ("admin:p@ss@h:80/x", "***@h:80/x"), ("web|admin:p@ss@h/|http", "web|***@h/|http"),
             ("web|http://admin:p@ss@h/|http|2026-12-23T10:00:00", "web|http://***@h/|http|2026-12-23T10:00:00"),
+            ("web (admin:p@ss@h)", "web (***@h)"), ('{"keys": {"web|a:p@w@h|http": 1}, "left": ["http://a:p@h/", "x@y"]}',
+                                                    '{"keys": {"web|***@h|http": 1}, "left": ["http://***@h/", "x@y"]}'),
             ("10.0.0.1:80", "10.0.0.1:80"), ("SW1|10.0.0.1:80|tcp", "SW1|10.0.0.1:80|tcp"),
         ):
-            self.assertEqual(rollback_export.without_login(given, address=not given.startswith("GET")), shown)
-        self.assertEqual(rollback_export.without_login("联系:a@b.com"), "联系:a@b.com")
+            self.assertEqual(rollback_export.without_login(given), shown)
+        self.assertEqual(rollback_export.without_login("[" * 100_000 + " http://a:p@h/"), "[" * 100_000 + " http://***@h/")
+        self.assertEqual(rollback_export.without_login("联系:a@b.com", written=True), "联系:a@b.com")
 
     def test_restoring_twice(self) -> None:
         backup = self._upgraded()

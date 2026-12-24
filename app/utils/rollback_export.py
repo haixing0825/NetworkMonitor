@@ -23,8 +23,9 @@ EXPORT_PREFIX = "rollback-export-"
 README = "说明.txt"
 MAX_SHEET_ROWS = 1_048_575  # what a spreadsheet can show below the header
 _LOGIN = re.compile(r"://[^/?#\s]*@")  # up to the last @: a password may have some
-_BARE_LOGIN = re.compile(r"(^|\|)[^/?#\s|]*:[^/?#\s|]*@")  # web checks put http:// before an address without it
-_WITH_ADDRESS = {"target_addr", "target_key", "incident_id"}
+# Web checks put http:// before an address without it; it also stands in keys (name|address|type) and names.
+_BARE_LOGIN = re.compile(r"(^|[|(\s])[^/?#\s|(]*:[^/?#\s|]*@")
+_WRITTEN = {"resolution"}  # the user's own words
 _logger = logging.getLogger(__name__)
 
 # file name, table, what identifies a row, order, and (header, column). History comes first: it is by far the largest.
@@ -125,23 +126,33 @@ def _new_rows(connection: sqlite3.Connection, table: str, keys: tuple[str, ...],
 
 def _write(path: Path, columns: tuple[tuple[str, str], ...], rows: Iterable[tuple[Any, ...]]) -> int:
     count = 0
-    addresses = [column in _WITH_ADDRESS for _header, column in columns]
+    written = [column in _WRITTEN for _header, column in columns]
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.writer(handle)
         writer.writerow([header for header, _column in columns])
         for row in rows:
-            writer.writerow(safe_row(["" if value is None else without_login(value, address=address)
-                                      for value, address in zip(row, addresses, strict=True)]))
+            writer.writerow(safe_row(["" if value is None else without_login(value, written=by_user)
+                                      for value, by_user in zip(row, written, strict=True)]))
             count += 1
     return count
 
 
-def without_login(value: Any, *, address: bool = False) -> Any:
-    """An address may be http://name:password@host. ``address``: it is one or a key with one, not free text."""
+def without_login(value: Any, *, written: bool = False) -> Any:
+    """An address may be http://name:password@host, and many texts hold one. ``written`` by the user:
+    only what is surely an address is changed."""
+    if isinstance(value, dict):
+        return {without_login(key): without_login(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [without_login(item) for item in value]
     if not isinstance(value, str) or "@" not in value:
         return value
+    if value[0] in "{[":
+        try:
+            return json.dumps(without_login(json.loads(value)), ensure_ascii=False)
+        except (ValueError, RecursionError):  # just a text that looks like it
+            pass
     value = _LOGIN.sub("://***@", value)
-    return _BARE_LOGIN.sub(r"\1***@", value) if address else value
+    return value if written else _BARE_LOGIN.sub(r"\1***@", value)
 
 
 def _noting(rows: Iterable[tuple[Any, ...]], at: int, period: list[str]) -> Iterator[tuple[Any, ...]]:
@@ -160,9 +171,8 @@ def _ledger(root: Path, connection: sqlite3.Connection, part: Path) -> bool:
     try:
         targets = json.loads((root / "config" / "targets.json").read_text(encoding="utf-8"))
         assets = identity_store.assets(connection) if _columns(connection, "main", "assets") else []
-        export_asset_ledger_csv(path, [
-            {**target, "address": without_login(str(target.get("address", "")), address=True)} for target in targets if isinstance(target, dict)],
-            assets=[{**asset, "address": without_login(asset["address"], address=True)} for asset in assets])
+        export_asset_ledger_csv(path, [without_login(target) for target in targets if isinstance(target, dict)],
+                                assets=[without_login(asset) for asset in assets])
     except (ValueError, TypeError) as exc:  # a damaged file; one that cannot be written ends the export
         _logger.warning("无法导出设备台账：%s", exc)
         path.unlink(missing_ok=True)
