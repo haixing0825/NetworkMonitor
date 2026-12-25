@@ -122,7 +122,13 @@ export interface PlatformHealth {
   scheduler: { heartbeat_at: string | null; heartbeat_age_s: number | null; in_flight: number; due_backlog: number };
   last_success_at: string | null;
   storage_errors: { count: number; last: { time: string; target: string; error: string } | null };
-  disk: { path: string; free_bytes: number | null; total_bytes: number | null };
+  disk: {
+    path: string; free_bytes: number | null; total_bytes: number | null;
+    level?: "ok" | "low" | "protect"; warn_below?: number; protect_below?: number;
+    lost?: { since: string; count: number } | null; // results that could not be stored, while it lasts
+    // finished is empty while it runs; complete false: it was cut short and goes on with the next one
+    cleanup?: { started: string; finished: string; cutoff: string; removed: number; complete: boolean; error: string } | null;
+  };
   // config_only: the backup holds the config files only; restoring it leaves the database alone.
   // restorable false: a default restore would refuse or change nothing right now; problem says why.
   latest_backup: { path: string; created_at: string | null; app_version: string | null; config_only?: boolean; restorable?: boolean; problem?: string } | null;

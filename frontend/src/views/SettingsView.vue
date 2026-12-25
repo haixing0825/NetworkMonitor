@@ -162,6 +162,9 @@ const numberRows: Record<"policy" | "probe", { key: string; title: string; desc:
     { key: "tls_expiry_warn_days", title: "HTTPS 证书到期提醒", desc: "提前天数，汇总到概览与每日报告。", unit: "天" },
     { key: "warranty_warn_days", title: "资产维保到期提醒", desc: "提前天数。", unit: "天" },
     { key: "history_retention_days", title: "历史数据保留", desc: "1–365 天，过期记录自动清理。", unit: "天" },
+    { key: "disk_warn_mb", title: "磁盘预警剩余空间", desc: "剩余空间低于该值时产生平台事件，0 为关闭。", unit: "MB" },
+    { key: "disk_warn_percent", title: "磁盘预警剩余占比", desc: "剩余空间低于总容量的这一比例时也会预警，0 为关闭。", unit: "%" },
+    { key: "disk_protect_mb", title: "磁盘保护剩余空间", desc: "低于该值时暂停配置备份和报表导出，检测照常；0 为关闭。", unit: "MB" },
   ],
 };
 </script>

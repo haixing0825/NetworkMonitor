@@ -54,6 +54,27 @@ describe("health view", () => {
     for (const label of ["正常", "无响应", "拒绝或不可达", "域名解析失败", "缺少系统命令", "权限不足", "采集异常"]) expect(text).toContain(label);
   });
 
+  it("shows a full disk, lost results and how the cleanup went", async () => {
+    const disk = { path: "/data", free_bytes: 0.3 * 1024 ** 3, total_bytes: 20 * 1024 ** 3, level: "protect" as const, warn_below: 2 * 1024 ** 3, protect_below: 1,
+      lost: { since: "2026-12-25T10:00:00", count: 180 },
+      cleanup: { started: "2026-12-25T09:00:00", finished: "2026-12-25T09:01:00", cutoff: "x", removed: 5000, complete: false, error: "" } };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(health({ disk })));
+    let wrapper = mount(HealthView);
+    await flushPromises();
+    expect(wrapper.find("[data-test=disk]").classes()).toContain("bad");
+    expect(wrapper.text()).toContain("已进入保护");
+    expect(wrapper.text()).toContain("低于 2.0 GB 时预警");
+    expect(wrapper.find("[data-test=lost]").text()).toBe("180");
+    expect(wrapper.find("[data-test=cleanup]").text()).toBe("2026-12-25 09:01:00 · 删除 5000 条 · 未完成");
+    expect(wrapper.text()).toContain("下次启动后继续");
+    fetch.mockResolvedValue(jsonResponse(health({ disk: { ...disk, level: "ok", lost: null, cleanup: { ...disk.cleanup, finished: "" } } })));
+    wrapper = mount(HealthView);
+    await flushPromises();
+    expect(wrapper.find("[data-test=disk]").classes()).not.toContain("bad");
+    expect(wrapper.find("[data-test=lost]").exists()).toBe(false);
+    expect(wrapper.find("[data-test=cleanup]").text()).toBe("清理中");
+  });
+
   it("flags a stalled heartbeat and a due backlog", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(health({
       scheduler: { heartbeat_at: "x", heartbeat_age_s: 75, in_flight: 0, due_backlog: 4 },

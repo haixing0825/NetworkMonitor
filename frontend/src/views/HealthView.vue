@@ -43,6 +43,25 @@ onUnmounted(() => {
 });
 
 const gb = (bytes: number | null | undefined) => (bytes === null || bytes === undefined ? "-" : `${(bytes / 1024 ** 3).toFixed(1)} GB`);
+const DISK_LEVELS = { ok: "", low: "空间不足", protect: "已进入保护：暂停配置备份和报表导出" };
+const diskFlag = computed(() => DISK_LEVELS[health.value?.disk.level ?? "ok"]);
+const diskHint = computed(() => {
+  const disk = health.value?.disk;
+  const limit = disk?.warn_below ? `低于 ${gb(disk.warn_below)} 时预警` : "";
+  return [disk?.path, limit].filter(Boolean).join(" · ");
+});
+const cleanupText = computed(() => {
+  const last = health.value?.disk.cleanup;
+  if (!last) return "尚未清理";
+  if (!last.finished) return "清理中";
+  if (last.error) return "清理失败";
+  return `${last.finished.replace("T", " ")} · 删除 ${last.removed} 条${last.complete ? "" : " · 未完成"}`;
+});
+const cleanupHint = computed(() => {
+  const last = health.value?.disk.cleanup;
+  if (last?.error) return `${last.error}；一小时后重试`;
+  return last?.finished && !last.complete ? "程序退出时中断，下次启动后继续" : "";
+});
 const age = computed(() => health.value?.scheduler.heartbeat_age_s ?? null);
 const stalled = computed(() => age.value !== null && age.value > STALL_AGE_S);
 const backlogged = computed(() => (health.value?.scheduler.due_backlog ?? 0) > 0);
@@ -84,8 +103,15 @@ const kindRows = computed(() => Object.keys(KIND_LABELS).map((kind) => ({
         <NmSettingsRow title="存储错误" :description="health.storage_errors.last ? `${health.storage_errors.last.time} ${health.storage_errors.last.target}：${health.storage_errors.last.error}` : ''">
           <span class="num" :class="{ bad: health.storage_errors.count > 0 }">{{ health.storage_errors.count }}</span>
         </NmSettingsRow>
-        <NmSettingsRow title="磁盘余量" :description="health.disk.path">
-          <span class="num">{{ gb(health.disk.free_bytes) }} / {{ gb(health.disk.total_bytes) }}</span>
+        <NmSettingsRow v-if="health.disk.lost" title="未能保存的检测结果" :description="`从 ${health.disk.lost.since.replace('T', ' ')} 起，这段时间在历史中为无数据`">
+          <span class="num bad" data-test="lost">{{ health.disk.lost.count }}</span>
+        </NmSettingsRow>
+        <NmSettingsRow title="磁盘余量" :description="diskHint">
+          <span class="num" :class="{ bad: diskFlag }" data-test="disk">{{ gb(health.disk.free_bytes) }} / {{ gb(health.disk.total_bytes) }}</span>
+          <span v-if="diskFlag" class="flag bad">{{ diskFlag }}</span>
+        </NmSettingsRow>
+        <NmSettingsRow title="历史清理" :description="cleanupHint">
+          <span class="num" :class="{ bad: health.disk.cleanup?.error }" data-test="cleanup">{{ cleanupText }}</span>
         </NmSettingsRow>
         <NmSettingsRow title="最近可用备份" :description="health.latest_backup?.problem || (health.latest_backup?.path ?? '')">
           <span v-if="health.latest_backup?.restorable === false">默认恢复不可用</span>
