@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 LOOK_EVERY = 15.0
-RETRY_EVERY = 60.0  # an undelivered message
+RETRY_EVERY, RETRY_AT_MOST = 60.0, 3600.0  # an undelivered message; twice as long each time
 LOST_SETTLE = 60.0  # lost for this long is told; stored again for this long is over
 _LEAVE = 1.1  # a level ends once there is this much more than its limit
 _MB = 1024 * 1024
@@ -84,6 +84,7 @@ class StorageGuard:
         self._lost_error = ""
         self._saved_at: tuple[float, str] | None = None  # the first result stored after the last loss
         self._next_send = float("-inf")
+        self._retry = RETRY_EVERY
         self._write_failed = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -155,6 +156,7 @@ class StorageGuard:
             if _LOST not in self._open:
                 self._open[_LOST] = _Event(_LOST, "检测结果未能保存", _stamp())
                 self._lost, self._lost_since = 0, now
+                self._next_send, self._retry = float("-inf"), RETRY_EVERY
             self._lost += 1
             self._last_lost, self._lost_error, self._saved_at = now, error, None
 
@@ -212,7 +214,7 @@ class StorageGuard:
                 self._open.setdefault(rule, _Event(rule, f"{title}：剩余 {size_text(free)}", _stamp()))
             else:
                 self._close(rule, _stamp())
-        self._next_send = float("-inf")
+        self._next_send, self._retry = float("-inf"), RETRY_EVERY
         if _RANK[level] > rank:
             self._show(*self._words(free))
         else:
@@ -274,8 +276,10 @@ class StorageGuard:
                                f"{over.title}，从 {over.opened_at} 到 {over.closed_at}。".replace("T", " "))
             if ok:
                 self._farewells.pop(0)
-        if not ok:
-            self._next_send = now + RETRY_EVERY
+        if ok:
+            self._retry = RETRY_EVERY
+        else:  # a disk can be short of space for weeks, and there may be no channel at all
+            self._next_send, self._retry = now + self._retry, min(2 * self._retry, RETRY_AT_MOST)
 
     def _deliver(self, kind: str, title: str, text: str) -> bool:
         return bool(self._send(f"{kind}{title}\n> {text}"))

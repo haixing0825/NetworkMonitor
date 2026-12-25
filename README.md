@@ -259,6 +259,8 @@ python scripts/run_all_checks.py --no-smoke     # 跳过端到端冒烟测试
 python scripts/run_all_checks.py --with-build   # 额外检查 PyInstaller 打包（较慢）
 ```
 
+发布前还要在目标机器上做的容量测试和平台验收，见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
+
 - 冒烟测试会在临时目录中用独立配置真实启动程序，监控指向程序自身的 Ping / TCP / HTTP 目标，确认它们经过检测、入库后，Web 接口中全部显示为正常。不会读写你的真实配置。
 - Linux 没有图形界面时，脚本会自动使用 `xvfb-run`（需先 `apt install xvfb`）。
 - 每个阶段的完整输出保存在 `test-reports/<时间>/` 下；有任何一项失败时退出码为 1。

@@ -120,6 +120,18 @@ class LevelTests(GuardCase):
         self._look(seconds=60)
         self.assertEqual(self.sent, [])  # nobody heard of the protection: nothing to take back
 
+    def test_without_a_channel_it_does_not_try_all_the_time(self) -> None:
+        tries: list[float] = []
+        self.guard._send = lambda _content: bool(tries.append(self.now))
+        for _ in range(24 * 60):
+            self._look(9 * GB, seconds=60)
+        self.assertEqual([round(b - a) for a, b in zip(tries, tries[1:], strict=False)][:7], [60, 120, 240, 480, 960, 1920, 3600])
+        self.assertLess(len(tries), 32)
+        before = len(tries)
+        self.guard.lost("database or disk is full")  # something new does not wait for the next try
+        self._look()
+        self.assertGreater(len(tries), before)
+
     def test_restart(self) -> None:
         self._look(400 * MB)
         self.sent.clear()
