@@ -107,7 +107,8 @@ class MonitorRuntime:
         self._watchdog = SchedulerWatchdog(monitor, lambda content: self.notifier.send_markdown(content), self._show_platform_message, logger)
         self.storage = StorageGuard(
             database.db_path.parent, lambda: self._settings, database, lambda content: self.notifier.send_markdown(content),
-            self._show_platform_message, logger)
+            self._show_platform_message, logger,
+            changed=lambda action, rule, title: self.broadcast({"type": "platform_event", "action": action, "rule_key": rule, "title": title}))
         monitor.refuse_large = self.storage.refuse_large
         self._thread: threading.Thread | None = None
         self._tray_dirty = True

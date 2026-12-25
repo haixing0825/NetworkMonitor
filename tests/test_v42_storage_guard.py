@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import queue
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from collections import namedtuple
 from datetime import datetime
@@ -16,7 +19,7 @@ from unittest import mock
 from app.core.alert import AlertEngine
 from app.core.config_backup import save_config_snapshot
 from app.core.monitor import MonitorEngine
-from app.core.storage_guard import LOOK_EVERY, StorageGuard, size_text
+from app.core.storage_guard import LOOK_EVERY, LOST_OVER, StorageGuard, size_text
 from app.utils.config import DEFAULT_SETTINGS
 from app.utils.database import MonitorDatabase
 from app.web.routers.settings_system import validate_settings
@@ -35,6 +38,7 @@ class GuardCase(unittest.TestCase):
         self.now, self.free, self.total = 0.0, 50 * GB, 100 * GB
         self.sent: list[str] = []
         self.shown: list[str] = []
+        self.changes: list[tuple[str, str]] = []
         self.online = True
         self.guard = self._guard()
 
@@ -49,7 +53,7 @@ class GuardCase(unittest.TestCase):
                 self.sent.append(content)
             return self.online
         return StorageGuard(Path("/data"), lambda: self.settings, self.db, send, lambda title, _text: self.shown.append(title),
-                            logging.getLogger("test"), clock=lambda: self.now, usage=usage)
+                            logging.getLogger("test"), clock=lambda: self.now, usage=usage, changed=lambda action, rule, _title: self.changes.append((action, rule)))
 
     def _look(self, free: float | None = -1, seconds: float = LOOK_EVERY) -> str:
         if free != -1:
@@ -176,6 +180,8 @@ class LostTests(GuardCase):
         self.assertEqual(self._rows(True), [("storage:lost", True)])
         self.guard.saved()
         self._look(seconds=60)
+        self.assertEqual((self.sent, self._rows(True)), ([], [("storage:lost", True)]))
+        self._look(seconds=LOST_OVER)
         self.assertIn("6 条", self.sent[0])
         self.assertEqual((self._titles(), self.guard.snapshot()["lost"], self._rows(True)), (["【平台恢复】检测结果已恢复保存"], None, []))
         self.assertEqual(self.db.list_platform_events()[0]["title"], "检测结果未能保存：6 条")
@@ -189,7 +195,7 @@ class LostTests(GuardCase):
     def test_short_and_harmless(self) -> None:
         self.guard.lost("database is locked")
         self.guard.saved()
-        self._look(seconds=60)
+        self._look(seconds=LOST_OVER)
         self.assertEqual((self.sent, self.db.list_platform_events()[0]["title"]), ([], "检测结果未能保存：1 条"))
 
     def test_over_after_a_restart(self) -> None:
@@ -197,9 +203,19 @@ class LostTests(GuardCase):
         self._look()
         self.sent.clear()
         self.guard = self._guard()
+        self.guard.lost("disk full")
         self.guard.saved()
-        self._look(seconds=60)
+        self._look(seconds=LOST_OVER)
+        self.assertIn("2 条", self.sent[0])
         self.assertEqual((self._titles(), self._rows(True)), (["【平台恢复】检测结果已恢复保存"], []))
+
+    def test_every_other_round_is_lost(self) -> None:
+        for _ in range(12):
+            self.guard.lost("disk full")
+            self._look(seconds=300)
+            self.guard.saved()
+            self._look(seconds=300)
+        self.assertEqual((self._titles(), self._rows()), (["【平台事件】检测结果未能保存"], [("storage:lost", True)]))
 
     def test_end_is_repeated_until_it_is_delivered(self) -> None:
         self.guard.lost("disk full")
@@ -207,10 +223,37 @@ class LostTests(GuardCase):
         self.sent.clear()
         self.guard.saved()
         self.online = False
-        self._look(seconds=60)
+        self._look(seconds=LOST_OVER)
+        self.guard = self._guard()  # the program was started again meanwhile
         self.online = True
         self._look(seconds=60)
+        self.assertIn("1 条", self.sent[0])
         self.assertEqual(self._titles(), ["【平台恢复】检测结果已恢复保存"])
+        self.guard = self._guard()
+        self._look(seconds=60)
+        self.assertEqual(self.sent, [])
+
+    def test_the_window_hears_of_every_change(self) -> None:
+        self._look(1 * GB)
+        self.guard.lost("disk full")
+        self._look()
+        self._look()
+        self.guard.saved()
+        self._look(50 * GB, seconds=LOST_OVER)
+        self.assertEqual(self.changes, [("open", "storage:low"), ("open", "storage:lost"), ("close", "storage:low"), ("close", "storage:lost")])
+
+    def test_a_slow_tray_holds_nobody_up(self) -> None:
+        showing, go_on = threading.Event(), threading.Event()
+        self.guard._show = lambda *_text: (showing.set(), go_on.wait(5))  # type: ignore[func-returns-value]
+        look = threading.Thread(target=self._look, args=(1 * GB,))
+        look.start()
+        self.assertTrue(showing.wait(5))
+        begin = time.monotonic()
+        self.guard.lost("disk full")
+        waited = time.monotonic() - begin
+        go_on.set()
+        look.join()
+        self.assertLess(waited, 1.0)
 
 
 class RefusalTests(LocalApiHarness):
@@ -235,7 +278,63 @@ class RefusalTests(LocalApiHarness):
 
     def test_a_file_that_would_not_fit(self) -> None:
         self.free = 600 * MB
-        self.assertEqual((self.rt.storage.refuse_large(50 * MB), bool(self.rt.storage.refuse_large(101 * MB))), ("", True))
+        refused = self.rt.storage.refuse_large(101 * MB)
+        self.assertEqual(self.rt.storage.refuse_large(50 * MB), "")
+        self.assertIn("放不下", refused)
+        self.assertNotIn("已暂停", refused)  # nothing else is
+        with mock.patch.dict(self.rt._settings, disk_protect_mb=0):  # switched off
+            self.assertEqual(self.rt.storage.refuse_large(900 * MB), "")
+
+    def test_a_link_can_ask_first(self) -> None:
+        """A browser shows nothing of a download that is refused."""
+        def ask(name: str) -> str:
+            return str(self.client.get(f"/api/local/data/room?file={name}").json()["refused"])
+        self.assertEqual((ask("history"), ask("report")), ("", ""))
+        self.free = 499 * MB
+        self.assertIn("磁盘剩余空间不足", ask("history"))
+        self.assertIn("磁盘剩余空间不足", ask("report"))
+
+    def test_deleted_rows_do_not_count_as_text(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.db.db_path)) as con, con:
+            con.execute("""INSERT INTO check_history (target_name, target_addr, check_type, status, check_time, detail)
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT 'n', 'a', 'ping', 'up', '2026', hex(randomblob(500)) FROM n""")
+        full = self.db.used_bytes()
+        self.assertGreater(full, 2 * MB)
+        with contextlib.closing(sqlite3.connect(self.db.db_path)) as con, con:
+            con.execute("DELETE FROM check_history")
+        self.assertLess(self.db.used_bytes(), full / 4)
+
+    def test_settings_on_a_full_disk(self) -> None:
+        for error in (OSError(errno.ENOSPC, "No space left on device"), sqlite3.OperationalError("database or disk is full")):
+            with mock.patch.object(self.rt, "update_settings", side_effect=error):
+                answer = self.client.put("/api/local/settings", json={"disk_warn_mb": 3000}, headers=self.hdrs)
+            self.assertEqual((answer.status_code, "磁盘已满" in answer.text), (507, True), answer.text)
+
+    def test_the_program_as_it_runs(self) -> None:
+        """From a result that could not be stored to the window, through the threads of the program."""
+        heard: list[dict[str, Any]] = []
+        self.rt.broadcast = heard.append  # type: ignore[method-assign]
+        with mock.patch("app.core.storage_guard.LOOK_EVERY", 0.05):
+            self.rt.start_background()
+            self.addCleanup(self.rt.shutdown)
+            self.assertIsNotNone(self.db._held)
+
+            def put(error: str) -> None:
+                self.rt.event_queue.put({"event": "result", "target": self.rt._targets[1], "storage_error": error,
+                                         "result": {"status": "up", "latency": 1.0, "check_time": datetime.now().isoformat(timespec="seconds")}})
+
+            def until(what: Any) -> None:
+                end = time.monotonic() + 10
+                while not what() and time.monotonic() < end:
+                    time.sleep(0.02)
+                self.assertTrue(what())
+            put("database or disk is full")
+            until(lambda: (self.rt.storage.snapshot()["lost"] or {}).get("count") == 1)
+            until(lambda: ("open", "storage:lost") in [(one.get("action"), one.get("rule_key")) for one in heard if one["type"] == "platform_event"])
+            put("")
+            until(lambda: self.rt.storage._saved_at is not None)
+        self.free = 100 * MB
+        self.assertIn("磁盘剩余空间不足", self.rt.monitor.refuse_large())
 
     def test_health_page(self) -> None:
         self.free = 5 * GB
@@ -260,6 +359,25 @@ class RefusalTests(LocalApiHarness):
             self.free = 50 * GB
             monitor._check_config_backup_due(noon)
             self.assertEqual(runs, [1])
+
+
+class StartTests(unittest.TestCase):
+    def _start(self, free: int) -> tuple[int, str]:
+        from app import desktop_app
+        with mock.patch.object(desktop_app, "build_monitor_core", side_effect=sqlite3.OperationalError("disk I/O error")), \
+                mock.patch.object(desktop_app, "show_fatal_notice") as notice, \
+                mock.patch("app.desktop_app.shutil.disk_usage", return_value=Usage(100 * GB, 0, free)):
+            code = desktop_app.run_web_desktop({}, runtime_dir=Path("."))
+        return code, str(notice.call_args)
+
+    def test_a_full_disk_is_named(self) -> None:
+        code, notice = self._start(100 * 1024)
+        self.assertEqual(code, 3)
+        self.assertIn("磁盘已满", notice)
+
+    def test_other_faults_are_not_blamed_on_it(self) -> None:
+        with self.assertRaises(sqlite3.OperationalError):
+            self._start(50 * GB)
 
 
 class HeldOpenTests(GuardCase):

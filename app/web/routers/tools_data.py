@@ -565,14 +565,23 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         return {"stopped": diag.stop_task(task_id)}
 
     # -- data exports, incident reviews, config bundle -------------------------
-    def room_for(expected: int = 0) -> None:
-        refused = runtime.storage.refuse_large(expected)
+    def no_room(name: str = "") -> str:
+        # A third of the database is about what the text of the history takes without the indexes.
+        return runtime.storage.refuse_large(database.used_bytes() // 3 if name == "history" else 0)
+
+    @router.get("/data/room")
+    def room(file: str) -> dict[str, str]:
+        """For links: a browser shows nothing of a download that is refused."""
+        return {"refused": no_room(file)}
+
+    def room_for(name: str = "") -> None:
+        refused = no_room(name)
         if refused:
             raise HTTPException(status_code=507, detail=refused)
 
     @router.get("/data/export-history.csv")
     def export_history() -> StreamingResponse:
-        room_for(database.db_path.stat().st_size // 3)  # about what the text takes without the indexes
+        room_for("history")
         headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情", "检查项标识", "维护期间"]
         spans = {
             key: [(start.isoformat(), end.isoformat()) for start, end in local_spans(stored, datetime.min, datetime.max)]

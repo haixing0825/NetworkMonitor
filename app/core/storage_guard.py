@@ -9,6 +9,7 @@ and telling somebody does not depend on that.
 """
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import sqlite3
@@ -22,13 +23,15 @@ from typing import Any, Protocol
 
 LOOK_EVERY = 15.0
 RETRY_EVERY, RETRY_AT_MOST = 60.0, 3600.0  # an undelivered message; twice as long each time
-LOST_SETTLE = 60.0  # lost for this long is told; stored again for this long is over
+LOST_SETTLE = 60.0  # lost for this long is told
+LOST_OVER = 600.0  # stored again for this long is over; less, and a disk that is nearly full tells each time
 _LEAVE = 1.1  # a level ends once there is this much more than its limit
 _MB = 1024 * 1024
 _RANK = {"ok": 0, "low": 1, "protect": 2}
 RULE_PREFIX = "storage:"
 _LOST = "storage:lost"
 _TOLD = "storage_told"
+_LOSSES = "storage_losses"  # the count, and the ends that nobody was told yet
 
 
 class EventStore(Protocol):
@@ -67,11 +70,14 @@ class StorageGuard:
     def __init__(
         self, path: Path, settings: Callable[[], Mapping[str, Any]], store: EventStore, send: Callable[[str], bool],
         show: Callable[[str, str], None], logger: logging.Logger, *, clock: Callable[[], float] = time.monotonic,
-        usage: Callable[[Path], Any] | None = None,
+        usage: Callable[[Path], Any] | None = None, changed: Callable[[str, str, str], None] = lambda _action, _rule, _title: None,
     ) -> None:
+        """``changed``: told of each event that opens or closes, for the window."""
         self._path, self._settings, self._store = path, settings, store
         self._send, self._show, self._logger, self._clock = send, show, logger, clock
         self._usage = usage or (lambda path: shutil.disk_usage(path))
+        self._changed = changed
+        self._known: dict[str, str] = {}  # the open events that ``changed`` has heard of
         self._lock = threading.Lock()  # the level, the events and the losses
         self._level = "ok"
         self._told = "ok"  # the level that was told outside
@@ -80,6 +86,7 @@ class StorageGuard:
         self._unstored: list[_Event] = []  # over, but the database does not know yet
         self._farewells: list[_Event] = []  # losses that were told, and whose end was not
         self._lost = 0
+        self._losses_stored = ""
         self._lost_since = self._last_lost = 0.0
         self._lost_error = ""
         self._saved_at: tuple[float, str] | None = None  # the first result stored after the last loss
@@ -116,13 +123,19 @@ class StorageGuard:
                     event = _Event(rule, str(row["title"]), str(row["opened_at"]), notified=bool(row.get("open_notified")), row_id=int(row["id"]))
                     event.notified_stored = event.notified
                     self._open[rule] = event
-            self._told_stored = self._store.load_app_state().get(_TOLD, "ok")
+            state = self._store.load_app_state()
+            self._told_stored = state.get(_TOLD, "ok")
+            self._losses_stored = state.get(_LOSSES, "")
+            losses = json.loads(self._losses_stored or "{}")
+            self._lost = int(losses.get("count", 0)) if _LOST in self._open else 0
+            self._farewells = [_Event(_LOST, *map(str, end[:2]), closed_at=str(end[2])) for end in losses.get("ends", ())]
         except Exception:
             self._logger.exception("读取未关闭的磁盘事件失败")
         self._told = self._told_stored if self._told_stored in _RANK else "ok"
         self._level = "protect" if "storage:protect" in self._open else "low" if "storage:low" in self._open else "ok"
         if _LOST in self._open:  # over with the first result that is stored now
             self._lost_since = self._last_lost = self._clock()
+        self._known = {rule: event.title for rule, event in self._open.items()}
 
     # ---------------------------------------------------------------- what others ask and tell
     def _limits(self, total: int) -> tuple[int, int]:
@@ -143,10 +156,14 @@ class StorageGuard:
         if space is None:
             return ""
         protect = self._limits(space[1])[1]
+        if not protect:
+            return ""  # switched off
         with self._lock:
             limit = protect * _LEAVE if self._level == "protect" else protect
         if space[0] - expected >= limit:
             return ""
+        if space[0] >= limit:
+            return f"磁盘剩余空间（{size_text(space[0])}）放不下这个文件，它大约需要 {size_text(expected)}。请先清理磁盘。"
         return f"磁盘剩余空间不足（{size_text(space[0])}），已暂停写入较大的文件，请先清理磁盘。检测不受影响。"
 
     def lost(self, error: str) -> None:
@@ -191,13 +208,26 @@ class StorageGuard:
     def look(self) -> None:
         now, space = self._clock(), self._space()
         with self._lock:
-            if space is not None:
-                self._judge(*space)
+            worse = space is not None and self._judge(*space)
             self._judge_lost(now)
+            words = self._words(space[0]) if space is not None else ("", "")
+        if worse:  # without the lock: the tray may take its time, and results come in
+            self._show(*words)
         self._tell(now, space)
         self._write()
+        self._pass_on()
 
-    def _judge(self, free: int, total: int) -> None:
+    def _pass_on(self) -> None:
+        with self._lock:
+            known, self._known = self._known, {rule: event.title for rule, event in self._open.items()}
+            now = self._known
+        for rule in [rule for rule in now if rule not in known]:
+            self._changed("open", rule, now[rule])
+        for rule in [rule for rule in known if rule not in now]:
+            self._changed("close", rule, known[rule])
+
+    def _judge(self, free: int, total: int) -> bool:
+        """Whether it got worse."""
         warn, protect = self._limits(total)
         rank = _RANK[self._level]
         level = "ok"
@@ -206,7 +236,7 @@ class StorageGuard:
         if free < (protect * _LEAVE if rank >= 2 else protect):
             level = "protect"
         if level == self._level:
-            return
+            return False
         self._level = level
         for name, title in (("low", "磁盘空间不足"), ("protect", "磁盘空间严重不足")):
             rule = RULE_PREFIX + name
@@ -215,13 +245,12 @@ class StorageGuard:
             else:
                 self._close(rule, _stamp())
         self._next_send, self._retry = float("-inf"), RETRY_EVERY
-        if _RANK[level] > rank:
-            self._show(*self._words(free))
-        else:
+        if _RANK[level] <= rank:
             self._logger.info("磁盘空间：剩余 %s，级别 %s", size_text(free), level)
+        return _RANK[level] > rank
 
     def _judge_lost(self, now: float) -> None:
-        if _LOST in self._open and self._saved_at is not None and now - self._saved_at[0] >= LOST_SETTLE:
+        if _LOST in self._open and self._saved_at is not None and now - self._saved_at[0] >= LOST_OVER:
             event = self._open[_LOST]
             event.title = self._title(event)
             if event.notified:
@@ -289,12 +318,17 @@ class StorageGuard:
         with self._lock:
             events = [*self._unstored, *self._open.values()]
             told = self._told
+            ends = [[event.title, event.opened_at, event.closed_at] for event in self._farewells]
+            losses = json.dumps({"count": self._lost if _LOST in self._open else 0, "ends": ends}, ensure_ascii=False)
         try:
             for event in events:
                 self._write_event(event)
             if told != self._told_stored:
                 self._store.save_app_state(_TOLD, told)
                 self._told_stored = told
+            if losses != self._losses_stored:
+                self._store.save_app_state(_LOSSES, losses)
+                self._losses_stored = losses
             self._write_failed = False
         except sqlite3.Error as error:  # with the next look again
             if not self._write_failed:
