@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.core.availability import CYCLES_PER_RESULT, Shares, local_spans, measure
 from app.core.identity import Alias, Known, Plan, Triple, ranges_by_key
@@ -1361,8 +1361,7 @@ class MonitorDatabase:
                 if stats is not None:
                     _copy_target_rows(connection, source, interval, start)
                     stats[key] = _target_window_stats(connection, source, start.isoformat(timespec="seconds"), copied=True)
-                first = connection.execute(
-                    f"SELECT MIN(check_time) FROM {source[0]}", source[1]).fetchone()[0]
+                first = source.first(connection)
                 if first is None:
                     shares[key] = Shares()
                     continue
@@ -1387,10 +1386,10 @@ class MonitorDatabase:
         cutoff = (datetime.now() - timedelta(hours=max(1, int(hours)))).isoformat(timespec="seconds")
         connection = self._connect()
         try:
-            source, own = history_source(target, self._aliases())
+            source = history_source(target, self._aliases())
             sql = f"""SELECT status, latency, error_msg, detail, check_time, metrics_json
-                FROM {source} WHERE check_time >= ? ORDER BY check_time DESC"""
-            params: list[Any] = [*own, cutoff]
+                FROM {source.text} WHERE check_time >= ? ORDER BY check_time DESC"""
+            params: list[Any] = [*source.params, cutoff]
             if limit is not None:
                 sql += " LIMIT ?"
                 params.append(max(1, int(limit)))
@@ -1414,27 +1413,48 @@ class MonitorDatabase:
 _HAS_WINDOW_FUNCTIONS = sqlite3.sqlite_version_info >= (3, 25, 0)
 
 
-Source = tuple[str, tuple[Any, ...]]  # what to read instead of ``check_history``, and its parameters
+class Source(NamedTuple):
+    """What to read instead of ``check_history``, and its parameters: one part for each key that the
+    target has had. The first and the last of something are asked of each part, since over all of
+    them together SQLite would read the whole history for it."""
+    text: str
+    params: tuple[Any, ...]
+    parts: list[tuple[str, tuple[Any, ...]]]
+
+    def first(self, connection: sqlite3.Connection) -> str | None:
+        found = [connection.execute(f"SELECT MIN(check_time) FROM ({part})", params).fetchone()[0] for part, params in self.parts]
+        return min((str(time) for time in found if time is not None), default=None)
+
+    def last_before(self, connection: sqlite3.Connection, start: datetime) -> str:
+        """When the result came that was the last one at the beginning of a period; empty if there is none."""
+        found = [connection.execute(f"SELECT MAX(check_time) FROM ({part}) WHERE check_time <= ?",
+                                    (*params, start.isoformat(timespec="seconds"))).fetchone()[0] for part, params in self.parts]
+        return max((str(time) for time in found if time is not None), default="")
 
 
 def history_source(target: dict[str, Any], aliases: dict[str, list[Alias]]) -> Source:
     """The results of one target, whatever it was called when they were stored (``app.core.identity``)."""
+    parts = _history_parts(target, aliases)
+    return Source(f"({' UNION ALL '.join(part for part, _params in parts)})", tuple(param for _part, params in parts for param in params), parts)
+
+
+def _history_parts(target: dict[str, Any], aliases: dict[str, list[Alias]]) -> list[tuple[str, tuple[Any, ...]]]:
+    """One query for each key that the target has had."""
     triple = str(target["name"]), str(target["address"]), str(target["check_type"]).lower()
     one_key = "SELECT * FROM check_history WHERE target_name = ? AND target_addr = ? AND check_type = ?"
     check = target.get("check_id")
     known = aliases.get(str(check)) if check else None
     if not known:
-        return f"({one_key})", triple
-    parts: list[str] = []
-    params: list[Any] = []
+        return [(one_key, triple)]
+    parts = []
     for key, ranges in ranges_by_key(known).items():
-        older = []
-        params += [key[0], key[1], key[2].lower(), check]
+        older: list[str] = []
+        params: list[Any] = [key[0], key[1], key[2].lower(), check]
         for valid_from, valid_to in ranges:
             older.append("check_time >= ?" + (" AND check_time < ?" if valid_to is not None else ""))
             params += [valid_from] if valid_to is None else [valid_from, valid_to]
-        parts.append(f"{one_key} AND (check_id = ? OR check_id IS NULL AND ({' OR '.join(older)}))")
-    return f"({' UNION ALL '.join(parts)})", tuple(params)
+        parts.append((f"{one_key} AND (check_id = ? OR check_id IS NULL AND ({' OR '.join(older)}))", tuple(params)))
+    return parts
 
 
 _ANY = "*"  # as check id: the target has none, all results under its key are its own
@@ -1462,11 +1482,6 @@ def _interval(target: dict[str, Any]) -> int:
         return 60
 
 
-# From the result that was the last one at the beginning of a period.
-def _since(source: str) -> str:
-    return f"check_time >= COALESCE((SELECT MAX(check_time) FROM {source} WHERE check_time <= ?), '')"
-
-
 
 # How long a result stands for at most; results from before V4.2 do not know their interval.
 _CAP = f"{CYCLES_PER_RESULT} * COALESCE(check_interval, ?) AS cap"
@@ -1480,8 +1495,7 @@ def _copy_target_rows(connection: sqlite3.Connection, source: Source, interval: 
     connection.execute("DELETE FROM copied")
     connection.execute(
         f"""INSERT INTO copied SELECT id, status, latency, CASE WHEN status = 'up' THEN '' ELSE error_msg END, check_time, {_SECONDS}, {_CAP}
-        FROM {source[0]} WHERE {_since(source[0])}""",
-        (interval, *source[1], *source[1], start.isoformat(timespec="seconds")))
+        FROM {source.text} WHERE check_time >= ?""", (interval, *source.params, source.last_before(connection, start)))
 
 
 def _known_seconds(
@@ -1493,9 +1507,9 @@ def _known_seconds(
     params: tuple[Any, ...] = (end.isoformat(timespec="microseconds"),)
     rows = "SELECT id, status, check_time, begin, cap FROM copied WHERE check_time < ?"
     if not copied:
-        rows = f"""SELECT id, status, check_time, {_SECONDS} AS begin, {_CAP} FROM {source[0]}
-            WHERE {_since(source[0])} AND check_time < ?"""
-        params = (interval, *source[1], *source[1], start.isoformat(timespec="seconds"), *params)
+        rows = f"""SELECT id, status, check_time, {_SECONDS} AS begin, {_CAP} FROM {source.text}
+            WHERE check_time >= ? AND check_time < ?"""
+        params = (interval, *source.params, source.last_before(connection, start), *params)
     known = {"up": 0.0, "down": 0.0}
     if _HAS_WINDOW_FUNCTIONS:
         for status, total in connection.execute(
@@ -1518,9 +1532,9 @@ def _target_window_stats(
     connection: sqlite3.Connection, source: Source, since: str, *, copied: bool = False,
 ) -> dict[str, Any]:
     """Aggregate availability counts and status-change rows for one target over a window."""
-    params = (since,) if copied else (*source[1], since)
+    params = (since,) if copied else (*source.params, since)
     where = "check_time >= ?"
-    table = "copied" if copied else source[0]
+    table = "copied" if copied else source.text
     total, up, down, latency_sum, latency_count = connection.execute(
         f"""SELECT COUNT(*),
             SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END),

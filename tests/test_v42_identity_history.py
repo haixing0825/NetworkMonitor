@@ -131,6 +131,23 @@ class HistoryTests(IdentityCase):
         self._run(SW, 0, 60, ids=False)
         self.assertEqual(self._figures(SW), (3600, 0, 60, 60))
 
+    def test_a_new_name_makes_the_figures_no_slower(self) -> None:
+        """The whole history of a renamed target was read for its first and for its last result."""
+        (sw,) = self._set(-1, SW)
+        self._run(sw, 0, 3)
+        for name in ("X", "Y"):
+            (sw,) = self._set(5, {**sw, "name": name})
+        real, plans = self.db._connect, []
+
+        def connect() -> sqlite3.Connection:
+            connection = real()
+            connection.set_trace_callback(lambda sql: plans.append(sql) if ("MIN(check_time)" in sql or "MAX(check_time)" in sql) else None)
+            return connection
+        self.db._connect = connect  # type: ignore[method-assign]
+        self.db.get_time_shares([sw], start=self.start, end=self.end)
+        self.assertGreaterEqual(len(plans), 6)
+        self.assertEqual([sql for sql in plans if "UNION" in sql], [])
+
     def test_first_failure_of_the_day(self) -> None:
         self.start = datetime.combine(datetime.now().date(), datetime.min.time())
         self._run(SW, 1, 2, "down", ids=False)  # before the upgrade
