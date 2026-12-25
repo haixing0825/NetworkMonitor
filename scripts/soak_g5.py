@@ -3,8 +3,8 @@
 
 300 checks once a minute (ping 120, TCP 60, HTTP 60, SNMP 60) against servers inside this program,
 30 days of history, 10 read-only sessions that refresh every 10 seconds, and from time to time a
-30-day report, an online backup and a cleanup together. A phase with faults follows the normal one;
-the two are counted apart. No message leaves the computer and no installed program is touched.
+30-day report, an online backup and a cleanup together. The first minute, the normal phase and a
+phase with faults after it are counted apart. No message leaves the computer and no installed program is touched.
 
     python scripts/soak_g5.py --hours 72                       # the acceptance run, on the reference computer
     python scripts/soak_g5.py --minutes 5 --fault-minutes 2 --history-days 1    # a try
@@ -47,6 +47,7 @@ from app.web.servers import DualWebServerManager  # noqa: E402
 SHARES = (("ping", 0.4), ("tcp", 0.2), ("http", 0.2), ("snmp", 0.2))
 # The limits of the acceptance test, for the normal phase
 COMPLETION, DELAY_P95, OVERVIEW_P95 = 0.999, 5.0, 2.0
+START = 55.0  # seconds; at the start all checks are due at once and nothing is cached. Counted apart.
 
 
 class Quiet(http.server.BaseHTTPRequestHandler):
@@ -117,14 +118,13 @@ class Measure:
     """When each check was planned, begun and stored; writes every line at once, the run may be long."""
 
     def __init__(self, folder: Path, core: Any) -> None:
-        self.phase = "normal"
+        self.phase = "start"
         self.lost = 0
         self.checks: dict[str, list[float]] = {}  # phase -> delays
         self.expected: dict[str, int] = {}
         self.overview: dict[str, list[float]] = {}
         self.failed_requests: dict[str, int] = {}
         self._planned: dict[str, tuple[float, str]] = {}
-        self._last: dict[str, float] = {}
         self._lock = threading.Lock()
         self._files = {name: (folder / f"{name}.csv").open("w", newline="", encoding="utf-8", buffering=1) for name in ("checks", "overview", "process")}
         self._csv = {name: csv.writer(file) for name, file in self._files.items()}
@@ -132,18 +132,17 @@ class Measure:
         self._csv["overview"].writerow(["time", "phase", "took_s", "status"])
         self._csv["process"].writerow(["time", "phase", "memory_mb", "threads", "wal_mb", "database_mb"])
         engine, key_of = core.monitor, core.database.target_key
-        queue_checks, run_checker, lost = engine._queue_checks, engine._run_checker, core.runtime.storage.lost
+        find_due, run_checker, lost = engine._due, engine._run_checker, core.runtime.storage.lost
 
-        def queued(targets: list[dict[str, Any]], *args: Any, **more: Any) -> Any:
-            now = time.monotonic()
+        def due(now: float) -> list[dict[str, Any]]:
+            plan = dict(engine._next_run)
+            targets: list[dict[str, Any]] = find_due(now)
             with self._lock:
                 for target in targets:
                     key = key_of(target)
-                    # Its interval counts from when it was last due, as in the scheduler.
-                    self._planned[key] = (self._last[key] + target["interval"] if key in self._last else now), self.phase
-                    self._last[key] = now
+                    self._planned[key] = plan.get(key, now), self.phase
                     self.expected[self.phase] = self.expected.get(self.phase, 0) + 1
-            return queue_checks(targets, *args, **more)
+            return targets
 
         def checked(target: dict[str, Any]) -> dict[str, Any]:
             begin = time.monotonic()
@@ -158,7 +157,7 @@ class Measure:
         def was_lost(error: str) -> None:
             self.lost += 1
             lost(error)
-        engine._queue_checks, engine._run_checker, core.runtime.storage.lost = queued, checked, was_lost
+        engine._due, engine._run_checker, core.runtime.storage.lost = due, checked, was_lost
 
     def request(self, seconds: float, status: int) -> None:
         with self._lock:
@@ -223,9 +222,10 @@ def soak(args: argparse.Namespace, root: Path, folder: Path, normal: float, faul
     with closing(socket.create_server(("127.0.0.1", 0))) as probe:
         port = probe.getsockname()[1]
     config.save_targets(devices.targets(args.checks))
+    targets = config.load_targets()
     config.save_settings({**DEFAULT_SETTINGS, "web_dashboard_enabled": True, "web_dashboard_port": port, "daily_report_enabled": False, "log_level": "WARNING"})
     print(f"生成 {args.history_days:g} 天历史…", flush=True)
-    rows = bench_storage.build(root / "data" / "monitor.db", args.checks, args.history_days, 0.0)
+    rows = bench_storage.build(root / "data" / "monitor.db", targets, args.history_days, 0.0)
     core = build_monitor_core(config)
     logging.getLogger().handlers = [handler for handler in logging.getLogger().handlers if isinstance(handler, logging.FileHandler)]
     measure = Measure(folder, core)
@@ -283,6 +283,8 @@ def soak(args: argparse.Namespace, root: Path, folder: Path, normal: float, faul
     for thread in threads:
         thread.start()
     try:
+        time.sleep(START)
+        measure.phase = "normal"
         time.sleep(normal)
         measure.phase = "faults"
         devices.break_some()
@@ -292,8 +294,8 @@ def soak(args: argparse.Namespace, root: Path, folder: Path, normal: float, faul
     stop.set()
     for thread in threads:
         thread.join()
-    core.monitor.pause()  # nothing new, but what has begun may end
-    deadline = time.monotonic() + 60
+    core.monitor._due = lambda _now: []  # nothing new, but what is due still gets its turn
+    deadline = time.monotonic() + 120
     while core.monitor.health()["in_flight"] and time.monotonic() < deadline:
         time.sleep(0.2)
     time.sleep(1)
@@ -310,7 +312,7 @@ def soak(args: argparse.Namespace, root: Path, folder: Path, normal: float, faul
         "completion": round(len(measure.checks.get(phase, [])) / max(1, measure.expected.get(phase, 0)), 5),
         "delay_p95_s": _p95(measure.checks.get(phase, [])), "delay_max_s": round(max(measure.checks.get(phase, [0.0])), 3),
         "overview_p95_s": _p95(measure.overview.get(phase, [])), "overview_failed": measure.failed_requests.get(phase, 0),
-    } for phase in ("normal", "faults")}
+    } for phase in ("start", "normal", "faults")}
     first = phases["normal"]
     done = sum(phase["done"] for phase in phases.values())
     checks = {

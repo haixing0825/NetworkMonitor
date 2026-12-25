@@ -46,10 +46,9 @@ def targets(count: int) -> list[dict[str, Any]]:
              "interval": 60, "enabled": True} for n in range(count)]
 
 
-def build(path: Path, checks: int, days: float, expired_days: float) -> int:
+def build(path: Path, names: list[dict[str, Any]], days: float, expired_days: float) -> int:
     """``days`` of history that stays and ``expired_days`` that a cleanup has to delete."""
     database = MonitorDatabase(path)
-    names = targets(checks)
     begin = datetime.now().replace(second=0, microsecond=0) - timedelta(days=30 + expired_days)
     minutes = [begin + timedelta(minutes=n) for n in range(int(expired_days * 1440))]
     recent = datetime.now().replace(second=0, microsecond=0) - timedelta(days=days)
@@ -65,7 +64,7 @@ def build(path: Path, checks: int, days: float, expired_days: float) -> int:
                  for m, moment in enumerate(minutes[start:start + 200], start) for n, t in enumerate(names)))
             connection.commit()
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    return len(minutes) * checks
+    return len(minutes) * len(names)
 
 
 class Load:
@@ -222,7 +221,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="bench-", dir=args.work or folder) as work:
         base = Path(work) / "base.db"
         begin = time.monotonic()
-        rows = build(base, args.checks, args.days, args.expired_days)
+        rows = build(base, targets(args.checks), args.days, args.expired_days)
         size = base.stat().st_size
         print(f"{rows} 条，{size / 1024 ** 2:.0f} MB，生成用时 {time.monotonic() - begin:.0f} 秒", flush=True)
         results = []

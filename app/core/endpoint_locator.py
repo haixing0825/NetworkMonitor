@@ -9,16 +9,16 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from pysnmp.hlapi.asyncio import ContextData, SnmpEngine, UdpTransportTarget
+from pysnmp.hlapi.asyncio import ContextData, UdpTransportTarget
 
 from app.core.snmp_check import (
     IF_DESCR_BASE,
     IF_SPEED_BASE,
     _redact,
-    _safe_engine_construction,
     _walk_column,
     build_snmp_auth,
     format_speed,
+    new_engine,
 )
 
 # Standard RFC MIBs for L3 ARP & L2 MAC forwarding tables
@@ -203,8 +203,7 @@ async def _query_switch_arp_async(target: dict[str, Any], timeout: float) -> lis
     community = str(target.get("snmp_community", "public"))
     v3_auth = str(target.get("snmp_v3_auth_key", ""))
     v3_priv = str(target.get("snmp_v3_priv_key", ""))
-    with _safe_engine_construction():
-        engine = SnmpEngine()
+    engine = new_engine()
     try:
         auth = build_snmp_auth(
             version=str(target.get("snmp_version", "v2c")),
@@ -229,8 +228,7 @@ async def _query_switch_fdb_async(target: dict[str, Any], timeout: float) -> dic
     community = str(target.get("snmp_community", "public"))
     v3_auth = str(target.get("snmp_v3_auth_key", ""))
     v3_priv = str(target.get("snmp_v3_priv_key", ""))
-    with _safe_engine_construction():
-        engine = SnmpEngine()
+    engine = new_engine()
     try:
         auth = build_snmp_auth(
             version=str(target.get("snmp_version", "v2c")),
