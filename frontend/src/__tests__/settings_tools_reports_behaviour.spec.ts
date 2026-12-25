@@ -6,6 +6,7 @@ import SettingsView from "../views/SettingsView.vue";
 import ToolsView from "../views/ToolsView.vue";
 import DataReportsView from "../views/DataReportsView.vue";
 import { routes } from "../router";
+import { toastState } from "../composables/toast";
 
 interface Call { method: string; url: string; body: unknown }
 let calls: Call[] = [];
@@ -111,6 +112,28 @@ describe("ToolsView", () => {
 });
 
 describe("DataReportsView", () => {
+  it("says why an export is refused, and downloads only if it is not", async () => {
+    let refused = "磁盘剩余空间不足（400 MB）";
+    mockApi((_method, url) => (url.includes("/data/room") ? { refused }
+      : { days: 7, total_targets: 0, overall_availability: null, total_incidents: 0, incidents: [] }));
+    const started: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) { started.push(this.href); });
+    const wrapper = mount(DataReportsView, { attachTo: document.body });
+    await flushPromises();
+    const link = wrapper.findAll("a[download]").find((a) => a.attributes("href")!.includes("export-history"))!;
+    await link.trigger("click");
+    await flushPromises();
+    expect(calls.at(-1)!.url).toBe("/api/local/data/room?file=history");
+    expect(toastState.message).toContain("400 MB");
+    expect(started).toEqual([]);
+    refused = "";
+    await link.trigger("click");
+    await flushPromises();
+    expect(started).toHaveLength(1);
+    expect(started[0]).toContain("/api/local/data/export-history.csv");
+    wrapper.unmount();
+  });
+
   const incident = { incident_key: "核心|10.0.0.1|ping|2026-12-08T10:00:00", target_key: "核心|10.0.0.1|ping", name: "核心交换机", address: "10.0.0.1", check_type: "PING", started_at: "2026-12-08T10:00:00", recovered_at: "2026-12-08T10:42:00", duration_minutes: 42, error_msg: "超时", resolution: "" };
 
   it("lists incidents for the chosen period and saves a review conclusion", async () => {

@@ -20,6 +20,7 @@ from app.core.ops_reports import find_down_ancestor
 from app.core.platform_events import BASELINE_RULE, WINDOW_SECONDS, PlatformEvent, PlatformEventEngine
 from app.core.platform_notices import RECOVERY_KEEP_SECONDS
 from app.core.result_gate import ResultGate, Ticket, held
+from app.core.storage_guard import RULE_PREFIX as STORAGE_RULES
 from app.integrations.wechat import WeChatNotifier
 from app.utils.database import MonitorDatabase
 
@@ -210,6 +211,8 @@ class AlertEngine:
         self._slow_streaks: dict[str, int] = {}
         self._recent_failures: collections.deque[tuple[float, str, str]] = collections.deque()
         self._last_correlation_alert: datetime | None = None
+        # The devices that a correlation alert speaks for while it is on its way; None: there is none.
+        self._in_correlation: list[dict[str, Any]] | None = None
         self._clock = platform_clock
         self._recent_follow_ups: dict[str, float] = {}
         # Follow-ups to be told together: since when, and the target. Whatever gets lost here comes
@@ -310,7 +313,8 @@ class AlertEngine:
         if self._state_store is None:
             return
         try:
-            rows = self._state_store.list_platform_events(open_only=True, limit=500)
+            rows = [row for row in self._state_store.list_platform_events(open_only=True, limit=500)
+                    if not str(row["rule_key"]).startswith(STORAGE_RULES)]
             unheard = self._state_store.undelivered_platform_recoveries(
                 (datetime.now() - timedelta(seconds=RECOVERY_KEEP_SECONDS)).isoformat(timespec="seconds"))
             told = self._stored_told(self._state_store.load_app_state().get(_PLATFORM_TOLD))
@@ -729,10 +733,12 @@ class AlertEngine:
             return None
 
         if action == "correlation":
-            delivered = self.notifier.send_markdown(content)
-            if not delivered:
+            delivered = False
+            try:
+                delivered = self.notifier.send_markdown(content)
+            finally:
                 with self._lock:
-                    self._last_correlation_alert = None  # nobody knows yet
+                    self._correlation_done(delivered)
             return "correlation" if delivered else None
 
         delivered = self.notifier.send_markdown(content)
@@ -768,6 +774,20 @@ class AlertEngine:
                     self._persist_state_locked(key, state)
             return "alert" if corrected else "recovery"
         return action if delivered else None
+
+    def _correlation_done(self, delivered: bool) -> None:
+        if not delivered:
+            self._last_correlation_alert = None  # nobody knows yet
+        states, self._in_correlation = self._in_correlation or [], None
+        for state in states:
+            key = self._key_now(state)
+            if key is None or state["notifying"] != "alert":
+                continue
+            state["notifying"] = None
+            if delivered:
+                state.update({"alerted": True, "last_alert": datetime.now()})
+            self._unsaved.add(key)
+        self._persist_unsaved_locked()
 
     def _down_below(self, name: str) -> list[str]:
         """The targets that depend on this one and failed when they were last checked."""
@@ -964,13 +984,19 @@ class AlertEngine:
                 self._recent_failures.append((mono_now, key, str(target.get("name", ""))))
                 distinct_names = list(dict.fromkeys(item[2] for item in self._recent_failures))
                 if len(distinct_names) >= corr_threshold:
-                    state["alerted"] = True
-                    state["last_alert"] = now
                     self._unsaved.add(key)
+                    if self._in_correlation is not None:  # one is on its way: this one shares its outcome
+                        state["notifying"] = "alert"
+                        self._in_correlation.append(state)
+                        return None, ""
                     if self._last_correlation_alert is None or now - self._last_correlation_alert >= cooldown:
                         self._last_correlation_alert = now
+                        state["notifying"] = "alert"
+                        self._in_correlation = [state]
                         return "correlation", self._correlation_message(distinct_names, result.get("check_time", ""))
                     # Suppress individual storm alert within active correlation cooldown.
+                    state["alerted"] = True
+                    state["last_alert"] = now
                     return None, ""
 
             state["notifying"] = "alert"

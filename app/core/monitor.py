@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import threading
 import time
@@ -26,6 +27,7 @@ CHECKERS: dict[str, Callable[[str], dict[str, object]]] = {
 }
 
 CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
+CLEANUP_RETRY_SECONDS = 60 * 60
 INSPECTION_RUN_KEY = "_inspection_run_id"
 TICKET_KEY = "_result_ticket"
 REPORT_CHECK_INTERVAL_SECONDS = 30
@@ -33,6 +35,10 @@ LAST_REPORT_DATE_KEY = "last_daily_report_date"
 LAST_BACKUP_DATE_KEY = "last_config_backup_date"
 WAKE_JUMP_THRESHOLD_SECONDS = 30.0
 WAKE_GRACE_SECONDS = 20.0
+CHECK_WORKERS = 8
+# Over how long checks that began together are spread. Below the time in which failures count as one
+# (a minute for the alert for several devices, two for platform events), so that they mostly still do.
+SPREAD_SECONDS = 30.0
 # How often platform events are judged for what time alone changes (waits, retries).
 PLATFORM_TICK_SECONDS = 5.0
 REPORT_RETRY_DELAY_SECONDS = 10 * 60
@@ -100,8 +106,14 @@ class MonitorEngine:
         logger: logging.Logger,
         config_backup_callback: Any | None = None,
         maintenance: MaintenanceKeeper | None = None,
+        clean_at_start: bool = False,
     ) -> None:
         self.targets = targets
+        self._clean_at_start = clean_at_start
+        self._cleanup_thread: threading.Thread | None = None
+        self._closing = threading.Event()
+        self.refuse_large: Callable[[], str] = lambda: ""  # set by whoever watches the disk
+        self._backup_refused_on: date | None = None
         self.database = database
         self.alert_engine = alert_engine
         gate = getattr(alert_engine, "gate", None)
@@ -149,7 +161,7 @@ class MonitorEngine:
         self._backup_claimed_at: datetime | None = None
         self._report_retry_at: datetime | None = None
         # A bounded pool keeps slow HTTP checks from delaying unrelated targets.
-        self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor-check")
+        self._executor = ThreadPoolExecutor(max_workers=CHECK_WORKERS, thread_name_prefix="monitor-check")
         # Platform event ticks may send notifications, so they run neither on the scheduler
         # thread nor in the check pool: one worker, one tick at a time, created on first use.
         self._platform_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="platform-tick")
@@ -198,9 +210,8 @@ class MonitorEngine:
             self._stop_event = threading.Event()
             self._next_run.clear()
             self._next_platform_tick = 0.0
-            # main.py already ran a cleanup pass at process startup; the next
-            # one is due a full interval from now, not immediately again.
-            self._next_cleanup = time.monotonic() + CLEANUP_INTERVAL_SECONDS
+            # With clean_at_start the first cleanup comes right away, on a thread of its own.
+            self._next_cleanup = 0.0 if self._clean_at_start else time.monotonic() + CLEANUP_INTERVAL_SECONDS
             self._init_daily_report_state()
             stop_event = self._stop_event
             self._wake_event.set()
@@ -223,6 +234,7 @@ class MonitorEngine:
 
     def shutdown(self) -> None:
         """Stop scheduling and cancel queued checks during application exit."""
+        self._closing.set()
         self.stop()
         self._call_alert_engine("stop_platform_events")
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -495,13 +507,17 @@ class MonitorEngine:
                 resume_grace_until = now + WAKE_GRACE_SECONDS
                 self.logger.info("检测到系统休眠唤醒，延迟 %.0f 秒恢复检测以等待网卡就绪", WAKE_GRACE_SECONDS)
                 self._stand_still()  # before the heartbeat, which is how others see the sleep
+                with self._lock:
+                    self._next_run.clear()  # all are due anyway, and are spread anew
             last_wall = curr_wall
             self._heartbeat = self.clock()
             self.heartbeats += 1
 
             if now >= self._next_cleanup:
                 self._next_cleanup = now + CLEANUP_INTERVAL_SECONDS
-                self._executor.submit(self._run_cleanup)
+                # Not in the pool: it can take minutes, and the checks need their workers.
+                self._cleanup_thread = threading.Thread(target=self._run_cleanup, name="history-cleanup", daemon=True)
+                self._cleanup_thread.start()
             if now >= self._next_report_check:
                 self._next_report_check = now + REPORT_CHECK_INTERVAL_SECONDS
                 self._check_daily_report_due()
@@ -512,14 +528,7 @@ class MonitorEngine:
                 if self._maintenance is not None:
                     self._maintenance.tick()
                 with self._lock:
-                    due_targets = []
-                    for target in self.targets:
-                        if not target.get("enabled", True):
-                            continue
-                        key = AlertEngine._key(target)
-                        if now >= self._next_run.get(key, 0):
-                            due_targets.append(target.copy())
-                            self._next_run[key] = now + max(1, int(target.get("interval", 60)))
+                    due_targets = self._due(now)
                 submitted = self._queue_checks(due_targets, stop_event)
                 submitted_keys = {MonitorDatabase.target_key(t) for t in submitted}
                 with self._lock:
@@ -527,6 +536,39 @@ class MonitorEngine:
                     self._backlog -= submitted_keys
             self._wake_event.wait(timeout=0.3)
             self._wake_event.clear()
+
+    def _due(self, now: float) -> list[dict[str, Any]]:
+        """Copies of the targets to check now, and when each is next; the lock is held.
+
+        At the start, after a pause and after a change of the targets everything is due at once.
+        With one interval for all it would stay so, and in every round the last checks would wait
+        for all others. So the first gap is shorter, by a different part for each. From then on each
+        counts from when it was planned, not from when somebody looked: otherwise all that were found
+        in the same look would stay together, and after some days nothing would be left of it."""
+        due = [(AlertEngine._key(target), target) for target in self.targets if target.get("enabled", True)]
+        due = [(key, target) for key, target in due if now >= self._next_run.get(key, 0)]
+        new = sum(key not in self._next_run for key, _target in due)
+        # With a threshold of one a device is judged at once by what is known of the one above it;
+        # that must be as fresh as possible.
+        spread = new > CHECK_WORKERS and self._failure_threshold() > 1
+        for n, (key, target) in enumerate(due):
+            interval = max(1, int(target.get("interval", 60)))
+            earlier = 0.0
+            if spread and key not in self._next_run:
+                # Multiples of the golden ratio: also neighbours in the list, which are often of
+                # one kind, lie far apart.
+                earlier = min(interval / 2, SPREAD_SECONDS) * (n * 0.6180339887 % 1)
+            planned = self._next_run.get(key, now) + interval - earlier
+            if planned < now + interval / 2 and not earlier:  # held up: leave rounds out, at least half a gap
+                planned += math.ceil((now + interval / 2 - planned) / interval) * interval
+            self._next_run[key] = planned
+        return [target.copy() for _key, target in due]
+
+    def _failure_threshold(self) -> int:
+        try:
+            return int(self.alert_engine.settings.get("failure_threshold", 3))
+        except (AttributeError, TypeError, ValueError):
+            return 3
 
     def _tick_platform_if_due(self, now: float) -> None:
         """Hand the timed platform event check to its worker, also when there is something to send;
@@ -553,14 +595,19 @@ class MonitorEngine:
             self._platform_tick_running.release()
 
     def _run_cleanup(self) -> None:
-        """Run the daily history retention sweep off the scheduler thread."""
+        """Run the daily history retention sweep off the scheduler thread; one that is cut short
+        by the end of the program goes on with the next start."""
         try:
             retention_days = int(self.alert_engine.settings.get("history_retention_days", 30))
-            removed = self.database.cleanup_history(retention_days)
+            if isinstance(self.database, MonitorDatabase):
+                removed = self.database.cleanup_history(retention_days, stop=self._closing.is_set)
+            else:
+                removed = self.database.cleanup_history(retention_days)
             if removed:
                 self.logger.info("周期清理已删除 %d 条过期检测历史", removed)
         except Exception:
-            self.logger.exception("周期性历史清理失败")
+            self._next_cleanup = time.monotonic() + CLEANUP_RETRY_SECONDS
+            self.logger.exception("周期性历史清理失败，稍后重试")
 
     @staticmethod
     def _restore_daily_job_state(
@@ -735,6 +782,12 @@ class MonitorEngine:
             self._backup_suppressed_today,
             bool(settings.get("config_backup_enabled", False)),
         ):
+            refused = self.refuse_large()
+            if refused:  # the day stays unclaimed: it runs as soon as there is room again
+                if self._backup_refused_on != wall_now.date():
+                    self._backup_refused_on = wall_now.date()
+                    self.logger.warning("定时交换机配置备份推迟：%s", refused)
+                return
             self._backup_suppressed_today = True
             self._backup_suppressed_on = wall_now.date()
             self._backup_claimed_at = wall_now

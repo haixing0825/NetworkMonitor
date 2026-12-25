@@ -43,6 +43,9 @@ _INT_RULES: tuple[tuple[str, int | None, int | None, str], ...] = (
     ("unknown_escalate_cycles", 2, 60, "未知升级连续次数"),
     ("unknown_escalate_percent", 5, 100, "未知升级占比(%)"),
     ("aggregate_min_checks", 2, 50, "共同异常最少检查项"),
+    ("disk_warn_mb", 0, 1048576, "磁盘预警剩余空间（MB）"),
+    ("disk_warn_percent", 0, 90, "磁盘预警剩余占比（%）"),
+    ("disk_protect_mb", 0, 1048576, "磁盘保护剩余空间（MB）"),
     ("maintenance_grace_seconds", 0, 3600, "维护结束后的宽限（秒）"),
     ("snmp_cpu_threshold", 0, 100, "SNMP CPU 阈值"),
     ("snmp_mem_threshold", 0, 100, "SNMP 内存阈值"),
@@ -78,6 +81,8 @@ def validate_settings(draft: dict[str, Any]) -> dict[str, Any]:
         if (low is not None and number < low) or (high is not None and number > high):
             raise ValueError(f"{label}{_range_text(low, high)}。")
         value[key] = number
+    if 0 < value["disk_warn_mb"] < value["disk_protect_mb"]:
+        raise ValueError("磁盘保护的剩余空间不能大于预警的剩余空间。")
     try:
         value["snmp_ddm_low_rx_dbm"] = float(value.get("snmp_ddm_low_rx_dbm", DEFAULT_SETTINGS["snmp_ddm_low_rx_dbm"]))
     except (TypeError, ValueError):

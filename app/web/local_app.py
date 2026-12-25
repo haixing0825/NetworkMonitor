@@ -9,16 +9,18 @@ subprocess listening for focus/shutdown (``window-events``).
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import queue
 import secrets
+import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, Optional
 
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from app.core.assets import collect_warranty_warnings
 from app.core.topology import build_topology_graph
@@ -142,6 +144,12 @@ class WindowEventHub:
                 self._listeners.remove(listener)
 
 
+def _disk_full(_request: Request, error: Exception) -> Response:
+    if getattr(error, "errno", None) == errno.ENOSPC or getattr(error, "winerror", None) == 112 or "disk is full" in str(error):
+        return JSONResponse({"detail": "磁盘已满，没有保存。请清理磁盘后重试。"}, status_code=507)
+    raise error
+
+
 def create_local_app(
     runtime: Any,
     auth: LocalAuthManager,
@@ -151,6 +159,8 @@ def create_local_app(
     diag: LiveDiagManager | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_exception_handler(OSError, _disk_full)
+    app.add_exception_handler(sqlite3.OperationalError, _disk_full)
     hub = WindowEventHub()
     diag = diag if diag is not None else LiveDiagManager()
     app.state.diag = diag

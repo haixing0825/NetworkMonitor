@@ -9,14 +9,17 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.core.availability import CYCLES_PER_RESULT, Shares, local_spans, measure
 from app.core.identity import Alias, Known, Plan, Triple, ranges_by_key
 from app.core.result_kinds import KIND_LABELS, ensure_kind
 from app.utils import identity_store
+from app.utils.history_cleanup import Cleanup, Limits
 from app.version import APP_VERSION
 
+_CLEANUP_STATUS = "history_cleanup"
+WAL_KEEP_BYTES = 64 * 1024 * 1024  # what is left of a WAL that had to grow for a while
 SCHEMA_VERSION = 4
 
 
@@ -239,6 +242,19 @@ def apply_schema(connection: sqlite3.Connection) -> None:
     connection.commit()
 
 
+class _Turn:
+    def __init__(self, lock: threading.Lock) -> None:
+        self._lock, self._held = lock, False
+
+    def __enter__(self) -> None:
+        self._held = self._lock.acquire(timeout=5.0)
+
+    def __exit__(self, *_error: object) -> None:
+        if self._held:
+            self._held = False
+            self._lock.release()
+
+
 class MonitorDatabase:
     """Small repository around the application's SQLite history database.
 
@@ -256,6 +272,10 @@ class MonitorDatabase:
         self._known_aliases: dict[str, list[Alias]] | None = None
         self._identity_changes = 0
         self._identity_lock = threading.Lock()
+        self._held: sqlite3.Connection | None = None
+        self._turn = threading.Lock()
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_status: dict[str, Any] | None = None
         self._hourly_cache_lock = threading.Lock()
         self._hourly_cache_targets: frozenset[tuple[Any, ...]] | None = None
         self._hourly_cache_max_id = 0
@@ -265,7 +285,27 @@ class MonitorDatabase:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.db_path, timeout=5.0)
         connection.execute("PRAGMA busy_timeout = 5000")
+        connection.execute(f"PRAGMA journal_size_limit = {WAL_KEEP_BYTES}")
+        if self._cleanup_lock.locked():  # the cleanup looks after the WAL; this is only in case it cannot
+            connection.execute("PRAGMA wal_autocheckpoint = 20000")
         return connection
+
+    def _write_turn(self) -> _Turn:
+        """For the frequent writers of this program: one after the other, and without losing time
+        between them. Only a help; SQLite's own lock is what counts."""
+        return _Turn(self._turn)
+
+    def hold_open(self) -> None:
+        """Keep one idle connection, so that SQLite leaves its -wal and -shm files in place: on a full
+        disk it could not create them again, and then not even reading works (V4.2 R5.2)."""
+        if self._held is None:
+            self._held = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+            self._held.execute("SELECT COUNT(*) FROM app_state").fetchall()
+
+    def release(self) -> None:
+        held, self._held = self._held, None
+        if held is not None:
+            held.close()
 
     def get_schema_version(self) -> int:
         """Return the current SQLite PRAGMA user_version integer."""
@@ -724,6 +764,8 @@ class MonitorDatabase:
             metrics["tls_days_left"] = result["tls_days_left"]
         metrics_json = json.dumps(metrics, ensure_ascii=False, separators=(",", ":")) if metrics else ""
         connection = self._connect()
+        turn = self._write_turn()
+        turn.__enter__()
         try:
             connection.execute("BEGIN IMMEDIATE")
             if is_current is not None and not is_current():
@@ -743,6 +785,7 @@ class MonitorDatabase:
             connection.commit()
             return True
         finally:
+            turn.__exit__()
             connection.close()
 
     def create_inspection_run(
@@ -1257,30 +1300,57 @@ class MonitorDatabase:
         finally:
             connection.close()
 
-    def cleanup_history(self, retention_days: int = 30) -> int:
-        cutoff = (datetime.now() - timedelta(days=retention_days)).isoformat(timespec="seconds")
-        connection = self._connect()
+    def cleanup_history(self, retention_days: int = 30, *, stop: Callable[[], bool] = lambda: False) -> int:
+        """Delete what is older, in short transactions; returns how many results and inspections.
+
+        It ends early once ``stop`` says so, and the next call goes on. While one call is at work
+        another does nothing.
+        """
+        if not self._cleanup_lock.acquire(blocking=False):
+            return 0
         try:
-            cursor = connection.execute("DELETE FROM check_history WHERE check_time < ?", (cutoff,))
-            old_run_ids = [
-                str(row[0]) for row in connection.execute(
-                    "SELECT run_id FROM inspection_runs WHERE started_at < ?", (cutoff,)
-                ).fetchall()
-            ]
-            removed_runs = 0
-            if old_run_ids:
-                placeholders = ", ".join("?" for _ in old_run_ids)
-                connection.execute(f"DELETE FROM inspection_items WHERE run_id IN ({placeholders})", old_run_ids)
-                removed_runs = connection.execute(
-                    f"DELETE FROM inspection_runs WHERE run_id IN ({placeholders})", old_run_ids
-                ).rowcount
-            cutoff_utc = (datetime.now(timezone.utc) - timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            connection.execute("DELETE FROM maintenance_spans WHERE end_utc < ? AND running = 0", (cutoff_utc,))
-            connection.execute("DELETE FROM notification_log WHERE sent_at < ?", (cutoff,))
-            connection.commit()
-            return cursor.rowcount + removed_runs
+            limits = Limits.of(retention_days)
+            status = {"started": self._timestamp(), "finished": "", "cutoff": limits.local, "removed": 0, "complete": False, "error": ""}
+            self._save_cleanup_status(status)
+            removed = 0
+            try:
+                with closing(self._connect()) as connection:
+                    cleanup = Cleanup(connection, limits, stop, self._write_turn())
+                    try:
+                        status["complete"] = cleanup.run()
+                    finally:
+                        removed = cleanup.removed
+            except Exception as error:
+                status["error"] = str(error) or type(error).__name__
+                raise
+            finally:
+                self._save_cleanup_status({**status, "finished": self._timestamp(), "removed": removed})
+            return removed
         finally:
-            connection.close()
+            self._cleanup_lock.release()
+
+    def _save_cleanup_status(self, status: dict[str, Any]) -> None:
+        self._cleanup_status = status
+        try:
+            self.save_app_state(_CLEANUP_STATUS, json.dumps(status, ensure_ascii=False))
+        except sqlite3.Error:  # it is only for display
+            pass
+
+    def cleanup_status(self) -> dict[str, Any] | None:
+        """How the last cleanup went. While one is at work ``finished`` is empty, and ``removed`` still 0."""
+        if self._cleanup_status is None:
+            try:
+                stored = json.loads(self.load_app_state().get(_CLEANUP_STATUS, "null"))
+            except ValueError:
+                stored = None
+            self._cleanup_status = stored if isinstance(stored, dict) else None
+        return self._cleanup_status
+
+    def used_bytes(self) -> int:
+        """What the rows and indexes take; the file does not get smaller when rows are deleted."""
+        with closing(self._connect()) as connection:
+            pages, free, size = (connection.execute(f"PRAGMA {name}").fetchone()[0] for name in ("page_count", "freelist_count", "page_size"))
+        return int((pages - free) * size)
 
     def export_rows(self) -> list[tuple[Any, ...]]:
         connection = self._connect()
@@ -1324,8 +1394,7 @@ class MonitorDatabase:
                 if stats is not None:
                     _copy_target_rows(connection, source, interval, start)
                     stats[key] = _target_window_stats(connection, source, start.isoformat(timespec="seconds"), copied=True)
-                first = connection.execute(
-                    f"SELECT MIN(check_time) FROM {source[0]}", source[1]).fetchone()[0]
+                first = source.first(connection)
                 if first is None:
                     shares[key] = Shares()
                     continue
@@ -1350,10 +1419,10 @@ class MonitorDatabase:
         cutoff = (datetime.now() - timedelta(hours=max(1, int(hours)))).isoformat(timespec="seconds")
         connection = self._connect()
         try:
-            source, own = history_source(target, self._aliases())
+            source = history_source(target, self._aliases())
             sql = f"""SELECT status, latency, error_msg, detail, check_time, metrics_json
-                FROM {source} WHERE check_time >= ? ORDER BY check_time DESC"""
-            params: list[Any] = [*own, cutoff]
+                FROM {source.text} WHERE check_time >= ? ORDER BY check_time DESC"""
+            params: list[Any] = [*source.params, cutoff]
             if limit is not None:
                 sql += " LIMIT ?"
                 params.append(max(1, int(limit)))
@@ -1377,27 +1446,48 @@ class MonitorDatabase:
 _HAS_WINDOW_FUNCTIONS = sqlite3.sqlite_version_info >= (3, 25, 0)
 
 
-Source = tuple[str, tuple[Any, ...]]  # what to read instead of ``check_history``, and its parameters
+class Source(NamedTuple):
+    """What to read instead of ``check_history``, and its parameters: one part for each key that the
+    target has had. The first and the last of something are asked of each part, since over all of
+    them together SQLite would read the whole history for it."""
+    text: str
+    params: tuple[Any, ...]
+    parts: list[tuple[str, tuple[Any, ...]]]
+
+    def first(self, connection: sqlite3.Connection) -> str | None:
+        found = [connection.execute(f"SELECT MIN(check_time) FROM ({part})", params).fetchone()[0] for part, params in self.parts]
+        return min((str(time) for time in found if time is not None), default=None)
+
+    def last_before(self, connection: sqlite3.Connection, start: datetime) -> str:
+        """When the result came that was the last one at the beginning of a period; empty if there is none."""
+        found = [connection.execute(f"SELECT MAX(check_time) FROM ({part}) WHERE check_time <= ?",
+                                    (*params, start.isoformat(timespec="seconds"))).fetchone()[0] for part, params in self.parts]
+        return max((str(time) for time in found if time is not None), default="")
 
 
 def history_source(target: dict[str, Any], aliases: dict[str, list[Alias]]) -> Source:
     """The results of one target, whatever it was called when they were stored (``app.core.identity``)."""
+    parts = _history_parts(target, aliases)
+    return Source(f"({' UNION ALL '.join(part for part, _params in parts)})", tuple(param for _part, params in parts for param in params), parts)
+
+
+def _history_parts(target: dict[str, Any], aliases: dict[str, list[Alias]]) -> list[tuple[str, tuple[Any, ...]]]:
+    """One query for each key that the target has had."""
     triple = str(target["name"]), str(target["address"]), str(target["check_type"]).lower()
     one_key = "SELECT * FROM check_history WHERE target_name = ? AND target_addr = ? AND check_type = ?"
     check = target.get("check_id")
     known = aliases.get(str(check)) if check else None
     if not known:
-        return f"({one_key})", triple
-    parts: list[str] = []
-    params: list[Any] = []
+        return [(one_key, triple)]
+    parts = []
     for key, ranges in ranges_by_key(known).items():
-        older = []
-        params += [key[0], key[1], key[2].lower(), check]
+        older: list[str] = []
+        params: list[Any] = [key[0], key[1], key[2].lower(), check]
         for valid_from, valid_to in ranges:
             older.append("check_time >= ?" + (" AND check_time < ?" if valid_to is not None else ""))
             params += [valid_from] if valid_to is None else [valid_from, valid_to]
-        parts.append(f"{one_key} AND (check_id = ? OR check_id IS NULL AND ({' OR '.join(older)}))")
-    return f"({' UNION ALL '.join(parts)})", tuple(params)
+        parts.append((f"{one_key} AND (check_id = ? OR check_id IS NULL AND ({' OR '.join(older)}))", tuple(params)))
+    return parts
 
 
 _ANY = "*"  # as check id: the target has none, all results under its key are its own
@@ -1425,11 +1515,6 @@ def _interval(target: dict[str, Any]) -> int:
         return 60
 
 
-# From the result that was the last one at the beginning of a period.
-def _since(source: str) -> str:
-    return f"check_time >= COALESCE((SELECT MAX(check_time) FROM {source} WHERE check_time <= ?), '')"
-
-
 
 # How long a result stands for at most; results from before V4.2 do not know their interval.
 _CAP = f"{CYCLES_PER_RESULT} * COALESCE(check_interval, ?) AS cap"
@@ -1443,8 +1528,7 @@ def _copy_target_rows(connection: sqlite3.Connection, source: Source, interval: 
     connection.execute("DELETE FROM copied")
     connection.execute(
         f"""INSERT INTO copied SELECT id, status, latency, CASE WHEN status = 'up' THEN '' ELSE error_msg END, check_time, {_SECONDS}, {_CAP}
-        FROM {source[0]} WHERE {_since(source[0])}""",
-        (interval, *source[1], *source[1], start.isoformat(timespec="seconds")))
+        FROM {source.text} WHERE check_time >= ?""", (interval, *source.params, source.last_before(connection, start)))
 
 
 def _known_seconds(
@@ -1456,9 +1540,9 @@ def _known_seconds(
     params: tuple[Any, ...] = (end.isoformat(timespec="microseconds"),)
     rows = "SELECT id, status, check_time, begin, cap FROM copied WHERE check_time < ?"
     if not copied:
-        rows = f"""SELECT id, status, check_time, {_SECONDS} AS begin, {_CAP} FROM {source[0]}
-            WHERE {_since(source[0])} AND check_time < ?"""
-        params = (interval, *source[1], *source[1], start.isoformat(timespec="seconds"), *params)
+        rows = f"""SELECT id, status, check_time, {_SECONDS} AS begin, {_CAP} FROM {source.text}
+            WHERE check_time >= ? AND check_time < ?"""
+        params = (interval, *source.params, source.last_before(connection, start), *params)
     known = {"up": 0.0, "down": 0.0}
     if _HAS_WINDOW_FUNCTIONS:
         for status, total in connection.execute(
@@ -1481,9 +1565,9 @@ def _target_window_stats(
     connection: sqlite3.Connection, source: Source, since: str, *, copied: bool = False,
 ) -> dict[str, Any]:
     """Aggregate availability counts and status-change rows for one target over a window."""
-    params = (since,) if copied else (*source[1], since)
+    params = (since,) if copied else (*source.params, since)
     where = "check_time >= ?"
-    table = "copied" if copied else source[0]
+    table = "copied" if copied else source.text
     total, up, down, latency_sum, latency_count = connection.execute(
         f"""SELECT COUNT(*),
             SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END),

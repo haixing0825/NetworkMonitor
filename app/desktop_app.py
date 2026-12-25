@@ -7,7 +7,9 @@ closed at any time without stopping monitoring.
 """
 from __future__ import annotations
 
+import shutil
 import signal
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,15 @@ from app.web.servers import DualWebServerManager
 
 WEB_STATIC_DIR = Path(__file__).resolve().parent / "web_static"
 
+START_NEEDS = 5 * 1024 * 1024  # with less, the database cannot even be opened
+
+
+def _free_space() -> int:
+    try:
+        return shutil.disk_usage(application_root()).free
+    except OSError:
+        return START_NEEDS
+
 
 def run_web_desktop(launch_flags: dict[str, bool], *, runtime_dir: Path) -> int:
     """Run the daemon until the tray's 退出 or SIGTERM/SIGINT; returns the exit code."""
@@ -29,6 +40,12 @@ def run_web_desktop(launch_flags: dict[str, bool], *, runtime_dir: Path) -> int:
         core = build_monitor_core()
     except UpgradeBlocked as e:
         show_fatal_notice("网哨无法启动", f"{e.reason}\n\n{e.hint}", log_dir=application_root() / "logs")
+        return 3
+    except (OSError, sqlite3.Error) as e:
+        if _free_space() >= START_NEEDS:
+            raise
+        show_fatal_notice("网哨无法启动", "磁盘已满，监控没有运行。\n\n请先清理磁盘，再重新启动网哨。已有的数据没有改动。\n"
+                          f"（{e}）", log_dir=application_root() / "logs")
         return 3
     runtime, monitor, logger, queue_ = core.runtime, core.monitor, core.logger, core.event_queue
     if not (WEB_STATIC_DIR / "index.html").is_file():

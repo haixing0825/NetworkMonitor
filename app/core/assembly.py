@@ -46,9 +46,6 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
     settings = config.load_settings()
     logger = setup_logging(config.root / "logs", str(settings.get("log_level", "INFO")))
     database = MonitorDatabase(config.root / "data" / "monitor.db")
-    removed = database.cleanup_history(int(settings.get("history_retention_days", 30)))
-    if removed:
-        logger.info("已清理 %d 条过期检测历史", removed)
 
     targets, settings = config.absorb_old_mutes(config.load_targets(), settings)
     targets, settings = identify_at_start(config, database, targets, settings, logger)
@@ -81,7 +78,7 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
 
     monitor = MonitorEngine(
         targets, database, alert_engine, event_queue, logger, config_backup_callback=run_scheduled_config_backup,
-        maintenance=maintenance,
+        maintenance=maintenance, clean_at_start=True,
     )
     runtime = MonitorRuntime(
         config=config, database=database, monitor=monitor, alert_engine=alert_engine, notifier=notifier,

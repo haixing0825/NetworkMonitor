@@ -71,12 +71,33 @@ async function saveReview(): Promise<void> {
 }
 
 const downloads = computed(() => [
-  { title: "运维月报（HTML，可打印）", desc: `近 ${days.value} 天可用率、故障明细与复盘结论。`, href: api.url("/data/ops-report.html", { days: days.value }) },
-  { title: "检测历史 CSV", desc: "全部目标的历史检测记录（UTF-8 BOM，Excel 可直接打开）。", href: api.url("/data/export-history.csv") },
-  { title: "可用率 CSV", desc: `近 ${days.value} 天各设备的可用率、覆盖率、未知与维护占比。`, href: api.url("/data/export-availability.csv", { days: days.value }) },
-  { title: "今日网页巡检 CSV", desc: "今天的网页巡检结果与失败原因。", href: api.url("/data/export-today-inspection.csv") },
-  { title: "资产台账 CSV", desc: "设备名称、地址、位置、负责人、资产编号与维保日期。", href: api.url("/data/export-assets.csv") },
+  { title: "运维月报（HTML，可打印）", room: "report", desc: `近 ${days.value} 天可用率、故障明细与复盘结论。`, href: api.url("/data/ops-report.html", { days: days.value }) },
+  { title: "检测历史 CSV", room: "history", desc: "全部目标的历史检测记录（UTF-8 BOM，Excel 可直接打开）。", href: api.url("/data/export-history.csv") },
+  { title: "可用率 CSV", room: "report", desc: `近 ${days.value} 天各设备的可用率、覆盖率、未知与维护占比。`, href: api.url("/data/export-availability.csv", { days: days.value }) },
+  { title: "今日网页巡检 CSV", room: "", desc: "今天的网页巡检结果与失败原因。", href: api.url("/data/export-today-inspection.csv") },
+  { title: "资产台账 CSV", room: "", desc: "设备名称、地址、位置、负责人、资产编号与维保日期。", href: api.url("/data/export-assets.csv") },
 ]);
+
+/** The browser says nothing of a download that is refused, so ask first. */
+async function download(event: MouseEvent, room: string): Promise<void> {
+  if (!room) return;
+  event.preventDefault();
+  const { href } = event.currentTarget as HTMLAnchorElement;
+  try {
+    const { refused } = await api.get<{ refused?: string }>("/data/room", { file: room });
+    if (refused) {
+      showToast(refused, "error");
+      return;
+    }
+  } catch (error) {
+    toastError(error);
+    return;
+  }
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = "";
+  link.click();
+}
 
 function pickBundle(): void {
   fileInput.value?.click();
@@ -165,7 +186,7 @@ async function restore(): Promise<void> {
     <div class="cols">
       <NmSettingsGroup title="报告与导出">
         <NmSettingsRow v-for="d in downloads" :key="d.title" :title="d.title" :description="d.desc">
-          <a class="link-btn" :href="d.href" download>下载</a>
+          <a class="link-btn" :href="d.href" download @click="download($event, d.room)">下载</a>
         </NmSettingsRow>
       </NmSettingsGroup>
       <NmSettingsGroup title="配置包备份与恢复" footer="配置包包含监控目标、系统设置与拓扑布局。脱敏导出会清空机器人密钥、SNMP 团体名与访问密码，适合发给他人排查问题。">

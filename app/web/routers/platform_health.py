@@ -4,7 +4,6 @@ Local session only; it is deliberately not mounted on the read-only LAN app.
 """
 from __future__ import annotations
 
-import shutil
 from datetime import datetime
 from typing import Any
 
@@ -16,15 +15,6 @@ from app.utils.upgrade_guard import default_restore, is_config_only
 
 RECENT_EVENT_LIMIT = 20
 UNKNOWN_CHECK_LIMIT = 100
-
-
-def _disk(runtime: Any) -> dict[str, Any]:
-    path = runtime.database.db_path.parent
-    try:
-        usage = shutil.disk_usage(path)
-    except OSError:
-        return {"path": str(path), "free_bytes": None, "total_bytes": None}
-    return {"path": str(path), "free_bytes": usage.free, "total_bytes": usage.total}
 
 
 def _latest_backup(runtime: Any) -> dict[str, Any] | None:
@@ -79,12 +69,12 @@ def build_platform_health_router(runtime: Any) -> APIRouter:
             "scheduler": runtime.monitor.health(),
             "last_success_at": runtime.database.last_success_time(datetime.now()),
             "storage_errors": runtime.storage_error_summary(),
-            "disk": _disk(runtime),
+            "disk": {**runtime.storage.snapshot(), "cleanup": runtime.database.cleanup_status()},
             "latest_backup": _latest_backup(runtime),
             "notifications": runtime.notifier.failure_summary(),
             "collection": _collection(runtime, targets),
             "platform_events": {
-                "open": open_events,
+                "open": [*runtime.storage.open_events(), *open_events],
                 "recent": runtime.database.list_platform_events(closed_only=True, limit=RECENT_EVENT_LIMIT),
             },
         }

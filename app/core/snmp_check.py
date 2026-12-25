@@ -29,6 +29,9 @@ from pysnmp.hlapi.asyncio import (
     usmNoPrivProtocol,
 )
 from pysnmp.proto.rfc1905 import EndOfMibView, NoSuchInstance, NoSuchObject
+from pysnmp.proto.rfc3412 import MsgAndPduDispatcher
+from pysnmp.smi.builder import MibBuilder
+from pysnmp.smi.instrum import MibInstrumController
 
 from app.core.result_kinds import DNS_FAIL, INTERNAL, OK, REFUSED, TIMEOUT, make_result
 from app.core.snmp_profiles import match_vendor_profile
@@ -131,6 +134,48 @@ def _safe_engine_construction():
             yield
         finally:
             platform.node = _REAL_PLATFORM_NODE
+
+
+class _NoMibCompiler:
+    """Stands in for the compiler that pysnmp sets up for every engine as soon as an OID is looked
+    up. That alone takes longer than the check (0.1 to 0.2 s of processor time, during which no
+    other check goes on), and only names from MIB files need it; here all OIDs are numbers."""
+
+    def compile(self, *names: str, **_options: Any) -> dict[str, str]:
+        return dict.fromkeys(names, "missing")
+
+
+class _CompiledOnce:
+    """A folder of MIB modules. pysnmp compiles their source again for every engine."""
+
+    _code: dict[str, tuple[Any, str]] = {}  # for all engines; at worst two threads compile the same
+
+    def __init__(self, source: Any) -> None:
+        self._source = source
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._source, name)
+
+    def init(self) -> _CompiledOnce:
+        return self
+
+    def read(self, name: str) -> tuple[Any, str]:
+        path = self._source.fullPath(name)
+        if path not in self._code:
+            self._code[path] = self._source.read(name)
+        return self._code[path]
+
+
+def new_engine() -> SnmpEngine:
+    """The engine for one check; the caller closes its dispatcher."""
+    builder = MibBuilder()
+    sources = [_CompiledOnce(source) for source in builder.getMibSources()]
+    builder.setMibSources(*sources)
+    with _safe_engine_construction():
+        engine = SnmpEngine(msgAndPduDsp=MsgAndPduDispatcher(MibInstrumController(builder)))
+    builder.setMibCompiler(_NoMibCompiler(), "")
+    builder.setMibSources(*sources)  # without the folder for compiled files
+    return engine
 
 
 def _redact(message: str, *secrets: str) -> str:
@@ -685,8 +730,7 @@ async def _check_async(
     critical_ports: list[str] | None = None,
 ) -> dict[str, object]:
     secrets = (community, v3_auth_key, v3_priv_key)
-    with _safe_engine_construction():
-        engine = SnmpEngine()
+    engine = new_engine()
     try:
         auth = build_snmp_auth(
             version=version, community=community,
@@ -854,8 +898,7 @@ async def _inspect_device_async(
 ) -> dict[str, Any]:
     """Perform a rich on-demand SNMP inspection returning structured device state."""
     secrets = (community, v3_auth_key, v3_priv_key)
-    with _safe_engine_construction():
-        engine = SnmpEngine()
+    engine = new_engine()
     try:
         auth = build_snmp_auth(
             version=version, community=community,
@@ -999,8 +1042,7 @@ def _probe_discovery_host(
 ) -> dict[str, Any] | None:
     """Quick single-GET SNMP probe used during subnet discovery."""
     async def _run() -> dict[str, Any] | None:
-        with _safe_engine_construction():
-            engine = SnmpEngine()
+        engine = new_engine()
         try:
             auth = CommunityData(community, mpModel=0 if version.lower() == "v1" else 1)
             transport = UdpTransportTarget((address, port), timeout=timeout, retries=0)
@@ -1175,8 +1217,7 @@ async def _fetch_lldp_neighbors_async(
     v3_priv_proto: str = "AES",
     v3_priv_key: str = "",
 ) -> dict[str, Any]:
-    with _safe_engine_construction():
-        engine = SnmpEngine()
+    engine = new_engine()
     try:
         auth = build_snmp_auth(
             version=version,
@@ -1375,8 +1416,7 @@ async def _probe_oid_profile_async(
 ) -> dict[str, Any]:
     """Live-test a custom OID profile against an SNMP device and report each metric reading."""
     secrets = (community, v3_auth_key, v3_priv_key)
-    with _safe_engine_construction():
-        engine = SnmpEngine()
+    engine = new_engine()
     try:
         auth = build_snmp_auth(
             version=version, community=community,

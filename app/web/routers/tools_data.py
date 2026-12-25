@@ -374,6 +374,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         eligible = [t for t in subset if str(t.get("ssh_credential_id") or "") in cred_by_id]
         if not eligible:
             raise _bad("所选设备都没有绑定 SSH 凭据模板。")
+        room_for()
         results = backup_targets_batch(eligible, cred_by_id, config.ssh_credentials_path.parent, config.config_backups_dir)
         return {"results": results, "summary": summarize_backup_results(results)}
 
@@ -564,8 +565,23 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         return {"stopped": diag.stop_task(task_id)}
 
     # -- data exports, incident reviews, config bundle -------------------------
+    def no_room(name: str = "") -> str:
+        # A third of the database is about what the text of the history takes without the indexes.
+        return runtime.storage.refuse_large(database.used_bytes() // 3 if name == "history" else 0)
+
+    @router.get("/data/room")
+    def room(file: str) -> dict[str, str]:
+        """For links: a browser shows nothing of a download that is refused."""
+        return {"refused": no_room(file)}
+
+    def room_for(name: str = "") -> None:
+        refused = no_room(name)
+        if refused:
+            raise HTTPException(status_code=507, detail=refused)
+
     @router.get("/data/export-history.csv")
     def export_history() -> StreamingResponse:
+        room_for("history")
         headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情", "检查项标识", "维护期间"]
         spans = {
             key: [(start.isoformat(), end.isoformat()) for start, end in local_spans(stored, datetime.min, datetime.max)]
@@ -617,6 +633,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
 
     @router.get("/data/export-availability.csv")
     def export_availability(days: int = Query(30)) -> StreamingResponse:
+        room_for()
         if days not in (1, *REPORT_DAYS):
             raise _bad("days 只能是 1、7 或 30。")
         targets, now = snapshot()["targets"], datetime.now().replace(microsecond=0)
@@ -648,6 +665,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
 
     @router.get("/data/ops-report.html")
     def ops_report(days: int = Query(30)) -> HTMLResponse:
+        room_for()
         page = render_html_ops_report(report_data(days))
         name = f"network_ops_report_{days}d_{datetime.now().strftime('%Y%m%d')}.html"
         return HTMLResponse(page, headers=_attachment(name))
