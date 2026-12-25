@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import threading
 import time
@@ -35,8 +36,8 @@ LAST_BACKUP_DATE_KEY = "last_config_backup_date"
 WAKE_JUMP_THRESHOLD_SECONDS = 30.0
 WAKE_GRACE_SECONDS = 20.0
 CHECK_WORKERS = 8
-# Over how long checks that began together are spread. Well below the time in which failures count
-# as one (a minute for the alert for several devices, two for platform events).
+# Over how long checks that began together are spread. Below the time in which failures count as one
+# (a minute for the alert for several devices, two for platform events), so that they mostly still do.
 SPREAD_SECONDS = 30.0
 # How often platform events are judged for what time alone changes (waits, retries).
 PLATFORM_TICK_SECONDS = 5.0
@@ -209,8 +210,7 @@ class MonitorEngine:
             self._stop_event = threading.Event()
             self._next_run.clear()
             self._next_platform_tick = 0.0
-            # main.py already ran a cleanup pass at process startup; the next
-            # one is due a full interval from now, not immediately again.
+            # With clean_at_start the first cleanup comes right away, on a thread of its own.
             self._next_cleanup = 0.0 if self._clean_at_start else time.monotonic() + CLEANUP_INTERVAL_SECONDS
             self._init_daily_report_state()
             stop_event = self._stop_event
@@ -542,7 +542,9 @@ class MonitorEngine:
 
         At the start, after a pause and after a change of the targets everything is due at once.
         With one interval for all it would stay so, and in every round the last checks would wait
-        for all others. So the first gap is shorter, by a different part for each."""
+        for all others. So the first gap is shorter, by a different part for each. From then on each
+        counts from when it was planned, not from when somebody looked: otherwise all that were found
+        in the same look would stay together, and after some days nothing would be left of it."""
         due = [(AlertEngine._key(target), target) for target in self.targets if target.get("enabled", True)]
         due = [(key, target) for key, target in due if now >= self._next_run.get(key, 0)]
         new = sum(key not in self._next_run for key, _target in due)
@@ -556,7 +558,10 @@ class MonitorEngine:
                 # Multiples of the golden ratio: also neighbours in the list, which are often of
                 # one kind, lie far apart.
                 earlier = min(interval / 2, SPREAD_SECONDS) * (n * 0.6180339887 % 1)
-            self._next_run[key] = now + interval - earlier
+            planned = self._next_run.get(key, now) + interval - earlier
+            if planned < now + interval / 2 and not earlier:  # held up: leave rounds out, at least half a gap
+                planned += math.ceil((now + interval / 2 - planned) / interval) * interval
+            self._next_run[key] = planned
         return [target.copy() for _key, target in due]
 
     def _failure_threshold(self) -> int:
