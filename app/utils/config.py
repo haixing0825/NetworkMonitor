@@ -110,6 +110,11 @@ DEFAULT_SETTINGS = {
     "unknown_escalate_cycles": 5,
     "unknown_escalate_percent": 20,
     "aggregate_min_checks": 3,
+    # Free space on the disk with the data (V4.2 R5.2): warn below the larger of the first two;
+    # below the third, large files that can wait are not written any more. 0 = off
+    "disk_warn_mb": 2048,
+    "disk_warn_percent": 10,
+    "disk_protect_mb": 500,
     # One-time flag so the shortcut offer dialog is shown only once (C14)
     "shortcut_offered": False,
     # Startup view: "wall" (monitoring wall) or "workbench" (main workbench)

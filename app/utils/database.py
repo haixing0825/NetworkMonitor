@@ -19,6 +19,7 @@ from app.utils.history_cleanup import Cleanup, Limits
 from app.version import APP_VERSION
 
 _CLEANUP_STATUS = "history_cleanup"
+WAL_KEEP_BYTES = 64 * 1024 * 1024  # what is left of a WAL that had to grow for a while
 SCHEMA_VERSION = 4
 
 
@@ -258,6 +259,7 @@ class MonitorDatabase:
         self._known_aliases: dict[str, list[Alias]] | None = None
         self._identity_changes = 0
         self._identity_lock = threading.Lock()
+        self._held: sqlite3.Connection | None = None
         self._cleanup_lock = threading.Lock()
         self._cleanup_status: dict[str, Any] | None = None
         self._hourly_cache_lock = threading.Lock()
@@ -269,7 +271,20 @@ class MonitorDatabase:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.db_path, timeout=5.0)
         connection.execute("PRAGMA busy_timeout = 5000")
+        connection.execute(f"PRAGMA journal_size_limit = {WAL_KEEP_BYTES}")
         return connection
+
+    def hold_open(self) -> None:
+        """Keep one idle connection, so that SQLite leaves its -wal and -shm files in place: on a full
+        disk it could not create them again, and then not even reading works (V4.2 R5.2)."""
+        if self._held is None:
+            self._held = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+            self._held.execute("SELECT COUNT(*) FROM app_state").fetchall()
+
+    def release(self) -> None:
+        held, self._held = self._held, None
+        if held is not None:
+            held.close()
 
     def get_schema_version(self) -> int:
         """Return the current SQLite PRAGMA user_version integer."""

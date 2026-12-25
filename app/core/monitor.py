@@ -107,6 +107,8 @@ class MonitorEngine:
         self._clean_at_start = clean_at_start
         self._cleanup_thread: threading.Thread | None = None
         self._closing = threading.Event()
+        self.refuse_large: Callable[[], str] = lambda: ""  # set by whoever watches the disk
+        self._backup_refused_on: date | None = None
         self.database = database
         self.alert_engine = alert_engine
         gate = getattr(alert_engine, "gate", None)
@@ -748,6 +750,12 @@ class MonitorEngine:
             self._backup_suppressed_today,
             bool(settings.get("config_backup_enabled", False)),
         ):
+            refused = self.refuse_large()
+            if refused:  # the day stays unclaimed: it runs as soon as there is room again
+                if self._backup_refused_on != wall_now.date():
+                    self._backup_refused_on = wall_now.date()
+                    self.logger.warning("定时交换机配置备份推迟：%s", refused)
+                return
             self._backup_suppressed_today = True
             self._backup_suppressed_on = wall_now.date()
             self._backup_claimed_at = wall_now

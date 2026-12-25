@@ -22,6 +22,7 @@ from __future__ import annotations
 import itertools
 import logging
 import queue
+import sqlite3
 import threading
 import time
 from contextlib import nullcontext
@@ -35,6 +36,7 @@ from app.core.maintenance import Calendar, grace_seconds, parse_windows, to_utc_
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.result_gate import Ticket, held
 from app.core.sound import play_alert_beep
+from app.core.storage_guard import StorageGuard
 from app.core.watchdog import SchedulerWatchdog
 from app.integrations.notifiers import scrub_error
 from app.utils.database import MonitorDatabase
@@ -103,6 +105,10 @@ class MonitorRuntime:
         self._sub_ids = itertools.count(1)
         self._stop = threading.Event()
         self._watchdog = SchedulerWatchdog(monitor, lambda content: self.notifier.send_markdown(content), self._show_platform_message, logger)
+        self.storage = StorageGuard(
+            database.db_path.parent, lambda: self._settings, database, lambda content: self.notifier.send_markdown(content),
+            self._show_platform_message, logger)
+        monitor.refuse_large = self.storage.refuse_large
         self._thread: threading.Thread | None = None
         self._tray_dirty = True
         self._last_tray_refresh = float("-inf")
@@ -112,17 +118,24 @@ class MonitorRuntime:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        try:
+            self.database.hold_open()
+        except sqlite3.Error:
+            self.logger.exception("无法保持数据库连接")
         self._thread = threading.Thread(target=self._run, name="monitor-runtime", daemon=True)
         self._thread.start()
         if hasattr(self.monitor, "heartbeats"):  # the window self-test has no scheduler
             self._watchdog.start()
+            self.storage.start()
 
     def shutdown(self) -> None:
         self._stop.set()
         self._watchdog.stop()
+        self.storage.stop()
         thread = self._thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        self.database.release()
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -261,13 +274,16 @@ class MonitorRuntime:
                 self.logger.debug("忽略已删除目标的延迟检测结果：%s", target.get("name", "未知目标"))
                 return
             if storage_error:
+                self.storage.lost(scrub_error(storage_error))
                 self._live_results = {**self._live_results, key: dict(result)}
                 self._storage_errors = {**self._storage_errors, key: storage_error}
                 self._last_storage_failure = {
                     "time": datetime.now().isoformat(timespec="seconds"),
                     "target": str(current.get("name") or ""), "error": scrub_error(storage_error),
                 }
-            elif key in self._live_results or key in self._storage_errors:
+            else:
+                self.storage.saved()
+            if not storage_error and (key in self._live_results or key in self._storage_errors):
                 self._live_results = {k: v for k, v in self._live_results.items() if k != key}
                 self._storage_errors = {k: v for k, v in self._storage_errors.items() if k != key}
             transition: str | None = None

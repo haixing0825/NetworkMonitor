@@ -187,7 +187,11 @@ def save_config_snapshot(
         filename = f"{ts.strftime('%Y%m%d-%H%M%S')}_{suffix}.cfg"
         target_path = device_dir / filename
         suffix += 1
-    target_path.write_text(normalized, encoding="utf-8")
+    try:
+        target_path.write_text(normalized, encoding="utf-8")
+    except OSError:  # a full disk leaves a part of it, which must not pass for a backup
+        target_path.unlink(missing_ok=True)
+        raise
 
     changed_lines = 0
     if history:
