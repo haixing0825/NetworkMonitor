@@ -47,6 +47,8 @@ from app.web.servers import DualWebServerManager  # noqa: E402
 SHARES = (("ping", 0.4), ("tcp", 0.2), ("http", 0.2), ("snmp", 0.2))
 # The limits of the acceptance test, for the normal phase
 COMPLETION, DELAY_P95, OVERVIEW_P95 = 0.999, 5.0, 2.0
+DELAY_MAX = 60.0  # one interval: a scheduler that stood still does not show in the 95th percentile of days
+UP = 0.99  # the devices are on this computer; fewer, and some kind of check does not work here
 START = 55.0  # seconds; at the start all checks are due at once and nothing is cached. Counted apart.
 
 
@@ -121,6 +123,8 @@ class Measure:
         self.phase = "start"
         self.lost = 0
         self.checks: dict[str, list[float]] = {}  # phase -> delays
+        self.up: dict[str, int] = {}
+        self.memory: list[float] = []
         self.expected: dict[str, int] = {}
         self.overview: dict[str, list[float]] = {}
         self.failed_requests: dict[str, int] = {}
@@ -151,6 +155,7 @@ class Measure:
             result = run_checker(target)
             with self._lock:
                 self.checks.setdefault(phase, []).append(begin - planned)
+                self.up[phase] = self.up.get(phase, 0) + (result.get("status") == "up")
                 self._csv["checks"].writerow([_now(), phase, target["check_type"], round(begin - planned, 3), round(time.monotonic() - begin, 3), result.get("status")])
             return dict(result)
 
@@ -168,7 +173,10 @@ class Measure:
     def process(self, database: Path) -> None:
         wal = database.with_name(database.name + "-wal")
         with self._lock:
-            self._csv["process"].writerow([_now(), self.phase, _memory_mb(), threading.active_count(),
+            memory = _memory_mb()
+            if self.phase == "normal" and memory:
+                self.memory.append(memory)
+            self._csv["process"].writerow([_now(), self.phase, memory, threading.active_count(),
                                            round(wal.stat().st_size / 1024 ** 2, 1) if wal.exists() else 0, round(database.stat().st_size / 1024 ** 2)])
 
     def close(self) -> None:
@@ -190,6 +198,22 @@ def _memory_mb() -> float | None:
 
 def _p95(values: list[float]) -> float:
     return round(statistics.quantiles(values, n=100, method="inclusive")[94], 3) if len(values) > 1 else round(sum(values), 3)
+
+
+def judge(*, interrupted: bool, checks: int, normal: float, due: int, delays: list[float], up: int, overview: list[float],
+          failed_requests: int, heavy: list[dict[str, float]], lost: int, stored: int, done: int, sound: str,
+          errors: list[str]) -> dict[str, bool]:
+    """The normal phase decides. ``due``: what the scheduler handed out. What it should have handed
+    out follows from the time alone, in whole rounds, for the phase cuts one of them."""
+    expected = max(due, checks * int((normal - 5) // 60), 1)
+    return {
+        "finished": not interrupted,
+        "completion": len(delays) / expected >= COMPLETION, "up": up >= UP * max(1, len(delays)),
+        "delay": _p95(delays) <= DELAY_P95, "delay_max": max(delays, default=0.0) <= DELAY_MAX,
+        "overview": bool(overview) and _p95(overview) <= OVERVIEW_P95 and not failed_requests,
+        "heavy_work": any({"report", "backup", "cleanup"} <= took.keys() for took in heavy),
+        "nothing_lost": lost == 0 and stored == done, "database": sound == "ok", "no_errors": not errors,
+    }
 
 
 def main() -> int:
@@ -282,15 +306,18 @@ def soak(args: argparse.Namespace, root: Path, folder: Path, normal: float, faul
     core.monitor.start()
     for thread in threads:
         thread.start()
+    interrupted, since, lasted = False, 0.0, 0.0
     try:
         time.sleep(START)
-        measure.phase = "normal"
+        measure.phase, since = "normal", time.monotonic()
         time.sleep(normal)
-        measure.phase = "faults"
+        measure.phase, lasted = "faults", time.monotonic() - since
         devices.break_some()
         time.sleep(faults)
     except KeyboardInterrupt:
-        print("提前结束", flush=True)
+        interrupted = True
+        lasted = lasted or (time.monotonic() - since if since else 0.0)
+        print("提前结束，本次结果不算通过", flush=True)
     stop.set()
     for thread in threads:
         thread.join()
@@ -311,19 +338,18 @@ def soak(args: argparse.Namespace, root: Path, folder: Path, normal: float, faul
         "due": measure.expected.get(phase, 0), "done": len(measure.checks.get(phase, [])),
         "completion": round(len(measure.checks.get(phase, [])) / max(1, measure.expected.get(phase, 0)), 5),
         "delay_p95_s": _p95(measure.checks.get(phase, [])), "delay_max_s": round(max(measure.checks.get(phase, [0.0])), 3),
-        "overview_p95_s": _p95(measure.overview.get(phase, [])), "overview_failed": measure.failed_requests.get(phase, 0),
+        "up": measure.up.get(phase, 0), "overview_p95_s": _p95(measure.overview.get(phase, [])), "overview_failed": measure.failed_requests.get(phase, 0),
     } for phase in ("start", "normal", "faults")}
-    first = phases["normal"]
     done = sum(phase["done"] for phase in phases.values())
-    checks = {
-        "completion": first["completion"] >= COMPLETION, "delay": first["delay_p95_s"] <= DELAY_P95,
-        "overview": first["overview_p95_s"] <= OVERVIEW_P95 and not first["overview_failed"],
-        "nothing_lost": measure.lost == 0 and stored == done, "database": sound == "ok", "no_errors": not errors,
-    }
+    checks = judge(
+        interrupted=interrupted, checks=args.checks, normal=lasted, due=measure.expected.get("normal", 0), delays=measure.checks.get("normal", []),
+        up=measure.up.get("normal", 0), overview=measure.overview.get("normal", []), failed_requests=measure.failed_requests.get("normal", 0),
+        heavy=heavy, lost=measure.lost, stored=stored, done=done, sound=sound, errors=errors)
     return {
-        "begin": begin.isoformat(timespec="seconds"), "end": _now(), "normal_s": normal, "faults_s": faults, "checks": args.checks, "sessions": args.sessions,
+        "begin": begin.isoformat(timespec="seconds"), "end": _now(), "interrupted": interrupted, "normal_s": round(lasted), "normal_planned_s": normal, "faults_s": faults, "checks": args.checks, "sessions": args.sessions,
         "history_rows": rows, "machine": {"system": platform.platform(), "processors": os.cpu_count(), "python": platform.python_version(), "sqlite": sqlite3.sqlite_version},
-        "phases": phases, "stored": stored, "lost": measure.lost, "heavy_work_s": heavy, "errors": errors, "judged": checks, "passed": all(checks.values()),
+        "phases": phases, "stored": stored, "lost": measure.lost, "heavy_work_s": heavy,
+        "memory_mb": {"first": measure.memory[0], "last": measure.memory[-1], "most": max(measure.memory)} if measure.memory else None, "errors": errors, "judged": checks, "passed": all(checks.values()),
     }
 
 
