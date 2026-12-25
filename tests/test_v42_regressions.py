@@ -107,7 +107,6 @@ class ReproducedGapTests(unittest.TestCase):
         self.assertEqual(result["status"], "unknown")
         self.assertEqual(result["error_kind"], "tool_missing")
 
-    @unittest.expectedFailure  # fixed in batch 4
     def test_g5_cleanup_runs_in_short_batches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = MonitorDatabase(Path(tmp) / "data" / "monitor.db")

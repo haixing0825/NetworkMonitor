@@ -1,0 +1,189 @@
+"""Expired history goes in short batches, and checks go on meanwhile (V4.2 R5.1)."""
+from __future__ import annotations
+
+import logging
+import queue
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import closing
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from app.core.monitor import MonitorEngine
+from app.utils import history_cleanup
+from app.utils.database import MonitorDatabase
+
+SW = {"name": "SW1", "address": "10.0.0.1", "check_type": "ping", "interval": 60, "enabled": True}
+
+
+def ago(days: float) -> str:
+    return (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+
+
+class CleanupCase(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.db = MonitorDatabase(Path(folder.name) / "monitor.db")
+
+    def _sql(self, sql: str, *rows: tuple[Any, ...]) -> list[tuple[Any, ...]]:
+        with closing(sqlite3.connect(self.db.db_path)) as con, con:
+            if rows:
+                con.executemany(sql, rows)
+                return []
+            return con.execute(sql).fetchall()
+
+    def _history(self, *days: float) -> None:
+        self._sql("INSERT INTO check_history (target_name, target_addr, check_type, status, check_time) VALUES ('SW1', 'a', 'ping', 'up', ?)",
+                  *[(ago(day),) for day in days])
+
+    def _run(self, name: str, days: float, items: int) -> None:
+        self._sql("INSERT INTO inspection_runs (run_id, inspection_type, started_at, status, target_count) VALUES (?, 'website', ?, 'finished', ?)",
+                  (name, ago(days), items))
+        self._items(name, items)
+
+    def _items(self, run: str, count: int) -> None:
+        self._sql("INSERT INTO inspection_items (run_id, target_key, target_name, target_addr, check_type, status) VALUES (?, ?, 'n', 'a', 'http', 'up')",
+                  *[(run, f"k{n}") for n in range(count)])
+
+    def _count(self, table: str) -> int:
+        return int(self._sql(f"SELECT COUNT(*) FROM {table}")[0][0])
+
+
+class CleanupTests(CleanupCase):
+    def test_only_what_is_older_goes(self) -> None:
+        self._history(*[40] * 12_000, 30.01, 29.99, 1)
+        self._run("old", 40, 3)
+        self._run("new", 1, 2)
+        self.assertEqual(self.db.cleanup_history(30), 12_002)
+        self.assertEqual((self._count("check_history"), self._count("inspection_runs"), self._count("inspection_items")), (2, 1, 2))
+        status = self.db.cleanup_status()
+        self.assertEqual((status["complete"], status["removed"], status["error"]), (True, 12_002, ""))
+        self.assertEqual(status["cutoff"][:10], ago(30)[:10])
+
+    def test_stopped_and_continued(self) -> None:
+        self._history(*[40 + n / 10_000 for n in range(12_000)], 1)
+        looks = iter([False, True])
+        removed = self.db.cleanup_history(30, stop=lambda: next(looks, True))
+        self.assertTrue(0 < removed <= 5_000)
+        self.assertEqual(self.db.cleanup_status()["complete"], False)
+        # the oldest went first: what is left has no hole
+        left = self._sql("SELECT check_time FROM check_history ORDER BY check_time")
+        self.assertEqual((len(left), left[0][0] > ago(41.2)), (12_001 - removed, True))
+        self.assertEqual(self.db.cleanup_history(30), 12_000 - removed)
+        self.assertEqual(self._count("check_history"), 1)
+
+    def test_a_run_and_its_items_go_together(self) -> None:
+        for n in range(6):
+            self._run(f"r{n}", 40 + n, 2_000)
+        self._run("new", 1, 2)
+        self._items("gone", 7)  # left behind by an older version
+        broken: list[Any] = []
+        real = history_cleanup.pause
+
+        def between(seconds: float) -> None:
+            broken.extend(self._sql("SELECT run_id FROM inspection_runs r WHERE target_count <> (SELECT COUNT(*) FROM inspection_items i WHERE i.run_id = r.run_id)"))
+            broken.extend(self._sql("SELECT run_id FROM inspection_items WHERE run_id <> 'gone' AND run_id NOT IN (SELECT run_id FROM inspection_runs)"))
+            real(0)
+        with mock.patch.object(history_cleanup, "pause", side_effect=between) as pause:
+            self.db.cleanup_history(30)
+        self.assertGreater(pause.call_count, 2)
+        self.assertEqual((broken, self._count("inspection_runs"), self._count("inspection_items")), ([], 1, 2))
+
+    def test_checks_go_on_meanwhile(self) -> None:
+        self._sql("""INSERT INTO check_history (target_name, target_addr, check_type, status, check_time)
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000)
+            SELECT 'SW' || (i % 300), 'a', 'ping', 'up', '2020-01-01T00:00:00' FROM n""")
+        done, waits = threading.Event(), []
+
+        def write() -> None:
+            while not done.is_set():
+                begin = time.monotonic()
+                self.db.save_result(SW, {"status": "up", "latency": 1.0, "check_time": ago(0)})
+                waits.append(time.monotonic() - begin)
+                time.sleep(0.05)
+        threads = [threading.Thread(target=write) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        removed = self.db.cleanup_history(30)
+        done.set()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((removed, self._count("check_history")), (60_000, len(waits)))
+        self.assertLess(max(waits), 2.5)  # half of what makes a result get lost
+
+    def test_batches_get_smaller_on_a_slow_disk(self) -> None:
+        sizes = []
+        size = history_cleanup.BATCH_ROWS
+        for seconds in (1.0, 1.0, 0.12, 0.01, 0.01, 0.01):
+            size = history_cleanup.next_batch_size(size, seconds)
+            sizes.append(size)
+        self.assertEqual(sizes, [2_500, 1_250, 1_250, 2_500, 5_000, 5_000])
+        self.assertEqual(history_cleanup.next_batch_size(300, 9.0), history_cleanup.BATCH_MIN)
+
+    def test_two_at_once(self) -> None:
+        self._history(40)
+        inner: list[int] = []
+        with mock.patch.object(history_cleanup, "pause", side_effect=lambda _s: inner.append(self.db.cleanup_history(30))):
+            self.assertEqual(self.db.cleanup_history(30), 1)
+        self.assertEqual(set(inner), {0})
+
+    def test_failure_is_on_record(self) -> None:
+        self._history(40)
+        self._sql("CREATE TRIGGER no BEFORE DELETE ON check_history BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END")
+        with self.assertRaises(sqlite3.Error):
+            self.db.cleanup_history(30)
+        status = self.db.cleanup_status()
+        self.assertEqual((status["complete"], status["error"]), (False, "disk I/O error"))
+        self._sql("DROP TRIGGER no")
+        self.assertEqual(self.db.cleanup_history(30), 1)
+
+
+class _Alert:
+    settings = {"history_retention_days": 30}
+
+
+class EngineTests(CleanupCase):
+    def _engine(self, **more: Any) -> MonitorEngine:
+        engine = MonitorEngine([], self.db, _Alert(), queue.Queue(), logging.getLogger("test"), **more)  # type: ignore[arg-type]
+        self.addCleanup(engine.shutdown)
+        return engine
+
+    def test_at_the_start_without_waiting_for_it(self) -> None:
+        entered, leave = threading.Event(), threading.Event()
+
+        def slow(_days: int, *, stop: Any) -> int:
+            entered.set()
+            while not stop() and not leave.wait(0.01):
+                pass
+            return 0
+        with mock.patch.object(self.db, "cleanup_history", side_effect=slow):
+            engine = self._engine(clean_at_start=True)
+            engine.start()
+            self.assertTrue(entered.wait(5))
+            beats = engine.heartbeats
+            time.sleep(0.8)
+            self.assertGreater(engine.heartbeats, beats)
+            began = time.monotonic()
+            engine.shutdown()
+            thread = engine._cleanup_thread
+            assert thread is not None
+            thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertLess(time.monotonic() - began, 3)
+
+    def test_again_soon_after_a_failure(self) -> None:
+        engine = self._engine()
+        with mock.patch.object(self.db, "cleanup_history", side_effect=sqlite3.OperationalError("database or disk is full")), \
+                self.assertLogs("test", "ERROR"):
+            engine._run_cleanup()
+        self.assertLess(engine._next_cleanup - time.monotonic(), 3601)
+
+
+if __name__ == "__main__":
+    unittest.main()

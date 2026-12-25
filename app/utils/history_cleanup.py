@@ -1,0 +1,108 @@
+"""Expired history is deleted in short transactions, with room for the checks between them (V4.2 R5.1).
+
+One transaction for everything keeps every check from storing its result until it is over, and a
+result that waits for longer than the busy timeout is lost. Here each batch is complete in itself:
+the oldest rows go first, an inspection goes together with its items, and whenever this is cut short
+the next run simply goes on with what is left.
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+BATCH_ROWS = 5_000
+BATCH_MIN = 250
+SLOW_SECONDS, FAST_SECONDS = 0.2, 0.05  # a batch that took longer is followed by a smaller one
+PAUSE_SECONDS = 0.01
+
+
+def next_batch_size(size: int, seconds: float) -> int:
+    if seconds > SLOW_SECONDS:
+        return max(BATCH_MIN, size // 2)
+    return min(BATCH_ROWS, size * 2) if seconds < FAST_SECONDS else size
+
+
+def pause(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+@dataclass(frozen=True)
+class Limits:
+    local: str  # like ``check_time``
+    utc: str
+
+    @classmethod
+    def of(cls, retention_days: int) -> Limits:
+        back = timedelta(days=retention_days)
+        return cls((datetime.now() - back).isoformat(timespec="seconds"),
+                   (datetime.now(timezone.utc) - back).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+
+class Cleanup:
+    """One run. ``removed`` counts results and inspections."""
+
+    def __init__(self, connection: sqlite3.Connection, limits: Limits, stop: Callable[[], bool]) -> None:
+        self._connection, self._limits, self._stop = connection, limits, stop
+        # A power cut may bring back the last batches, no more than that. Waiting for the disk after
+        # each would take several times as long as deleting.
+        connection.execute("PRAGMA synchronous = NORMAL")
+        self._size = BATCH_ROWS
+        self.removed = 0
+
+    def run(self) -> bool:
+        """False if it was stopped before the end."""
+        local, utc = (self._limits.local,), (self._limits.utc,)
+        return (self._rows("check_history", "id", "check_time < ? ORDER BY check_time", local, count=True)
+                and self._inspections()
+                and self._rows("inspection_items", "rowid", "run_id NOT IN (SELECT run_id FROM inspection_runs)", ())
+                and self._rows("maintenance_spans", "rowid", "end_utc < ? AND running = 0", utc)
+                and self._rows("notification_log", "id", "sent_at < ?", local))
+
+    def _rows(self, table: str, key: str, where: str, params: tuple[str, ...], *, count: bool = False) -> bool:
+        while not self._stop():
+            size = self._size
+            gone = self._batch(lambda size=size: self._connection.execute(  # type: ignore[misc]
+                f"DELETE FROM {table} WHERE {key} IN (SELECT {key} FROM {table} WHERE {where} LIMIT ?)", (*params, size)).rowcount)
+            self.removed += gone if count else 0
+            if gone < size:
+                return True
+        return False
+
+    def _inspections(self) -> bool:
+        while not self._stop():
+            runs = self._connection.execute(
+                """SELECT run_id, (SELECT COUNT(*) FROM inspection_items i WHERE i.run_id = r.run_id)
+                FROM inspection_runs r WHERE started_at < ? ORDER BY started_at LIMIT 500""", (self._limits.local,)).fetchall()
+            if not runs:
+                return True
+            batch: list[tuple[str]] = []
+            rows = 0
+            for run, items in runs:
+                batch.append((run,))
+                rows += 1 + items
+                if rows >= self._size:
+                    break
+            self._batch(lambda batch=batch: self._inspection_batch(batch))  # type: ignore[misc]
+            self.removed += len(batch)
+        return False
+
+    def _inspection_batch(self, runs: list[tuple[str]]) -> int:
+        self._connection.executemany("DELETE FROM inspection_items WHERE run_id = ?", runs)
+        self._connection.executemany("DELETE FROM inspection_runs WHERE run_id = ?", runs)
+        return len(runs)
+
+    def _batch(self, delete: Callable[[], int]) -> int:
+        self._connection.execute("BEGIN IMMEDIATE")
+        begin = time.monotonic()  # waiting for others is not the disk's fault
+        with self._connection:
+            gone = delete()
+            seconds = time.monotonic() - begin  # without the commit: its time has little to do with the size
+        self._size = next_batch_size(self._size, seconds)
+        if gone:
+            # Whoever waits for the database looks again at intervals. If it were nearly always
+            # taken they could miss every gap, so it is free for as long as it was taken.
+            pause(max(PAUSE_SECONDS, seconds))
+        return gone

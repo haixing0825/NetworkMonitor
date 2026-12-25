@@ -26,6 +26,7 @@ CHECKERS: dict[str, Callable[[str], dict[str, object]]] = {
 }
 
 CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
+CLEANUP_RETRY_SECONDS = 60 * 60
 INSPECTION_RUN_KEY = "_inspection_run_id"
 TICKET_KEY = "_result_ticket"
 REPORT_CHECK_INTERVAL_SECONDS = 30
@@ -100,8 +101,12 @@ class MonitorEngine:
         logger: logging.Logger,
         config_backup_callback: Any | None = None,
         maintenance: MaintenanceKeeper | None = None,
+        clean_at_start: bool = False,
     ) -> None:
         self.targets = targets
+        self._clean_at_start = clean_at_start
+        self._cleanup_thread: threading.Thread | None = None
+        self._closing = threading.Event()
         self.database = database
         self.alert_engine = alert_engine
         gate = getattr(alert_engine, "gate", None)
@@ -200,7 +205,7 @@ class MonitorEngine:
             self._next_platform_tick = 0.0
             # main.py already ran a cleanup pass at process startup; the next
             # one is due a full interval from now, not immediately again.
-            self._next_cleanup = time.monotonic() + CLEANUP_INTERVAL_SECONDS
+            self._next_cleanup = 0.0 if self._clean_at_start else time.monotonic() + CLEANUP_INTERVAL_SECONDS
             self._init_daily_report_state()
             stop_event = self._stop_event
             self._wake_event.set()
@@ -223,6 +228,7 @@ class MonitorEngine:
 
     def shutdown(self) -> None:
         """Stop scheduling and cancel queued checks during application exit."""
+        self._closing.set()
         self.stop()
         self._call_alert_engine("stop_platform_events")
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -501,7 +507,9 @@ class MonitorEngine:
 
             if now >= self._next_cleanup:
                 self._next_cleanup = now + CLEANUP_INTERVAL_SECONDS
-                self._executor.submit(self._run_cleanup)
+                # Not in the pool: it can take minutes, and the checks need their workers.
+                self._cleanup_thread = threading.Thread(target=self._run_cleanup, name="history-cleanup", daemon=True)
+                self._cleanup_thread.start()
             if now >= self._next_report_check:
                 self._next_report_check = now + REPORT_CHECK_INTERVAL_SECONDS
                 self._check_daily_report_due()
@@ -553,14 +561,19 @@ class MonitorEngine:
             self._platform_tick_running.release()
 
     def _run_cleanup(self) -> None:
-        """Run the daily history retention sweep off the scheduler thread."""
+        """Run the daily history retention sweep off the scheduler thread; one that is cut short
+        by the end of the program goes on with the next start."""
         try:
             retention_days = int(self.alert_engine.settings.get("history_retention_days", 30))
-            removed = self.database.cleanup_history(retention_days)
+            if isinstance(self.database, MonitorDatabase):
+                removed = self.database.cleanup_history(retention_days, stop=self._closing.is_set)
+            else:
+                removed = self.database.cleanup_history(retention_days)
             if removed:
                 self.logger.info("周期清理已删除 %d 条过期检测历史", removed)
         except Exception:
-            self.logger.exception("周期性历史清理失败")
+            self._next_cleanup = time.monotonic() + CLEANUP_RETRY_SECONDS
+            self.logger.exception("周期性历史清理失败，稍后重试")
 
     @staticmethod
     def _restore_daily_job_state(

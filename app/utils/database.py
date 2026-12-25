@@ -15,8 +15,10 @@ from app.core.availability import CYCLES_PER_RESULT, Shares, local_spans, measur
 from app.core.identity import Alias, Known, Plan, Triple, ranges_by_key
 from app.core.result_kinds import KIND_LABELS, ensure_kind
 from app.utils import identity_store
+from app.utils.history_cleanup import Cleanup, Limits
 from app.version import APP_VERSION
 
+_CLEANUP_STATUS = "history_cleanup"
 SCHEMA_VERSION = 4
 
 
@@ -256,6 +258,8 @@ class MonitorDatabase:
         self._known_aliases: dict[str, list[Alias]] | None = None
         self._identity_changes = 0
         self._identity_lock = threading.Lock()
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_status: dict[str, Any] | None = None
         self._hourly_cache_lock = threading.Lock()
         self._hourly_cache_targets: frozenset[tuple[Any, ...]] | None = None
         self._hourly_cache_max_id = 0
@@ -1257,30 +1261,48 @@ class MonitorDatabase:
         finally:
             connection.close()
 
-    def cleanup_history(self, retention_days: int = 30) -> int:
-        cutoff = (datetime.now() - timedelta(days=retention_days)).isoformat(timespec="seconds")
-        connection = self._connect()
+    def cleanup_history(self, retention_days: int = 30, *, stop: Callable[[], bool] = lambda: False) -> int:
+        """Delete what is older, in short transactions; returns how many results and inspections.
+
+        It ends early once ``stop`` says so, and the next call goes on. While one call is at work
+        another does nothing.
+        """
+        if not self._cleanup_lock.acquire(blocking=False):
+            return 0
         try:
-            cursor = connection.execute("DELETE FROM check_history WHERE check_time < ?", (cutoff,))
-            old_run_ids = [
-                str(row[0]) for row in connection.execute(
-                    "SELECT run_id FROM inspection_runs WHERE started_at < ?", (cutoff,)
-                ).fetchall()
-            ]
-            removed_runs = 0
-            if old_run_ids:
-                placeholders = ", ".join("?" for _ in old_run_ids)
-                connection.execute(f"DELETE FROM inspection_items WHERE run_id IN ({placeholders})", old_run_ids)
-                removed_runs = connection.execute(
-                    f"DELETE FROM inspection_runs WHERE run_id IN ({placeholders})", old_run_ids
-                ).rowcount
-            cutoff_utc = (datetime.now(timezone.utc) - timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            connection.execute("DELETE FROM maintenance_spans WHERE end_utc < ? AND running = 0", (cutoff_utc,))
-            connection.execute("DELETE FROM notification_log WHERE sent_at < ?", (cutoff,))
-            connection.commit()
-            return cursor.rowcount + removed_runs
+            limits = Limits.of(retention_days)
+            status = {"started": self._timestamp(), "finished": "", "cutoff": limits.local, "removed": 0, "complete": False, "error": ""}
+            self._save_cleanup_status(status)
+            connection = self._connect()
+            cleanup = Cleanup(connection, limits, stop)
+            try:
+                status["complete"] = cleanup.run()
+            except sqlite3.Error as error:
+                status["error"] = str(error)
+                raise
+            finally:
+                connection.close()
+                self._save_cleanup_status({**status, "finished": self._timestamp(), "removed": cleanup.removed})
+            return cleanup.removed
         finally:
-            connection.close()
+            self._cleanup_lock.release()
+
+    def _save_cleanup_status(self, status: dict[str, Any]) -> None:
+        self._cleanup_status = status
+        try:
+            self.save_app_state(_CLEANUP_STATUS, json.dumps(status, ensure_ascii=False))
+        except sqlite3.Error:  # it is only for display
+            pass
+
+    def cleanup_status(self) -> dict[str, Any] | None:
+        """How the last cleanup went, or how far the present one is: ``finished`` is empty until then."""
+        if self._cleanup_status is None:
+            try:
+                stored = json.loads(self.load_app_state().get(_CLEANUP_STATUS, "null"))
+            except ValueError:
+                stored = None
+            self._cleanup_status = stored if isinstance(stored, dict) else None
+        return self._cleanup_status
 
     def export_rows(self) -> list[tuple[Any, ...]]:
         connection = self._connect()
