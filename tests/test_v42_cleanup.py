@@ -1,9 +1,13 @@
 """Expired history goes in short batches, and checks go on meanwhile (V4.2 R5.1)."""
 from __future__ import annotations
 
+import json
 import logging
+import os
 import queue
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -117,6 +121,22 @@ class CleanupTests(CleanupCase):
         self.assertEqual((removed, self._count("check_history")), (60_000, len(waits)))
         self.assertLess(max(waits), 2.5)  # half of what makes a result get lost
 
+    def test_the_wal_starts_anew(self) -> None:
+        """Else it holds all batches at the end, and whoever writes next has to clear it away."""
+        self._history(*[40] * 60_000)
+        self.db.hold_open()
+        self.addCleanup(self.db.release)
+        wal, sizes = self.db.db_path.with_name("monitor.db-wal"), []
+        real = history_cleanup.pause
+
+        def between(_seconds: float) -> None:
+            sizes.append(wal.stat().st_size)
+            real(0)
+        with mock.patch.object(history_cleanup, "pause", side_effect=between):
+            self.db.cleanup_history(30)
+        self.assertGreaterEqual(len(sizes), 12)
+        self.assertLess(sizes[-1], 2 * sizes[0])
+
     def test_batches_get_smaller_on_a_slow_disk(self) -> None:
         sizes = []
         size = history_cleanup.BATCH_ROWS
@@ -142,6 +162,21 @@ class CleanupTests(CleanupCase):
         self.assertEqual((status["complete"], status["error"]), (False, "disk I/O error"))
         self._sql("DROP TRIGGER no")
         self.assertEqual(self.db.cleanup_history(30), 1)
+
+
+class BenchTests(unittest.TestCase):
+    def test_small_run(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as out:
+            done = subprocess.run(
+                [sys.executable, "-B", str(root / "scripts" / "bench_storage.py"), "--checks", "20", "--days", "0.05", "--expired-days", "0.05",
+                 "--rate", "20", "--seconds", "1", "--only", "batches", "--only", "mixed", "--out", out],
+                capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=100, check=False)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            (folder,) = Path(out).iterdir()
+            self.assertEqual(sorted(path.name for path in folder.iterdir()), ["summary.json", "summary.md", "writes-batches.csv", "writes-mixed.csv"])
+            results = json.loads((folder / "summary.json").read_text(encoding="utf-8"))["results"]
+            self.assertEqual([(r["lost"], r["expired_left"], r["writes"] > 20) for r in results], [(0, 0, True)] * 2)
 
 
 class _Alert:

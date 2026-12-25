@@ -10,8 +10,10 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 BATCH_ROWS = 5_000
 BATCH_MIN = 250
@@ -44,11 +46,15 @@ class Limits:
 class Cleanup:
     """One run. ``removed`` counts results and inspections."""
 
-    def __init__(self, connection: sqlite3.Connection, limits: Limits, stop: Callable[[], bool]) -> None:
-        self._connection, self._limits, self._stop = connection, limits, stop
+    def __init__(self, connection: sqlite3.Connection, limits: Limits, stop: Callable[[], bool],
+                 turn: AbstractContextManager[Any]) -> None:
+        """``turn``: held for each transaction; whoever else writes waits for it and not for SQLite,
+        which only looks again at intervals and lets some wait for very long."""
+        self._connection, self._limits, self._stop, self._turn = connection, limits, stop, turn
         # A power cut may bring back the last batches, no more than that. Waiting for the disk after
         # each would take several times as long as deleting.
         connection.execute("PRAGMA synchronous = NORMAL")
+        connection.execute("PRAGMA wal_autocheckpoint = 0")  # ``_batch`` does it
         self._size = BATCH_ROWS
         self.removed = 0
 
@@ -95,12 +101,19 @@ class Cleanup:
         return len(runs)
 
     def _batch(self, delete: Callable[[], int]) -> int:
-        self._connection.execute("BEGIN IMMEDIATE")
-        begin = time.monotonic()  # waiting for others is not the disk's fault
-        with self._connection:
-            gone = delete()
-            seconds = time.monotonic() - begin  # without the commit: its time has little to do with the size
+        # Bring everything from the WAL into the database here, where nobody waits. Otherwise the
+        # next check that stores its result would have to do it for all batches so far. Once more
+        # right before the batch: the WAL starts anew only if nothing at all is left to bring over,
+        # and else it grows and every commit gets slower.
+        self._connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+        with self._turn:
+            self._connection.execute("BEGIN IMMEDIATE")
+            begin = time.monotonic()  # waiting for others is not the disk's fault
+            with self._connection:
+                gone = delete()
+                seconds = time.monotonic() - begin  # without the commit: its time has little to do with the size
         self._size = next_batch_size(self._size, seconds)
+        self._connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
         if gone:
             # Whoever waits for the database looks again at intervals. If it were nearly always
             # taken they could miss every gap, so it is free for as long as it was taken.

@@ -242,6 +242,19 @@ def apply_schema(connection: sqlite3.Connection) -> None:
     connection.commit()
 
 
+class _Turn:
+    def __init__(self, lock: threading.Lock) -> None:
+        self._lock, self._held = lock, False
+
+    def __enter__(self) -> None:
+        self._held = self._lock.acquire(timeout=5.0)
+
+    def __exit__(self, *_error: object) -> None:
+        if self._held:
+            self._held = False
+            self._lock.release()
+
+
 class MonitorDatabase:
     """Small repository around the application's SQLite history database.
 
@@ -260,6 +273,7 @@ class MonitorDatabase:
         self._identity_changes = 0
         self._identity_lock = threading.Lock()
         self._held: sqlite3.Connection | None = None
+        self._turn = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._cleanup_status: dict[str, Any] | None = None
         self._hourly_cache_lock = threading.Lock()
@@ -272,7 +286,14 @@ class MonitorDatabase:
         connection = sqlite3.connect(self.db_path, timeout=5.0)
         connection.execute("PRAGMA busy_timeout = 5000")
         connection.execute(f"PRAGMA journal_size_limit = {WAL_KEEP_BYTES}")
+        if self._cleanup_lock.locked():  # the cleanup looks after the WAL; this is only in case it cannot
+            connection.execute("PRAGMA wal_autocheckpoint = 20000")
         return connection
+
+    def _write_turn(self) -> _Turn:
+        """For the frequent writers of this program: one after the other, and without losing time
+        between them. Only a help; SQLite's own lock is what counts."""
+        return _Turn(self._turn)
 
     def hold_open(self) -> None:
         """Keep one idle connection, so that SQLite leaves its -wal and -shm files in place: on a full
@@ -743,6 +764,8 @@ class MonitorDatabase:
             metrics["tls_days_left"] = result["tls_days_left"]
         metrics_json = json.dumps(metrics, ensure_ascii=False, separators=(",", ":")) if metrics else ""
         connection = self._connect()
+        turn = self._write_turn()
+        turn.__enter__()
         try:
             connection.execute("BEGIN IMMEDIATE")
             if is_current is not None and not is_current():
@@ -762,6 +785,7 @@ class MonitorDatabase:
             connection.commit()
             return True
         finally:
+            turn.__exit__()
             connection.close()
 
     def create_inspection_run(
@@ -1289,7 +1313,7 @@ class MonitorDatabase:
             status = {"started": self._timestamp(), "finished": "", "cutoff": limits.local, "removed": 0, "complete": False, "error": ""}
             self._save_cleanup_status(status)
             connection = self._connect()
-            cleanup = Cleanup(connection, limits, stop)
+            cleanup = Cleanup(connection, limits, stop, self._write_turn())
             try:
                 status["complete"] = cleanup.run()
             except sqlite3.Error as error:
