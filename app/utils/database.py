@@ -1312,17 +1312,20 @@ class MonitorDatabase:
             limits = Limits.of(retention_days)
             status = {"started": self._timestamp(), "finished": "", "cutoff": limits.local, "removed": 0, "complete": False, "error": ""}
             self._save_cleanup_status(status)
-            connection = self._connect()
-            cleanup = Cleanup(connection, limits, stop, self._write_turn())
+            removed = 0
             try:
-                status["complete"] = cleanup.run()
-            except sqlite3.Error as error:
-                status["error"] = str(error)
+                with closing(self._connect()) as connection:
+                    cleanup = Cleanup(connection, limits, stop, self._write_turn())
+                    try:
+                        status["complete"] = cleanup.run()
+                    finally:
+                        removed = cleanup.removed
+            except Exception as error:
+                status["error"] = str(error) or type(error).__name__
                 raise
             finally:
-                connection.close()
-                self._save_cleanup_status({**status, "finished": self._timestamp(), "removed": cleanup.removed})
-            return cleanup.removed
+                self._save_cleanup_status({**status, "finished": self._timestamp(), "removed": removed})
+            return removed
         finally:
             self._cleanup_lock.release()
 
@@ -1334,7 +1337,7 @@ class MonitorDatabase:
             pass
 
     def cleanup_status(self) -> dict[str, Any] | None:
-        """How the last cleanup went, or how far the present one is: ``finished`` is empty until then."""
+        """How the last cleanup went. While one is at work ``finished`` is empty, and ``removed`` still 0."""
         if self._cleanup_status is None:
             try:
                 stored = json.loads(self.load_app_state().get(_CLEANUP_STATUS, "null"))
@@ -1342,6 +1345,12 @@ class MonitorDatabase:
                 stored = None
             self._cleanup_status = stored if isinstance(stored, dict) else None
         return self._cleanup_status
+
+    def used_bytes(self) -> int:
+        """What the rows and indexes take; the file does not get smaller when rows are deleted."""
+        with closing(self._connect()) as connection:
+            pages, free, size = (connection.execute(f"PRAGMA {name}").fetchone()[0] for name in ("page_count", "freelist_count", "page_size"))
+        return int((pages - free) * size)
 
     def export_rows(self) -> list[tuple[Any, ...]]:
         connection = self._connect()

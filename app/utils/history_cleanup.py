@@ -20,6 +20,19 @@ BATCH_MIN = 250
 SLOW_SECONDS, FAST_SECONDS = 0.2, 0.05  # a batch that took longer is followed by a smaller one
 PAUSE_SECONDS = 0.01
 
+# What deleting will need, read before the turn: the rows themselves and their place in every index.
+# On a hard disk a page that is not in memory takes some 10 ms, and the results of 300 targets are in
+# as many places of an index. Read during the batch, that is longer than a check waits for its turn.
+_HISTORY_AHEAD = """SELECT COUNT(*) FROM (
+        SELECT id, target_name AS n, target_addr AS a, check_type AS c, check_time AS t, latency
+        FROM check_history WHERE check_time < ? ORDER BY check_time LIMIT ?) x
+    WHERE EXISTS (SELECT 1 FROM check_history INDEXED BY idx_history_target_time
+            WHERE target_name = x.n AND target_addr = x.a AND check_type = x.c AND check_time = x.t)
+        AND EXISTS (SELECT 1 FROM check_history INDEXED BY idx_history_target_latest
+            WHERE target_name = x.n AND target_addr = x.a AND check_type = x.c AND id = x.id)"""
+_ITEMS_AHEAD = """SELECT TOTAL(latency), (SELECT COUNT(target_key) FROM inspection_items WHERE run_id = r.run_id AND target_key > '')
+    FROM inspection_items r INDEXED BY idx_inspection_items_status WHERE run_id = ?"""
+
 
 def next_batch_size(size: int, seconds: float) -> int:
     if seconds > SLOW_SECONDS:
@@ -68,8 +81,11 @@ class Cleanup:
                 and self._rows("notification_log", "id", "sent_at < ?", local))
 
     def _rows(self, table: str, key: str, where: str, params: tuple[str, ...], *, count: bool = False) -> bool:
+        ahead = _HISTORY_AHEAD if count else f"SELECT COUNT(*) FROM (SELECT {key} FROM {table} WHERE {where} LIMIT ?)"
         while not self._stop():
             size = self._size
+            if not self._connection.execute(ahead, (*params, size)).fetchone()[0]:
+                return True
             gone = self._batch(lambda size=size: self._connection.execute(  # type: ignore[misc]
                 f"DELETE FROM {table} WHERE {key} IN (SELECT {key} FROM {table} WHERE {where} LIMIT ?)", (*params, size)).rowcount)
             self.removed += gone if count else 0
@@ -89,6 +105,7 @@ class Cleanup:
             for run, items in runs:
                 batch.append((run,))
                 rows += 1 + items
+                self._connection.execute(_ITEMS_AHEAD, (run,)).fetchall()
                 if rows >= self._size:
                     break
             self._batch(lambda batch=batch: self._inspection_batch(batch))  # type: ignore[misc]

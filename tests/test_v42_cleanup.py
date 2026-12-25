@@ -121,6 +121,61 @@ class CleanupTests(CleanupCase):
         self.assertEqual((removed, self._count("check_history")), (60_000, len(waits)))
         self.assertLess(max(waits), 2.5)  # half of what makes a result get lost
 
+    def test_what_a_batch_needs_is_read_before_its_turn(self) -> None:
+        """On a hard disk each page takes some 10 ms, and a batch needs one per target in every index:
+        read during the batch, that is longer than a check may wait for storing its result."""
+        self._history(40)
+        self._run("r", 40, 1)
+        self._sql("DELETE FROM notification_log")
+        held, before = [False], []
+
+        class Turn:
+            def __enter__(self) -> None:
+                held[0] = True
+
+            def __exit__(self, *_error: object) -> None:
+                held[0] = False
+        with closing(sqlite3.connect(self.db.db_path)) as con:
+            con.set_trace_callback(lambda sql: before.append(sql) if not held[0] and sql.lstrip().startswith("SELECT") else None)
+            history_cleanup.Cleanup(con, history_cleanup.Limits.of(30), lambda: False, Turn()).run()
+            con.set_trace_callback(None)
+            plans = [row[3] for sql in before for row in con.execute("EXPLAIN QUERY PLAN " + sql)]
+            for table in ("check_history", "inspection_items"):
+                for (_n, index, *_rest) in con.execute(f"PRAGMA index_list({table})").fetchall():
+                    self.assertTrue(any(index in plan.split() for plan in plans), f"{index} not in {plans}")
+            for index in ("idx_history_time", "idx_inspection_items_status"):  # the rows as well
+                self.assertTrue(any(f"USING INDEX {index}" in plan for plan in plans), index)
+
+    def test_no_turn_without_anything_to_delete(self) -> None:
+        """Looking for items without an inspection reads all of them."""
+        self._history(1)
+        self._run("r", 1, 5)
+        turn = mock.MagicMock()
+        with closing(sqlite3.connect(self.db.db_path)) as con:
+            self.assertTrue(history_cleanup.Cleanup(con, history_cleanup.Limits.of(30), lambda: False, turn).run())
+        turn.__enter__.assert_not_called()
+
+    def test_each_batch_has_its_turn_and_a_pause_as_long(self) -> None:
+        self._history(*[40] * 6_000)
+        pauses, taken = [], []
+        real = self.db._turn.locked
+
+        def slow(*_args: object) -> int:
+            taken.append(real())
+            time.sleep(0.05)
+            return 1
+        connect = self.db._connect
+
+        def connected() -> sqlite3.Connection:
+            con = connect()
+            con.create_function("slow", 0, slow)
+            return con
+        self._sql("CREATE TRIGGER slow AFTER DELETE ON check_history WHEN old.id % 3000 = 0 BEGIN SELECT slow(); END")
+        with mock.patch.object(self.db, "_connect", connected), mock.patch.object(history_cleanup, "pause", side_effect=pauses.append):
+            self.assertEqual(self.db.cleanup_history(30), 6_000)
+        self.assertEqual(set(taken), {True})
+        self.assertGreaterEqual(sum(pauses), 0.1)
+
     def test_the_wal_starts_anew(self) -> None:
         """Else it holds all batches at the end, and whoever writes next has to clear it away."""
         self._history(*[40] * 60_000)
@@ -162,6 +217,13 @@ class CleanupTests(CleanupCase):
         self.assertEqual((status["complete"], status["error"]), (False, "disk I/O error"))
         self._sql("DROP TRIGGER no")
         self.assertEqual(self.db.cleanup_history(30), 1)
+
+    def test_failure_to_begin_is_on_record(self) -> None:
+        with mock.patch.object(history_cleanup.Cleanup, "__init__", side_effect=sqlite3.OperationalError("unable to open")), \
+                self.assertRaises(sqlite3.Error):
+            self.db.cleanup_history(30)
+        status = self.db.cleanup_status()
+        self.assertEqual((bool(status["finished"]), status["error"]), (True, "unable to open"))
 
 
 class BenchTests(unittest.TestCase):
