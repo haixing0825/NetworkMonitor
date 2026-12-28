@@ -16,7 +16,7 @@ from typing import Annotated, Any, Optional
 from fastapi import APIRouter, Body, HTTPException, Query
 
 from app.core import snmp_check
-from app.core.maintenance import Window
+from app.core.maintenance import Window, read_iso
 from app.core.assets import validate_warranty_date, warranty_days_left
 from app.core.identity import LEDGER_FIELDS, new_id, triple_of, without_ids
 from app.core.import_conflicts import (
@@ -241,7 +241,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         until: datetime | None
         if "until_iso" in body:
             try:
-                until = datetime.fromisoformat(str(body["until_iso"])).astimezone(timezone.utc)
+                until = read_iso(str(body["until_iso"])).astimezone(timezone.utc)
             except (ValueError, OverflowError, OSError):  # OSError: Windows, far years
                 raise HTTPException(status_code=400, detail="静默截止时间格式无效。") from None
             if until <= now:

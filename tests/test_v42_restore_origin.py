@@ -282,9 +282,16 @@ class ChangedAfterACutRestoreTests(_Origin):
                     self.assertEqual(self._restore()[0], 0)
                     self.assertEqual(self._db_state()[1:], (3, 20))
 
+    def test_a_full_disk_is_not_a_database_in_use_without_error_codes(self) -> None:
+        """Python 3.10 has no sqlite_errorcode."""
+        for text, in_use in (("database or disk is full", False), ("database disk image is malformed", False),
+                             ("database is locked", True), ("数据库正被其他程序占用，无法完成检查点", True)):
+            self.assertEqual(upgrade_guard._in_use(sqlite3.OperationalError(text)), in_use, text)
+        self.assertTrue(upgrade_guard._in_use(ValueError("原库的 -wal 文件在检查点后仍有内容")))
+
     def test_rows_that_cannot_be_folded_in_are_kept_aside(self) -> None:
         full = sqlite3.OperationalError("database or disk is full")
-        full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        full.sqlite_errorcode = 13  # SQLITE_FULL: sqlite3 has the name from Python 3.11
         self._upgrade()
         self._leave_a_wal()
         with mock.patch("app.utils.upgrade_guard._checkpoint_source", side_effect=full):
@@ -297,7 +304,7 @@ class ChangedAfterACutRestoreTests(_Origin):
 
     def test_a_cut_while_setting_aside_keeps_the_parts_together(self) -> None:
         full = sqlite3.OperationalError("database or disk is full")
-        full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        full.sqlite_errorcode = 13  # SQLITE_FULL: sqlite3 has the name from Python 3.11
         real = os.replace
         self._upgrade()
         self._leave_a_wal()
