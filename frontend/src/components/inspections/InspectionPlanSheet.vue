@@ -213,7 +213,7 @@ function goSettings(): void {
         <legend>基本与采集时点</legend>
         <label class="field">
           <span>计划名称</span>
-          <input v-model.trim="draft.name" required maxlength="80" placeholder="例如：办公区早班巡检" data-test="plan-name" />
+          <input v-model.trim="draft.name" required maxlength="60" placeholder="例如：办公区早班巡检" data-test="plan-name" />
         </label>
         <div class="field">
           <span>采集时点（主机本地时区）</span>
