@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from app.utils import db_migration
-from app.utils.database import MonitorDatabase
+from app.utils.database import SCHEMA_VERSION, MonitorDatabase
 from app.utils.db_migration import MIGRATING_SUFFIX, migrate_database_via_copy, table_counts
 from app.utils.upgrade_guard import UpgradeBlocked, ensure_upgrade_safe, inspect_upgrade
 from tests._v3_database import create_v3_database
@@ -90,7 +90,7 @@ class MigrateViaCopyTests(unittest.TestCase):
     def test_migration_preserves_every_row(self):
         with self.assertLogs("network_monitor.upgrade", "INFO") as logs:
             migrate_database_via_copy(self.db)
-        self.assertEqual(_user_version(self.db), 4)
+        self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
         self._assert_original_counts()
         con = _read_only(self.db)
         try:
@@ -120,14 +120,14 @@ class MigrateViaCopyTests(unittest.TestCase):
                 self.assertEqual(_user_version(self.db), 3)
 
                 migrate_database_via_copy(self.db)
-                self.assertEqual(_user_version(self.db), 4)
+                self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
                 self._assert_original_counts()
                 self.assertEqual(self._migrating_files(), [])
 
     def test_kill_after_swap_retry_is_noop(self):
         proc = self._run_child("swapped")
         self.assertEqual(proc.returncode, 9, proc.stderr)
-        self.assertEqual(_user_version(self.db), 4)
+        self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
 
         real_connect = sqlite3.connect
         with mock.patch("app.utils.db_migration.sqlite3.connect", side_effect=real_connect) as connect:
@@ -135,7 +135,7 @@ class MigrateViaCopyTests(unittest.TestCase):
         opened = [str(call.args[0]) for call in connect.call_args_list]
         self.assertTrue(opened)
         self.assertFalse([p for p in opened if MIGRATING_SUFFIX in p])
-        self.assertEqual(_user_version(self.db), 4)
+        self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
         self._assert_original_counts()
         self.assertEqual(self._migrating_files(), [])
 
@@ -238,7 +238,7 @@ class MigrateViaCopyTests(unittest.TestCase):
 
         self.assertIsNotNone(backup)
         self.assertEqual(_user_version(backup / "monitor.db"), 3)
-        self.assertEqual(_user_version(self.db), 4)
+        self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
         self._assert_original_counts()
         self.assertEqual(len(MonitorDatabase(self.db).export_rows()), 1000)
         self.assertIsNone(ensure_upgrade_safe(self.root))
@@ -274,7 +274,7 @@ class MigrateViaCopyTests(unittest.TestCase):
         self.assertFalse([sql for _, sql in statements if "integrity_check" in sql])
         self.assertEqual(len(source_counts), 1)
         self.assertTrue([sql for i, sql in statements if i == quick[0] and "mmap_size" in sql])
-        self.assertEqual(_user_version(self.db), 4)
+        self.assertEqual(_user_version(self.db), SCHEMA_VERSION)
         self._assert_original_counts()
 
     def test_fault_hook_defaults_to_none(self):
