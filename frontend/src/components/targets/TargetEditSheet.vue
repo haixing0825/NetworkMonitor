@@ -178,6 +178,7 @@ async function save(): Promise<void> {
           </div>
         </template>
         <label class="field"><span>关键端口（逗号分隔，断开即告警）</span><input v-model="draft.snmp_critical_ports" class="num" placeholder="GigabitEthernet1/0/1, GigabitEthernet1/0/24" /></label>
+        <p class="form-hint">提示：参与自动巡检前须在目标列表或“自动巡检”页确认只读授权；修改地址、端口、SNMP 凭据或设备角色后，原有只读确认会自动失效。</p>
         <div class="row2">
           <label class="field"><span>配置备份 SSH 凭据</span>
             <select v-model="draft.ssh_credential_id" class="apple-select"><option value="">不备份</option><option v-for="c in credentials" :key="c.id" :value="c.id">{{ c.name }}（{{ c.username }}）</option></select>

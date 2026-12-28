@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { RouterLink } from "vue-router";
-import { Activity, FileBarChart, LayoutDashboard, MonitorPlay, Network, Server, Settings, Wrench } from "lucide-vue-next";
+import { Activity, ClipboardCheck, FileBarChart, LayoutDashboard, MonitorPlay, Network, Server, Settings, Wrench } from "lucide-vue-next";
 import { isReadonlyMode } from "../../api/client";
 import { useMonitorStore } from "../../stores/monitor";
 import { uiStatus } from "../../utils/status";
@@ -16,6 +16,7 @@ const items = computed(() => [
   { to: "/topology", label: "拓扑", icon: Network, badge: null, danger: false },
   { to: "/noc", label: "大屏", icon: MonitorPlay, hint: "F11", badge: null, danger: false },
   ...(readonly ? [] : [
+    { to: "/inspections", label: "自动巡检", icon: ClipboardCheck, badge: null, danger: false },
     { to: "/tools", label: "工具", icon: Wrench, badge: null, danger: false },
     { to: "/health", label: "平台健康", icon: Activity, badge: store.openPlatformEventCount || null, danger: true },
     { to: "/data", label: "数据与报告", icon: FileBarChart, badge: null, danger: false },

@@ -3,10 +3,11 @@ import { computed, inject, nextTick, ref, watch } from "vue";
 import { routeLocationKey, routerKey } from "vue-router";
 import { Search } from "lucide-vue-next";
 import { api, encodeKey, isReadonlyMode } from "../api/client";
+import { snmpInspectionsApi } from "../api/snmpInspections";
 import { useInspection } from "../composables/inspection";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
-import type { TargetRow } from "../types/monitor";
+import type { SnmpReadonlyStatus, TargetRow } from "../types/monitor";
 import { unknownHint, unknownText } from "../utils/kinds";
 import { CHECK_TYPE_LABELS, categoryOf, compareRows, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../utils/status";
 import { maintenanceText, muteResult } from "../utils/maintenance";
@@ -16,6 +17,7 @@ import ReplaceHardwareDialog from "../components/targets/ReplaceHardwareDialog.v
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
 import TargetEditSheet from "../components/targets/TargetEditSheet.vue";
 import TargetRowMenu, { type RowAction } from "../components/targets/TargetRowMenu.vue";
+import ReadonlyConfirmDialog from "../components/inspections/ReadonlyConfirmDialog.vue";
 import MaintenanceWindowSheet from "../components/maintenance/MaintenanceWindowSheet.vue";
 import NmButton from "../components/ui/NmButton.vue";
 import NmDialog from "../components/ui/NmDialog.vue";
@@ -85,6 +87,56 @@ const replaceOpen = ref(false);
 const claimKeys = ref<string[] | null>(null); // null: all of them
 const claimOpen = ref(false);
 const claimRows = computed(() => unclaimed.value.filter((t) => !claimKeys.value || claimKeys.value.includes(t.key)));
+const roMap = ref<Record<string, SnmpReadonlyStatus>>({});
+const roDialogOpen = ref(false);
+const roDialogTargets = ref<SnmpReadonlyStatus[]>([]);
+
+async function loadReadonlyStatuses(): Promise<void> {
+  if (readonly) return;
+  const hasSnmp = store.targets.some((t) => t.check_type === "snmp");
+  if (!hasSnmp) {
+    roMap.value = {};
+    return;
+  }
+  try {
+    const res = await snmpInspectionsApi.getReadonlyStatus();
+    const next: Record<string, SnmpReadonlyStatus> = {};
+    for (const item of res.items ?? []) {
+      next[item.target_key] = item;
+      next[item.target_ref] = item;
+    }
+    roMap.value = next;
+  } catch {
+    // Non-fatal: older mock environments may not expose SNMP inspection endpoints.
+  }
+}
+
+watch(
+  () => store.targets.filter((t) => t.check_type === "snmp").map((t) => t.key).join(","),
+  () => { void loadReadonlyStatuses(); },
+  { immediate: true },
+);
+
+function roStatusFor(row: TargetRow): SnmpReadonlyStatus | null {
+  if (readonly || row.check_type !== "snmp") return null;
+  return roMap.value[row.check_id ?? ""] ?? roMap.value[row.key] ?? null;
+}
+
+function openRoConfirm(row: TargetRow): void {
+  const found = roStatusFor(row);
+  if (!found) return;
+  roDialogTargets.value = [found];
+  roDialogOpen.value = true;
+}
+
+function onRoUpdated(items: SnmpReadonlyStatus[]): void {
+  const next: Record<string, SnmpReadonlyStatus> = {};
+  for (const item of items) {
+    next[item.target_key] = item;
+    next[item.target_ref] = item;
+  }
+  roMap.value = next;
+}
 
 function openReplace(row: TargetRow): void {
   replaceTarget.value = row;
@@ -269,7 +321,20 @@ function rowClass(row: TargetRow): Record<string, boolean> {
               <td><span :title="unknownLabel(row) ? unknownHint(row) || undefined : undefined"><NmStatusBadge :status="uiStatus(row)" :label="unknownLabel(row)" /></span><span v-if="row.muted" class="mute-mark" :title="maintenanceText(row.maintenance) || undefined">维护中</span></td>
               <td><div class="name-cell"><span class="cell-ellipsis name" :title="row.name">{{ row.name }}</span><span v-if="!readonly && row.unclaimed?.length" class="claim-tag" title="可能与已有设备重复，等待确认">待认领</span></div></td>
               <td><span class="cell-ellipsis num" :title="row.address">{{ row.address }}</span></td>
-              <td class="col-proto"><span class="proto-chip">{{ CHECK_TYPE_LABELS[row.check_type] ?? row.check_type }}</span></td>
+              <td class="col-proto">
+                <span class="proto-chip">{{ CHECK_TYPE_LABELS[row.check_type] ?? row.check_type }}</span>
+                <button
+                  v-if="roStatusFor(row)"
+                  type="button"
+                  class="ro-badge"
+                  :class="`ro-${roStatusFor(row)!.status}`"
+                  :title="roStatusFor(row)!.reason || '点击核对或撤销 SNMP 只读授权'"
+                  data-test="snmp-ro-badge"
+                  @click.stop="openRoConfirm(row)"
+                >
+                  {{ roStatusFor(row)!.status === "confirmed" ? "只读已确认" : roStatusFor(row)!.status === "invalidated" ? "需重确认" : "待确认只读" }}
+                </button>
+              </td>
               <td class="col-group"><span class="cell-ellipsis secondary" :title="groupLabel(row)">{{ groupLabel(row) || "-" }}</span></td>
               <td class="num" style="text-align: right">{{ formatLatency(row.latency) }}</td>
               <td><span class="cell-ellipsis" :class="`reason-${uiStatus(row)}`" :title="faultReason(row)">{{ faultReason(row) || "-" }}</span></td>
@@ -293,6 +358,7 @@ function rowClass(row: TargetRow): Record<string, boolean> {
       <NmDialog v-model:open="deleteOpen" title="删除监控目标" :description="`确定删除「${deleteTarget?.name}」？其历史记录会保留在数据库中。`"
                 confirm-text="删除" danger :busy="busy" @confirm="confirmDelete" />
       <MaintenanceWindowSheet v-model:open="windowOpen" :target-key="windowTarget" />
+      <ReadonlyConfirmDialog v-model:open="roDialogOpen" :targets="roDialogTargets" @updated="onRoUpdated" />
     </template>
   </main>
 </template>
@@ -309,6 +375,10 @@ tr.muted { opacity: 0.85; }
 .empty-actions { display: flex; justify-content: center; gap: 8px; }
 .name-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .claim-tag { flex: none; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--line-strong); font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap; }
+.ro-badge { margin-left: 5px; padding: 1px 5px; border-radius: 5px; border: 1px solid transparent; font-size: 11px; cursor: pointer; background: rgba(0, 0, 0, 0.05); color: var(--ink-secondary); }
+.ro-badge.ro-confirmed { background: rgba(36, 138, 61, 0.12); color: var(--ok); }
+.ro-badge.ro-invalidated { background: var(--warn-bg); color: var(--warn); border-color: rgba(178, 80, 0, 0.2); }
+.ro-badge.ro-unconfirmed { background: rgba(0, 0, 0, 0.05); color: var(--ink-secondary); }
 .no-match td { text-align: center; color: var(--ink-secondary); cursor: default; }
 .nm-table td.col-actions { padding: 0 8px; overflow: visible; text-overflow: clip; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }

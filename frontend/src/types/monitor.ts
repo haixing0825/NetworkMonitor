@@ -140,3 +140,216 @@ export interface PlatformHealth {
   };
   platform_events: { open: PlatformEventOpen[]; recent: PlatformEventRecent[] };
 }
+
+export type SnmpReadonlyState = "confirmed" | "unconfirmed" | "invalidated";
+
+export interface SnmpReadonlyStatus {
+  target_ref: string;
+  target_key: string;
+  name: string;
+  group: string;
+  device_role: string;
+  snmp_version: string;
+  status: SnmpReadonlyState;
+  reason: string;
+  custom_profiles_changed?: boolean;
+  confirmed_at: string | null;
+  confirmed_by: string;
+  note: string;
+}
+
+export type SnmpInspectionMetricKey =
+  | "identity"
+  | "uptime"
+  | "resources"
+  | "temperature"
+  | "critical_ports"
+  | "hardware"
+  | "bandwidth"
+  | "port_quality"
+  | "optical_ddm";
+
+export type SnmpChannelKey = "wechat" | "dingtalk" | "feishu" | "custom";
+export type SnmpReportMode = "summary" | "detailed";
+export type SnmpScopeType = "all" | "groups" | "targets";
+
+/** Exact 15 whitelisted fields accepted by POST/PUT /api/local/snmp-inspections/plans. */
+export interface SnmpInspectionPlanDraft {
+  name: string;
+  enabled: boolean;
+  schedule_times: string[];
+  scope_type: SnmpScopeType;
+  scope_refs: string[];
+  metrics: SnmpInspectionMetricKey[];
+  report_mode: SnmpReportMode;
+  max_segments_per_batch: number;
+  channels: SnmpChannelKey[];
+  hide_address: boolean;
+  send_when_all_normal: boolean;
+  cutoff_minutes: number;
+  catchup_enabled: boolean;
+  catchup_window_minutes: number;
+  retention_days: number;
+}
+
+export interface SnmpInspectionPlan extends SnmpInspectionPlanDraft {
+  plan_id: string;
+  effective_from: string;
+  created_at: string;
+  updated_at: string;
+  next_run_at: string | null;
+  latest_cutoff_at: string | null;
+  eligible_target_count: number;
+  unconfirmed_target_count: number;
+}
+
+export interface SnmpPlansListResponse {
+  plans: SnmpInspectionPlan[];
+  channel_readiness: Record<SnmpChannelKey, boolean>;
+  daily_report_enabled: boolean;
+  daily_report_time: string;
+}
+
+export interface SnmpPlanConflictResult {
+  conflict: boolean;
+  conflict_message: string;
+  capacity_warning: boolean;
+  capacity_message: string;
+  eligible_target_count: number;
+  unconfirmed_target_count: number;
+  estimated_seconds: number;
+}
+
+export interface SnmpReportSegment {
+  report_mode: string;
+  channel: string;
+  segment_index: number;
+  segment_total: number;
+  title: string;
+  content_markdown: string;
+}
+
+export interface SnmpSummaryCounts {
+  planned: number;
+  valid: number;
+  failed: number;
+  cutoff_incomplete: number;
+  skipped: number;
+  abnormal: number;
+  warning: number;
+  data_incomplete: number;
+  normal: number;
+}
+
+export interface SnmpPreviewResult {
+  mode: string;
+  simulated: boolean;
+  run_id: string | null;
+  summary_counts: SnmpSummaryCounts;
+  segments: SnmpReportSegment[];
+}
+
+export interface SnmpTestPushChannelResult {
+  channel: SnmpChannelKey | string;
+  label: string;
+  state: "sent" | "failed" | "unknown";
+  error: string;
+}
+
+export interface SnmpResendResult {
+  run_id: string;
+  send_batch_id: string;
+  queued: number;
+  webhook_changed_channels?: string[];
+  requires_confirm?: boolean;
+}
+
+export interface SnmpChannelDeliverySummary {
+  channel: SnmpChannelKey | string;
+  label: string;
+  sent: number;
+  failed: number;
+  unknown: number;
+  pending: number;
+  total: number;
+}
+
+export interface SnmpInspectionRunSummary {
+  run_id: string;
+  plan_id: string;
+  plan_name: string;
+  trigger_kind: "scheduled" | "catchup" | "manual" | string;
+  plan_date: string;
+  slot_time: string;
+  scheduled_at: string | null;
+  started_at: string;
+  cutoff_at: string;
+  finished_at: string | null;
+  collection_status: string;
+  delivery_status: string;
+  skip_reason: string;
+  report_mode: SnmpReportMode | string;
+  hide_address: boolean;
+  send_on_complete: boolean;
+  summary_counts: SnmpSummaryCounts;
+  delivery_summary?: { channels: SnmpChannelDeliverySummary[] };
+}
+
+export interface SnmpInspectionItem {
+  run_id: string;
+  target_ref: string;
+  asset_id: string;
+  target_key: string;
+  target_name: string;
+  display_name: string;
+  target_group: string;
+  target_addr: string;
+  device_role: string;
+  collection_status: "valid" | "failed" | "cutoff_incomplete" | "skipped" | string;
+  conclusion: "abnormal" | "warning" | "data_incomplete" | "normal" | "" | string;
+  tags: string[];
+  in_maintenance: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  latency_ms: number | null;
+  error_kind: string;
+  error_msg: string;
+  metrics: Record<string, unknown>;
+  diff: Record<string, unknown>;
+}
+
+export interface SnmpInspectionDelivery {
+  delivery_id: string;
+  send_batch_id: string;
+  run_id: string;
+  is_resend: boolean;
+  channel: SnmpChannelKey | string;
+  webhook_hash: string;
+  report_mode: string;
+  segment_index: number;
+  segment_total: number;
+  status: "pending" | "sending" | "sent" | "failed" | "unknown" | string;
+  retryable: boolean;
+  attempts: number;
+  max_attempts: number;
+  last_error: string;
+  expires_at: string;
+  next_retry_at: string | null;
+  sent_at: string | null;
+  updated_at: string;
+}
+
+export interface SnmpInspectionRunDetail extends SnmpInspectionRunSummary {
+  items: SnmpInspectionItem[];
+  reports: SnmpReportSegment[];
+  deliveries: SnmpInspectionDelivery[];
+}
+
+export interface SnmpInspectionSseEvent {
+  type: "snmp_inspection_run_updated" | "snmp_inspection_delivery_updated";
+  run_id: string;
+  plan_id: string;
+  collection_status?: string;
+  delivery_status?: string;
+  summary_counts?: SnmpSummaryCounts;
+}

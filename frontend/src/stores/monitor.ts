@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { api, isReadonlyMode, withSession } from "../api/client";
-import type { PlatformHealth, Snapshot, TargetRow } from "../types/monitor";
+import type { PlatformHealth, Snapshot, SnmpInspectionSseEvent, TargetRow } from "../types/monitor";
 
 export const POLL_INTERVAL_MS = 5000;
 const REFRESH_DEBOUNCE_MS = 300;
@@ -20,6 +20,9 @@ interface MonitorState {
   superseded: boolean;
   /** Open platform events (local mode only), from /platform-health. */
   openPlatformEventCount: number;
+  /** Monotonic tick bumped when backend emits SNMP inspection run/delivery SSE events. */
+  snmpInspectionTick: number;
+  lastSnmpInspectionEvent: SnmpInspectionSseEvent | null;
   lastUpdatedAt: number | null;
   now: number;
 }
@@ -42,6 +45,8 @@ export const useMonitorStore = defineStore("monitor", {
     daemonExited: false,
     superseded: false,
     openPlatformEventCount: 0,
+    snmpInspectionTick: 0,
+    lastSnmpInspectionEvent: null,
     lastUpdatedAt: null,
     now: Date.now(),
   }),
@@ -176,6 +181,16 @@ export const useMonitorStore = defineStore("monitor", {
         }
       });
       source.addEventListener("platform_event", () => { void this.refreshPlatformEventCount(); });
+      for (const name of ["snmp_inspection_run_updated", "snmp_inspection_delivery_updated"] as const) {
+        source.addEventListener(name, (event) => {
+          try {
+            this.lastSnmpInspectionEvent = JSON.parse((event as MessageEvent).data) as SnmpInspectionSseEvent;
+          } catch {
+            this.lastSnmpInspectionEvent = null;
+          }
+          this.snmpInspectionTick += 1;
+        });
+      }
       source.addEventListener("heartbeat", () => {
         if (this.connectionLost) this.handleSseConnected();
       });
