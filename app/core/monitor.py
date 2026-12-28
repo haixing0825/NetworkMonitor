@@ -6,8 +6,9 @@ import math
 import queue
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -94,6 +95,17 @@ def should_send_daily_report(
     return now >= due
 
 
+def _snmp_endpoint(target: dict[str, Any]) -> tuple[str, int] | None:
+    """The device behind an SNMP target; two targets may be the same one."""
+    if str(target.get("check_type", "")).lower() != "snmp":
+        return None
+    try:
+        port = int(target.get("snmp_port") or 161)
+    except (TypeError, ValueError):  # the check itself will say so; here it would end the scheduler
+        port = 161
+    return str(target.get("address", "")).strip().lower(), port
+
+
 class MonitorEngine:
     """Schedules independent target checks in a bounded worker pool."""
 
@@ -145,6 +157,12 @@ class MonitorEngine:
         self._backlog: set[str] = set()
         # Keys whose running check will not count: due again as soon as it is out of the way.
         self._recheck: set[str] = set()
+        # Lent to the SNMP inspection (see ``lease_target``), and the regular checks that came meanwhile.
+        self._leased: set[str] = set()
+        self._leased_endpoints: set[tuple[str, int]] = set()
+        self._regular_waiting: set[str] = set()
+        self._regular_endpoints: dict[str, tuple[str, int]] = {}  # of the SNMP checks in flight or waiting
+        self._wake_grace_until: float = 0.0  # monotonic
         self._last_inspection_run_id: str | None = None
         self._last_report_date: date | None = None
         self._report_suppressed_today: bool = False
@@ -343,6 +361,10 @@ class MonitorEngine:
             self.targets = targets
             self._next_run.clear()
             self._backlog &= {MonitorDatabase.target_key(t) for t in targets}
+            for key in self._regular_waiting - {MonitorDatabase.target_key(t) for t in targets if t.get("enabled", True)}:
+                self._regular_waiting.discard(key)  # its check will not come any more
+                self._regular_endpoints.pop(key, None)
+                self._recheck.discard(key)
         self._wake_event.set()
 
     def check_now(self, target_name: str | None = None, check_type: str | None = None) -> int:
@@ -444,6 +466,14 @@ class MonitorEngine:
                 if key in self._inflight:
                     self.logger.debug("跳过已在检测中的目标：%s", key)
                     continue
+                endpoint = _snmp_endpoint(target)
+                if endpoint is not None:
+                    self._regular_endpoints[key] = endpoint
+                if key in self._leased or endpoint in self._leased_endpoints:
+                    self._recheck.add(key)  # as soon as the inspection gives it back
+                    self._regular_waiting.add(key)
+                    continue
+                self._regular_waiting.discard(key)
                 self._inflight.add(key)
                 reserved.append(target)
         return reserved
@@ -453,10 +483,70 @@ class MonitorEngine:
             for target in targets:
                 key = MonitorDatabase.target_key(target)
                 self._inflight.discard(key)
+                self._regular_endpoints.pop(key, None)
                 if key in self._recheck:
                     self._recheck.discard(key)
                     self._next_run.pop(key, None)
                 self._backlog.discard(key)
+
+    @contextmanager
+    def lease_target(self, target: dict[str, Any], *, timeout_s: float = 5.0, poll_interval_s: float = 0.2) -> Iterator[bool]:
+        """Borrow a device for the SNMP inspection; yields whether it was given, and always gives it back.
+
+        Meanwhile no regular check asks the target, nor another target at the same address and port.
+        One that comes due, or that somebody asks for, is made up for right after, and the inspection
+        waits until it has run before it may borrow the device again. False after ``timeout_s``, or when
+        the program ends.
+
+        The lock is only held to look at the sets. Never call the runtime or the database with it: the
+        runtime calls this engine while it holds its own lock.
+        """
+        key, endpoint = MonitorDatabase.target_key(target), _snmp_endpoint(target)
+        limit = time.monotonic() + timeout_s
+        got = False
+        while not self._closing.is_set():
+            with self._lock:
+                got = self._may_lease(key, endpoint)
+                if got:
+                    self._leased.add(key)
+                    if endpoint is not None:
+                        self._leased_endpoints.add(endpoint)
+            left = limit - time.monotonic()
+            if got or left <= 0:
+                break
+            self._closing.wait(min(max(0.001, poll_interval_s), left))
+        try:
+            yield got
+        finally:
+            if got:
+                self._end_lease(key, endpoint)
+
+    def _may_lease(self, key: str, endpoint: tuple[str, int] | None) -> bool:
+        """The lock is held."""
+        if key in self._leased or endpoint in self._leased_endpoints:
+            return False
+        # While nothing is scheduled the waiting checks do not come; the next start or the end of the
+        # pause makes everything due.
+        stopped = self._stop_event is not None and self._stop_event.is_set()
+        regular = self._inflight if self._paused or stopped else self._inflight | self._regular_waiting
+        return key not in regular and (
+            endpoint is None or all(self._regular_endpoints.get(other) != endpoint for other in regular))
+
+    def _end_lease(self, key: str, endpoint: tuple[str, int] | None) -> None:
+        with self._lock:
+            self._leased.discard(key)
+            if endpoint is not None:
+                self._leased_endpoints.discard(endpoint)
+            for waiting in self._regular_waiting & self._recheck:
+                if waiting not in self._leased and self._regular_endpoints.get(waiting) not in self._leased_endpoints:
+                    self._recheck.discard(waiting)
+                    self._next_run.pop(waiting, None)
+        self._wake_event.set()
+
+    def is_in_wake_grace(self) -> bool:
+        """Whether the computer has just woken up and its network may not be ready; also when the
+        scheduler has not noticed the sleep yet."""
+        return time.monotonic() < self._wake_grace_until or self._unnoticed_sleep() is not None
 
     def _queue_checks(
         self, candidates: list[dict[str, Any]], stop_event: threading.Event | None, inspection_run_id: str | None = None,
@@ -499,12 +589,11 @@ class MonitorEngine:
 
     def _run(self, stop_event: threading.Event) -> None:
         last_wall = time.time()
-        resume_grace_until = 0.0
         while not stop_event.is_set():
             now = time.monotonic()
             curr_wall = time.time()
             if detect_sleep_resume(last_wall, curr_wall):
-                resume_grace_until = now + WAKE_GRACE_SECONDS
+                self._wake_grace_until = now + WAKE_GRACE_SECONDS
                 self.logger.info("检测到系统休眠唤醒，延迟 %.0f 秒恢复检测以等待网卡就绪", WAKE_GRACE_SECONDS)
                 self._stand_still()  # before the heartbeat, which is how others see the sleep
                 with self._lock:
@@ -522,9 +611,9 @@ class MonitorEngine:
                 self._next_report_check = now + REPORT_CHECK_INTERVAL_SECONDS
                 self._check_daily_report_due()
                 self._check_config_backup_due()
-            if now >= resume_grace_until:
+            if now >= self._wake_grace_until:
                 self._tick_platform_if_due(now)
-            if now >= resume_grace_until and not self._paused:
+            if now >= self._wake_grace_until and not self._paused:
                 if self._maintenance is not None:
                     self._maintenance.tick()
                 with self._lock:
