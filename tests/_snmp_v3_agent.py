@@ -15,6 +15,7 @@ from pysnmp.carrier.asyncio.dgram import udp
 from pysnmp.entity import config, engine
 from pysnmp.proto import api, rfc3411
 
+from app.core.snmp_check import _safe_engine_construction
 from tests._snmp_agent import AUTHORIZATION_ERROR, Device
 
 _PROTO = api.protoModules[api.protoVersion2c]
@@ -67,7 +68,8 @@ class MockSnmpV3Agent:
         asyncio.set_event_loop(self._loop)
         snmp = None
         try:
-            snmp = engine.SnmpEngine(snmpEngineID=_PROTO.OctetString(hexValue="8000000001020304"))
+            with _safe_engine_construction():  # pysnmp cannot do with a computer name that is not ASCII
+                snmp = engine.SnmpEngine(snmpEngineID=_PROTO.OctetString(hexValue="8000000001020304"))
             config.addV3User(snmp, *self._account)
             dispatcher = snmp.msgAndPduDsp
             kinds = (*rfc3411.readClassPDUs, *rfc3411.writeClassPDUs, *rfc3411.notificationClassPDUs)

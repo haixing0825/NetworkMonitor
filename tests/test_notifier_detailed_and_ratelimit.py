@@ -5,7 +5,9 @@ import json
 import logging
 import os
 import threading
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -97,6 +99,19 @@ GROUPS = ("wechat", "dingtalk", "feishu")
 
 
 class ClassificationTests(RobotCase):
+    def test_a_retry_after_date_without_a_zone_is_utc(self):
+        when = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=120)
+        # What the standard library makes of a date without a zone, or with "-0000": no tzinfo.
+        with mock.patch.object(delivery, "parsedate_to_datetime", return_value=when), \
+                mock.patch.object(delivery.time, "time", return_value=when.replace(tzinfo=timezone.utc).timestamp() - 120):
+            for zone in ("CST-8", "EST5", "UTC0"):  # no zone files needed
+                with self.subTest(zone), mock.patch.dict(os.environ, {"TZ": zone}):
+                    if hasattr(time, "tzset"):
+                        time.tzset()
+                        self.addCleanup(time.tzset)
+                    response = mock.Mock(headers={"Retry-After": "Mon, 28 Dec 2026 10:00:00 -0000"})
+                    self.assertAlmostEqual(delivery._retry_after(response, 60.0), 120.0, delta=1)
+
     def test_exception_classification_strict_unknown_default(self):
         reason = NewConnectionError(mock.Mock(), "Failed to establish a new connection")
         resolution = getattr(urllib3.exceptions, "NameResolutionError", None)
@@ -266,7 +281,7 @@ class ChannelTests(RobotCase):
             ((refused, limited), "failed", True, 30), ((refused, refused), "failed", False, None), ((), "failed", False, None),
         ):
             adapters = [(label, mock.Mock(**{"send_markdown_detailed.return_value": outcome}))
-                        for label, outcome in zip(CHANNEL_LABELS.values(), outcomes)]
+                        for label, outcome in zip(CHANNEL_LABELS.values(), outcomes, strict=False)]
             with self.subTest(outcomes=outcomes), mock.patch.object(self.notifier, "_active_adapters", return_value=adapters):
                 outcome = self.notifier.send_markdown_detailed("x")
                 self.assertEqual((outcome.state, outcome.retryable, outcome.retry_after_seconds), (state, retryable, wait))

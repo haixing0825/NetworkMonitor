@@ -13,6 +13,7 @@ import time
 import urllib.parse
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 
@@ -139,7 +140,10 @@ def _retry_after(response: Any, default: float) -> float:
         seconds = float(raw)
     else:
         try:
-            seconds = parsedate_to_datetime(raw).timestamp() - time.time()
+            when = parsedate_to_datetime(raw)
+            if when.tzinfo is None:  # HTTP dates are UTC; without this it would be taken as local time
+                when = when.replace(tzinfo=timezone.utc)
+            seconds = when.timestamp() - time.time()
         except (TypeError, ValueError, OverflowError):
             return default
     return min(MAX_BACKOFF_SECONDS, max(1.0, seconds))
