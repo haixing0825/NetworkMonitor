@@ -19,6 +19,7 @@ from app.core.snmp_check import (
     build_snmp_auth,
     format_speed,
     new_engine,
+    snmp_name,
 )
 
 # Standard RFC MIBs for L3 ARP & L2 MAC forwarding tables
@@ -26,6 +27,8 @@ ARP_PHYS_ADDR_BASE = "1.3.6.1.2.1.4.22.1.2"          # ipNetToMediaPhysAddress.<
 DOT1D_BASE_PORT_IFINDEX = "1.3.6.1.2.1.17.1.4.1.2"   # dot1dBasePortIfIndex.<bridgePort>
 DOT1D_TP_FDB_PORT_BASE = "1.3.6.1.2.1.17.4.3.1.2"    # dot1dTpFdbPort.<m1.m2.m3.m4.m5.m6>
 DOT1Q_TP_FDB_PORT_BASE = "1.3.6.1.2.1.17.7.1.2.2.1.2"  # dot1qTpFdbPort.<vlan>.<m1.m2.m3.m4.m5.m6>
+
+_MAX_TABLE_ROWS = 20_000  # devices behind one core switch, not ports
 
 _TRUNK_NAME_RE = re.compile(
     r"(?:trunk|eth-trunk|port-channel|po\d+|bridge-aggregation|b-agg|bagg|aggregate|lag\d*|ae\d+)",
@@ -216,7 +219,7 @@ async def _query_switch_arp_async(target: dict[str, Any], timeout: float) -> lis
         )
         transport = UdpTransportTarget((str(target["address"]).strip(), int(target.get("snmp_port", 161))), timeout=timeout, retries=0)
         context = ContextData()
-        rows = await _walk_column(engine, auth, transport, context, ARP_PHYS_ADDR_BASE)
+        rows = await _walk_column(engine, auth, transport, context, ARP_PHYS_ADDR_BASE, max_rows=_MAX_TABLE_ROWS)
         return parse_arp_table(rows)
     except Exception:
         return []
@@ -241,8 +244,8 @@ async def _query_switch_fdb_async(target: dict[str, Any], timeout: float) -> dic
         )
         transport = UdpTransportTarget((str(target["address"]).strip(), int(target.get("snmp_port", 161))), timeout=timeout, retries=0)
         context = ContextData()
-        dot1q_rows = await _walk_column(engine, auth, transport, context, DOT1Q_TP_FDB_PORT_BASE)
-        dot1d_rows = await _walk_column(engine, auth, transport, context, DOT1D_TP_FDB_PORT_BASE)
+        dot1q_rows = await _walk_column(engine, auth, transport, context, DOT1Q_TP_FDB_PORT_BASE, max_rows=_MAX_TABLE_ROWS)
+        dot1d_rows = await _walk_column(engine, auth, transport, context, DOT1D_TP_FDB_PORT_BASE, max_rows=_MAX_TABLE_ROWS)
         if not dot1q_rows and not dot1d_rows:
             return {"switch_name": target.get("name", ""), "switch_address": target.get("address", ""), "fdb_entries": [], "port_mac_counts": {}}
         b2i_rows = await _walk_column(engine, auth, transport, context, DOT1D_BASE_PORT_IFINDEX)
@@ -250,7 +253,7 @@ async def _query_switch_fdb_async(target: dict[str, Any], timeout: float) -> dic
         for oid_tuple, val in b2i_rows:
             with contextlib.suppress(ValueError, TypeError):
                 bridge_to_if[oid_tuple[-1]] = int(val)
-        if_descrs = {oid[-1]: val.prettyPrint() for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
+        if_descrs = {oid[-1]: snmp_name(val) for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
         if_speeds: dict[int, int | None] = {}
         for oid, val in await _walk_column(engine, auth, transport, context, IF_SPEED_BASE):
             with contextlib.suppress(ValueError, TypeError):

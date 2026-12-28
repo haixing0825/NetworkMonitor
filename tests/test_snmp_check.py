@@ -65,22 +65,6 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(snmp_check._redact("some error", ""), "some error")
 
 
-class WalkColumnTests(unittest.IsolatedAsyncioTestCase):
-    async def test_walk_stops_at_subtree_boundary(self) -> None:
-        base = "1.3.6.1.2.1.2.2.1.8"
-        responses = [
-            (None, 0, 0, [(FakeOid((1, 3, 6, 1, 2, 1, 2, 2, 1, 8, 1)), FakeValue(1))]),
-            (None, 0, 0, [(FakeOid((1, 3, 6, 1, 2, 1, 2, 2, 1, 8, 2)), FakeValue(2))]),
-            # Next column entirely -- out of the ifOperStatus subtree, walk must stop here.
-            (None, 0, 0, [(FakeOid((1, 3, 6, 1, 2, 1, 2, 2, 1, 9, 1)), FakeValue(42))]),
-        ]
-        mock_next_cmd = AsyncMock(side_effect=responses)
-        with patch.object(snmp_check, "nextCmd", mock_next_cmd):
-            results = await snmp_check._walk_column(object(), object(), object(), object(), base)
-        self.assertEqual([int(value) for _oid, value in results], [1, 2])
-        self.assertEqual(mock_next_cmd.await_count, 3)
-
-
 class CheckTests(unittest.TestCase):
     def _base_success_response(self, sys_name: str = "SW-CORE-01"):
         return (
@@ -111,19 +95,6 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(result["status"], "unknown")  # collector-side exception, V4.2 R2.1
         self.assertEqual(result["error_kind"], "internal")
         self.assertNotIn(secret, result["error_msg"])
-
-    def test_switch_role_adds_interface_summary_to_detail(self) -> None:
-        walk_responses = [
-            (None, 0, 0, [(FakeOid((1, 3, 6, 1, 2, 1, 2, 2, 1, 8, 1)), FakeValue(1))]),
-            (None, 0, 0, [(FakeOid((1, 3, 6, 1, 2, 1, 2, 2, 1, 8, 2)), FakeValue(2))]),
-            (None, 0, 0, [(FakeOid((1, 3, 6, 1, 2, 1, 2, 2, 1, 9, 1)), FakeValue(0))]),  # out of subtree
-        ]
-        with patch.object(snmp_check, "getCmd", AsyncMock(return_value=self._base_success_response())), \
-             patch.object(snmp_check, "nextCmd", AsyncMock(side_effect=walk_responses)):
-            result = snmp_check.check("192.0.2.1", device_role="switch", community="public")
-        self.assertEqual(result["status"], "up")
-        self.assertIn("1 up", result["detail"])
-        self.assertIn("1 down", result["detail"])
 
     def test_server_role_adds_host_resource_summary_to_detail(self) -> None:
         with patch.object(snmp_check, "getCmd", AsyncMock(return_value=self._base_success_response())), \

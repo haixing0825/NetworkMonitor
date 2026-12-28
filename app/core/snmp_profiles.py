@@ -55,6 +55,7 @@ VENDOR_PROFILES: list[dict[str, Any]] = [
         "cpu_oids": ("1.3.6.1.4.1.25506.2.6.1.1.1.1.6",),
         "mem_oids": ("1.3.6.1.4.1.25506.2.6.1.1.1.1.8",),
         "temp_oids": ("1.3.6.1.4.1.25506.2.6.1.1.1.1.12",),
+        "absent_values": (3, 4),  # not installed, not supported: an empty slot is no fault
         "fan_status_oids": ("1.3.6.1.4.1.25506.8.35.9.1.1.1.2",),
         "fan_ok_values": (1,),
         "psu_status_oids": ("1.3.6.1.4.1.25506.8.35.9.1.2.1.2",),
@@ -75,6 +76,7 @@ VENDOR_PROFILES: list[dict[str, Any]] = [
         ),
         "mem_oids": (),
         "temp_oids": ("1.3.6.1.4.1.9.9.13.1.3.1.3",),
+        "absent_values": (5,),  # notPresent: an empty slot is no fault
         "fan_status_oids": ("1.3.6.1.4.1.9.9.13.1.4.1.3",),
         "fan_ok_values": (1,),
         "psu_status_oids": ("1.3.6.1.4.1.9.9.13.1.5.1.3",),

@@ -19,6 +19,7 @@ from pysnmp.hlapi.asyncio import (
     SnmpEngine,
     UdpTransportTarget,
     UsmUserData,
+    bulkCmd,
     getCmd,
     nextCmd,
     usmAesCfb128Protocol,
@@ -74,7 +75,10 @@ LLDP_REM_PORT_ID_BASE = "1.0.8802.1.1.2.1.4.1.1.7"
 LLDP_REM_PORT_DESC_BASE = "1.0.8802.1.1.2.1.4.1.1.8"
 LLDP_REM_SYS_NAME_BASE = "1.0.8802.1.1.2.1.4.1.1.9"
 
-_MAX_WALK_STEPS = 512
+_MAX_WALK_ROWS = 512
+_BULK_ROWS = 25  # an answer still fits into one network packet
+_NO_BULK = "nm_no_bulk"  # kept with the engine, so for one check of one device
+_SILENT = "nm_silent"
 _END_MARKERS = (EndOfMibView, NoSuchInstance, NoSuchObject)
 _IF_STATUS_LABELS = {
     1: "UP",
@@ -307,24 +311,44 @@ def _format_host_resources(
     return base
 
 
-async def _walk_column(engine: Any, auth: Any, transport: Any, context: Any, base_oid: str) -> list[tuple[tuple[int, ...], Any]]:
-    """GETNEXT-walk a single MIB column, returning (oid_tuple, value) pairs within base_oid's subtree."""
+async def _walk_column(
+    engine: Any, auth: Any, transport: Any, context: Any, base_oid: str, *, max_rows: int = _MAX_WALK_ROWS,
+) -> list[tuple[tuple[int, ...], Any]]:
+    """Walk a single MIB column, returning (oid_tuple, value) pairs within base_oid's subtree.
+
+    Reads many rows per request (GETBULK), or one (GETNEXT) for SNMP v1 and for devices that do not
+    answer GETBULK. A device that stops answering is not asked for the remaining columns: each of
+    them would wait for the timeout again.
+    """
     base_tuple = tuple(int(part) for part in base_oid.split("."))
     results: list[tuple[tuple[int, ...], Any]] = []
-    current = base_oid
-    for _ in range(_MAX_WALK_STEPS):
-        error_indication, error_status, _error_index, var_binds = await nextCmd(
-            engine, auth, transport, context, ObjectType(ObjectIdentity(current)), lookupMib=False,
-        )
-        if error_indication or error_status or not var_binds:
+    if engine.getUserContext(_SILENT):
+        return results
+    bulk = getattr(auth, "mpModel", 1) != 0 and not engine.getUserContext(_NO_BULK)
+    current = base_tuple
+    while len(results) < max_rows:
+        start = ObjectType(ObjectIdentity(".".join(str(part) for part in current)))
+        if bulk:
+            answer = await bulkCmd(engine, auth, transport, context, 0, _BULK_ROWS, start, lookupMib=False)
+        else:
+            answer = await nextCmd(engine, auth, transport, context, start, lookupMib=False)
+        error_indication, error_status, _error_index, table = answer
+        if error_indication or error_status or not table:
+            if bulk:
+                bulk = False
+                engine.setUserContext(**{_NO_BULK: True})
+                continue
+            if "timeout" in str(error_indication).lower():
+                engine.setUserContext(**{_SILENT: True})
             break
-        oid, value = var_binds[0]
-        oid_tuple = tuple(int(part) for part in oid.getOid())
-        if oid_tuple[: len(base_tuple)] != base_tuple or isinstance(value, _END_MARKERS):
-            break
-        results.append((oid_tuple, value))
-        current = ".".join(str(part) for part in oid_tuple)
-    return results
+        for row in table:  # a table: rows of columns, and one column was asked for
+            oid, value = row[0]
+            oid_tuple = tuple(int(part) for part in oid)
+            if oid_tuple[: len(base_tuple)] != base_tuple or isinstance(value, _END_MARKERS) or oid_tuple <= current:
+                return results
+            results.append((oid_tuple, value))
+            current = oid_tuple
+    return results[:max_rows]
 
 
 async def _get_one(engine: Any, auth: Any, transport: Any, context: Any, oid: str) -> Any | None:
@@ -407,7 +431,7 @@ async def _fetch_disks(engine: Any, auth: Any, transport: Any, context: Any) -> 
             total_gb = round(size_v * unit_v / (1024 ** 3), 1) if unit_v > 0 else None
             used_gb = round(used_v * unit_v / (1024 ** 3), 1) if unit_v > 0 else None
             disks.append({
-                "name": descr.prettyPrint() if descr is not None else f"Disk-{idx}",
+                "name": snmp_name(descr) if descr is not None else f"Disk-{idx}",
                 "percent": pct,
                 "used_gb": used_gb,
                 "total_gb": total_gb,
@@ -500,6 +524,7 @@ def evaluate_hardware_statuses(
     raw_rows: list[tuple[tuple[int, ...], Any]],
     ok_values: tuple[int, ...],
     component_label: str,
+    absent_values: tuple[int, ...] = (),
 ) -> dict[str, Any] | None:
     """Evaluate walked fan/PSU integer status codes against expected normal codes."""
     if not raw_rows:
@@ -512,6 +537,8 @@ def evaluate_hardware_statuses(
         try:
             code = int(raw_val)
         except (ValueError, TypeError):
+            continue
+        if code in absent_values and code not in ok_set:
             continue
         total += 1
         if code in ok_set:
@@ -601,17 +628,18 @@ async def _fetch_hardware_and_ddm(
     descrs_by_idx: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """Gracefully collect vendor fan/PSU health and optical DDM Rx/Tx power."""
+    absent = tuple(profile.get("absent_values", ()))
     fan_summary: dict[str, Any] | None = None
     for oid in profile.get("fan_status_oids", ()):
         rows = await _walk_column(engine, auth, transport, context, oid)
-        fan_summary = evaluate_hardware_statuses(rows, tuple(profile.get("fan_ok_values", (1,))), "风扇")
+        fan_summary = evaluate_hardware_statuses(rows, tuple(profile.get("fan_ok_values", (1,))), "风扇", absent)
         if fan_summary is not None:
             break
 
     psu_summary: dict[str, Any] | None = None
     for oid in profile.get("psu_status_oids", ()):
         rows = await _walk_column(engine, auth, transport, context, oid)
-        psu_summary = evaluate_hardware_statuses(rows, tuple(profile.get("psu_ok_values", (1,))), "电源")
+        psu_summary = evaluate_hardware_statuses(rows, tuple(profile.get("psu_ok_values", (1,))), "电源", absent)
         if psu_summary is not None:
             break
 
@@ -650,7 +678,7 @@ async def _fetch_interface_table(
     engine: Any, auth: Any, transport: Any, context: Any, *, sample_bandwidth: bool = False,
 ) -> list[dict[str, Any]]:
     """Walk interface names, speeds, errors, discards, admin/oper statuses, and optional live bandwidth."""
-    descrs = {oid[-1]: val.prettyPrint() for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
+    descrs = {oid[-1]: snmp_name(val) for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
     oper_raw = await _walk_column(engine, auth, transport, context, IF_OPER_STATUS_BASE)
     admin_raw = {oid[-1]: val for oid, val in await _walk_column(engine, auth, transport, context, IF_ADMIN_STATUS_BASE)}
     speed_raw = {oid[-1]: val for oid, val in await _walk_column(engine, auth, transport, context, IF_SPEED_BASE)}
@@ -757,8 +785,8 @@ async def _check_async(
             return make_result(REFUSED, error_msg=_redact(error_status.prettyPrint(), *secrets), detail="")
         latency = round((time.perf_counter() - start) * 1000, 2)
 
-        sys_descr = var_binds[0][1].prettyPrint() if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
-        sys_name = var_binds[1][1].prettyPrint() if len(var_binds) > 1 and not isinstance(var_binds[1][1], _END_MARKERS) else ""
+        sys_descr = snmp_name(var_binds[0][1]) if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
+        sys_name = snmp_name(var_binds[1][1]) if len(var_binds) > 1 and not isinstance(var_binds[1][1], _END_MARKERS) else ""
         uptime_text = ""
         uptime_seconds: int | None = None
         if len(var_binds) > 2 and not isinstance(var_binds[2][1], _END_MARKERS):
@@ -795,7 +823,7 @@ async def _check_async(
             descrs: dict[int, str] = {}
             wanted_ports = parse_critical_ports(critical_ports)
             if wanted_ports:
-                descrs = {oid[-1]: val.prettyPrint() for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
+                descrs = {oid[-1]: snmp_name(val) for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
                 port_states, down_ports = evaluate_critical_ports(descrs, oper_by_idx, wanted_ports)
                 metrics["critical_port_states"] = port_states
                 if down_ports:
@@ -820,7 +848,7 @@ async def _check_async(
                 if prev_entry is not None:
                     prev_ts, prev_counters = prev_entry
                     if not descrs and any(curr_counters.get(i) != prev_counters.get(i) for i in curr_counters):
-                        descrs = {oid[-1]: val.prettyPrint() for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
+                        descrs = {oid[-1]: snmp_name(val) for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
                     delta_info = compute_port_error_deltas(prev_counters, curr_counters, now_mono - prev_ts, descrs)
                     metrics["port_errors_delta"] = delta_info["errors_delta"]
                     metrics["port_discards_delta"] = delta_info["discards_delta"]
@@ -923,8 +951,8 @@ async def _inspect_device_async(
             return {"ok": False, "error_msg": _redact(error_status.prettyPrint(), *secrets)}
         latency = round((time.perf_counter() - start) * 1000, 2)
 
-        sys_descr = var_binds[0][1].prettyPrint() if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
-        sys_name = var_binds[1][1].prettyPrint() if len(var_binds) > 1 and not isinstance(var_binds[1][1], _END_MARKERS) else ""
+        sys_descr = snmp_name(var_binds[0][1]) if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
+        sys_name = snmp_name(var_binds[1][1]) if len(var_binds) > 1 and not isinstance(var_binds[1][1], _END_MARKERS) else ""
         uptime_text = ""
         if len(var_binds) > 2 and not isinstance(var_binds[2][1], _END_MARKERS):
             with contextlib.suppress(ValueError, TypeError):
@@ -1058,8 +1086,8 @@ def _probe_discovery_host(
             if err_ind or err_stat or not var_binds:
                 return None
             latency = round((time.perf_counter() - start) * 1000, 1)
-            sys_descr = var_binds[0][1].prettyPrint() if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
-            sys_name = var_binds[1][1].prettyPrint() if len(var_binds) > 1 and not isinstance(var_binds[1][1], _END_MARKERS) else ""
+            sys_descr = snmp_name(var_binds[0][1]) if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
+            sys_name = snmp_name(var_binds[1][1]) if len(var_binds) > 1 and not isinstance(var_binds[1][1], _END_MARKERS) else ""
             uptime_text = ""
             if len(var_binds) > 2 and not isinstance(var_binds[2][1], _END_MARKERS):
                 with contextlib.suppress(ValueError, TypeError):
@@ -1126,6 +1154,21 @@ def discover_snmp_devices(
     return found
 
 
+def snmp_name(value: Any) -> str:
+    """A name or description as people wrote it. prettyPrint() shows anything but ASCII as 0x…:
+    Chinese names (UTF-8, or GBK on older devices) and those Windows ends with a zero byte."""
+    try:
+        raw = bytes(value).strip(b"\x00 \r\n\t")
+    except (TypeError, ValueError):
+        return _snmp_text(value)
+    for encoding in ("utf-8", "gbk"):
+        with contextlib.suppress(UnicodeDecodeError):
+            decoded = raw.decode(encoding)
+            if all(char.isprintable() or char in "\r\n\t" for char in decoded):
+                return decoded
+    return _snmp_text(value)
+
+
 def _snmp_text(value: Any) -> str:
     """Decode an SNMP value into a clean printable string."""
     if value is None:
@@ -1158,7 +1201,7 @@ def parse_lldp_neighbors(
                 local_ports[oid_tuple[-1]] = txt
     for oid_tuple, val in loc_port_descs:
         if oid_tuple:
-            txt = _snmp_text(val)
+            txt = snmp_name(val)
             if txt:
                 local_ports[oid_tuple[-1]] = txt
 
@@ -1182,14 +1225,14 @@ def parse_lldp_neighbors(
     for oid_tuple, val in rem_sys_names:
         slot = _slot(oid_tuple)
         if slot is not None:
-            slot["remote_sys_name"] = _snmp_text(val)
+            slot["remote_sys_name"] = snmp_name(val)
     for oid_tuple, val in rem_port_ids:
         slot = _slot(oid_tuple)
         if slot is not None and not slot["remote_port"]:
             slot["remote_port"] = _snmp_text(val)
     for oid_tuple, val in rem_port_descs:
         slot = _slot(oid_tuple)
-        txt = _snmp_text(val)
+        txt = snmp_name(val)
         if slot is not None and txt:
             slot["remote_port"] = txt
     for oid_tuple, val in (rem_chassis_ids or []):
@@ -1231,7 +1274,7 @@ async def _fetch_lldp_neighbors_async(
         transport = UdpTransportTarget((address, port), timeout=timeout, retries=0)
         context = ContextData()
         sys_name_val = await _get_one(engine, auth, transport, context, SYS_NAME_OID)
-        sys_name = _snmp_text(sys_name_val)
+        sys_name = snmp_name(sys_name_val) if sys_name_val is not None else ""
         rem_sys_names = await _walk_column(engine, auth, transport, context, LLDP_REM_SYS_NAME_BASE)
         if not rem_sys_names:
             return {"ok": True, "sys_name": sys_name, "neighbors": []}
@@ -1436,8 +1479,8 @@ async def _probe_oid_profile_async(
             return {"ok": False, "error": _redact(str(err_ind), *secrets)}
         if err_stat:
             return {"ok": False, "error": _redact(err_stat.prettyPrint(), *secrets)}
-        sys_descr = var_binds[0][1].prettyPrint() if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
-        sys_name = var_binds[1][1].prettyPrint() if len(var_binds) > 1 and not isinstance(var_binds[1][1], _END_MARKERS) else ""
+        sys_descr = snmp_name(var_binds[0][1]) if len(var_binds) > 0 and not isinstance(var_binds[0][1], _END_MARKERS) else ""
+        sys_name = snmp_name(var_binds[1][1]) if len(var_binds) > 1 and not isinstance(var_binds[1][1], _END_MARKERS) else ""
         sys_oid = var_binds[2][1].prettyPrint() if len(var_binds) > 2 and not isinstance(var_binds[2][1], _END_MARKERS) else ""
 
         cpu = await _fetch_vendor_metric(engine, auth, transport, context, tuple(profile.get("cpu_oids", ())), min_val=0, max_val=100)
