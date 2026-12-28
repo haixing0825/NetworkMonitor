@@ -41,6 +41,9 @@ def finish(monitor: MonitorEngine) -> None:
     monitor.shutdown()
     monitor._executor.shutdown(wait=True)
     monitor._platform_executor.shutdown(wait=True)
+    for thread in (monitor._thread, monitor._cleanup_thread):
+        if thread is not None:
+            thread.join(10)
 
 
 class _Live(unittest.TestCase):
