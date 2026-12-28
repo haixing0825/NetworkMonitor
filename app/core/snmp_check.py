@@ -9,7 +9,8 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from pysnmp.hlapi.asyncio import (
     CommunityData,
@@ -82,6 +83,7 @@ _SILENT = "nm_silent"
 _DEADLINE = "nm_deadline"
 _WALK_SECONDS = 30.0  # for all tables of one check together
 _END_MARKERS = (EndOfMibView, NoSuchInstance, NoSuchObject)
+_NO_SUCH_NAME = 2  # the error status
 _IF_STATUS_LABELS = {
     1: "UP",
     2: "DOWN",
@@ -318,28 +320,63 @@ def _incomplete(engine: Any) -> bool:
     return bool(engine.getUserContext(_SILENT))
 
 
-async def _walk_column(
-    engine: Any, auth: Any, transport: Any, context: Any, base_oid: str, *, max_rows: int = _MAX_WALK_ROWS,
-) -> list[tuple[tuple[int, ...], Any]]:
-    """Walk a single MIB column, returning (oid_tuple, value) pairs within base_oid's subtree.
+@dataclass(frozen=True)
+class WalkResult:
+    """The rows of one column and whether that is all of them. ``complete``: the table was read to its
+    end; ``no_such``: the device says there is none; ``truncated``: there may be more; ``timeout`` and
+    ``error``: it broke off, with the rows until then; ``not_asked``: nothing was sent, because the device
+    had stopped answering before or the time for all tables was over."""
 
-    Reads many rows per request (GETBULK), or one (GETNEXT) for SNMP v1 and for devices that do not
-    answer GETBULK. A device that stops answering, or takes too long for all its tables together, is
-    not asked for the rest: each column would wait for the timeout again. _incomplete() tells.
-    """
+    rows: list[tuple[tuple[int, ...], Any]]
+    status: Literal["complete", "truncated", "timeout", "error", "no_such", "not_asked"]
+    error_msg: str = ""
+
+
+@dataclass(frozen=True)
+class GetResult:
+    """One value; it is None unless ``status`` is ok. The states are those of WalkResult."""
+
+    value: Any
+    status: Literal["ok", "no_such", "timeout", "error", "not_asked"]
+    error_msg: str = ""
+
+
+def _describe(auth: Any, error: Any) -> str:
+    text = error.prettyPrint() if hasattr(error, "prettyPrint") else str(error)
+    return _redact(text or type(error).__name__, *(str(getattr(auth, name, None) or "") for name in ("communityName", "authKey", "privKey")))
+
+
+def _is_timeout(error_indication: Any) -> bool:
+    return "timeout" in str(error_indication).lower()
+
+
+def extend_engine_deadline(engine: Any, extra_seconds: float) -> None:
+    """Give the walks of this check more time, for a pause between two samples. Before the first walk
+    the time has not begun, and there is nothing to extend."""
+    deadline = engine.getUserContext(_DEADLINE)
+    if deadline is not None and extra_seconds > 0:
+        engine.setUserContext(**{_DEADLINE: deadline + extra_seconds})
+
+
+async def _walk(
+    engine: Any, auth: Any, transport: Any, context: Any, base_oid: str, *, max_rows: int, allow_bulk: bool = True,
+) -> WalkResult:
+    """See ``_walk_column``. A table that ends within the last answer may have a few more than max_rows."""
     base_tuple = tuple(int(part) for part in base_oid.split("."))
     results: list[tuple[tuple[int, ...], Any]] = []
     if _incomplete(engine):
-        return results
+        return WalkResult(results, "not_asked", "设备此前已停止响应")
     if engine.getUserContext(_DEADLINE) is None:
         engine.setUserContext(**{_DEADLINE: time.monotonic() + _WALK_SECONDS})
-    bulk = getattr(auth, "mpModel", 1) != 0 and not engine.getUserContext(_NO_BULK)
+    bulk = allow_bulk and getattr(auth, "mpModel", 1) != 0 and not engine.getUserContext(_NO_BULK)
     current = base_tuple
+    asked = False
     while len(results) < max_rows:
         if time.monotonic() > engine.getUserContext(_DEADLINE):
             engine.setUserContext(**{_SILENT: True})
-            break
+            return WalkResult(results, "timeout" if asked else "not_asked", "已超出本次采集的遍历时间")
         start = ObjectType(ObjectIdentity(".".join(str(part) for part in current)))
+        asked = True
         if bulk:
             answer = await bulkCmd(engine, auth, transport, context, 0, _BULK_ROWS, start, lookupMib=False)
         else:
@@ -350,17 +387,70 @@ async def _walk_column(
                 bulk = False
                 engine.setUserContext(**{_NO_BULK: True})
                 continue
-            if "timeout" in str(error_indication).lower():
+            if _is_timeout(error_indication):
                 engine.setUserContext(**{_SILENT: True})
-            break
+                return WalkResult(results, "timeout", _describe(auth, error_indication))
+            if not error_indication and error_status and int(error_status) == _NO_SUCH_NAME:  # how SNMP v1 says "the end"
+                return WalkResult(results, "complete" if results else "no_such")
+            return WalkResult(results, "error", _describe(auth, error_indication or error_status or "设备返回了空响应"))
         for row in table:  # a table: rows of columns, and one column was asked for
             oid, value = row[0]
             oid_tuple = tuple(int(part) for part in oid)
-            if oid_tuple[: len(base_tuple)] != base_tuple or isinstance(value, _END_MARKERS) or oid_tuple <= current:
-                return results
+            if oid_tuple[: len(base_tuple)] != base_tuple or isinstance(value, _END_MARKERS):
+                return WalkResult(results, "complete" if results else "no_such")
+            if oid_tuple <= current:
+                return WalkResult(results, "error", "设备返回的 OID 没有递增")
             results.append((oid_tuple, value))
             current = oid_tuple
-    return results[:max_rows]
+    return WalkResult(results[:max_rows], "truncated")
+
+
+async def _walk_column(
+    engine: Any, auth: Any, transport: Any, context: Any, base_oid: str, *, max_rows: int = _MAX_WALK_ROWS,
+) -> list[tuple[tuple[int, ...], Any]]:
+    """Walk a single MIB column, returning (oid_tuple, value) pairs within base_oid's subtree.
+
+    Reads many rows per request (GETBULK), or one (GETNEXT) for SNMP v1 and for devices that do not
+    answer GETBULK. A device that stops answering, or takes too long for all its tables together, is
+    not asked for the rest: each column would wait for the timeout again. _incomplete() tells.
+    """
+    return (await _walk(engine, auth, transport, context, base_oid, max_rows=max_rows)).rows
+
+
+async def walk_column_detailed(
+    engine: Any, auth: Any, transport: Any, context: Any, base_oid: str, *, max_rows: int = _MAX_WALK_ROWS, allow_bulk: bool = True,
+) -> WalkResult:
+    """``_walk_column`` that also says how it ended. It never raises, and never returns more than
+    ``max_rows``: whoever gets that many is told that there may be more."""
+    try:
+        result = await _walk(engine, auth, transport, context, base_oid, max_rows=max_rows, allow_bulk=allow_bulk)
+    except Exception as error:
+        return WalkResult([], "error", _describe(auth, error))
+    return WalkResult(result.rows[:max_rows], "truncated") if len(result.rows) >= max_rows else result
+
+
+async def get_one_detailed(engine: Any, auth: Any, transport: Any, context: Any, oid: str) -> GetResult:
+    """Read one value. Like a walk it does not ask a device that has stopped answering; it never raises."""
+    if _incomplete(engine):
+        return GetResult(None, "not_asked", "设备此前已停止响应")
+    deadline = engine.getUserContext(_DEADLINE)
+    if deadline is not None and time.monotonic() > deadline:
+        return GetResult(None, "not_asked", "已超出本次采集的遍历时间")
+    try:
+        error_indication, error_status, _error_index, var_binds = await getCmd(
+            engine, auth, transport, context, ObjectType(ObjectIdentity(oid)), lookupMib=False,
+        )
+    except Exception as error:
+        return GetResult(None, "error", _describe(auth, error))
+    if _is_timeout(error_indication):
+        engine.setUserContext(**{_SILENT: True})
+        return GetResult(None, "timeout", _describe(auth, error_indication))
+    if not error_indication and error_status and int(error_status) == _NO_SUCH_NAME:
+        return GetResult(None, "no_such")
+    if error_indication or error_status or not var_binds:
+        return GetResult(None, "error", _describe(auth, error_indication or error_status or "设备返回了空响应"))
+    value = var_binds[0][1]
+    return GetResult(None, "no_such") if isinstance(value, _END_MARKERS) else GetResult(value, "ok")
 
 
 async def _get_one(engine: Any, auth: Any, transport: Any, context: Any, oid: str) -> Any | None:
