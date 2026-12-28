@@ -20,6 +20,7 @@ from app.core.ops_reports import find_down_ancestor
 from app.core.platform_events import BASELINE_RULE, WINDOW_SECONDS, PlatformEvent, PlatformEventEngine
 from app.core.platform_notices import RECOVERY_KEEP_SECONDS
 from app.core.result_gate import ResultGate, Ticket, held
+from app.core.snmp_inspection import RULE_PREFIX as SNMP_INSPECTION_RULES
 from app.core.storage_guard import RULE_PREFIX as STORAGE_RULES
 from app.integrations.wechat import WeChatNotifier
 from app.utils.database import MonitorDatabase
@@ -318,7 +319,7 @@ class AlertEngine:
             return
         try:
             rows = [row for row in self._state_store.list_platform_events(open_only=True, limit=500)
-                    if not str(row["rule_key"]).startswith(STORAGE_RULES)]
+                    if not str(row["rule_key"]).startswith((STORAGE_RULES, SNMP_INSPECTION_RULES))]
             unheard = self._state_store.undelivered_platform_recoveries(
                 (datetime.now() - timedelta(seconds=RECOVERY_KEEP_SECONDS)).isoformat(timespec="seconds"))
             told = self._stored_told(self._state_store.load_app_state().get(_PLATFORM_TOLD))

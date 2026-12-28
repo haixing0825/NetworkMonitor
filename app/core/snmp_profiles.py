@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+
+from app.core.snmp_inspection.readonly_guard import validate_custom_profile_raw
+
+_logger = logging.getLogger("network_monitor.snmp_inspection")
 
 # Built-in vendor profiles keyed by enterprise OID prefix under 1.3.6.1.4.1.
 # More specific prefixes (e.g. Huawei iBMC 2011.2.235.) are matched before
@@ -412,14 +417,17 @@ def load_custom_profiles(path: Path) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         try:
+            validate_custom_profile_raw(item)  # the file may have been edited by hand
             profiles.append(normalize_oid_profile(item))
-        except ValueError:
-            continue
+        except ValueError as error:
+            _logger.warning("已忽略不合规的自定义 OID 模板 %r：%s", str(item.get("label") or item.get("id") or "")[:60], error)
     return profiles
 
 
 def save_custom_profiles(path: Path, profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Atomically persist custom OID profiles and refresh the in-memory registry."""
+    for profile in profiles:
+        validate_custom_profile_raw(profile)
     normalized = [normalize_oid_profile(p) for p in profiles]
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = [serialize_oid_profile(p) for p in normalized]

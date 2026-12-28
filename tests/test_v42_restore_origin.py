@@ -339,11 +339,11 @@ class ChangedAfterACutRestoreTests(_Origin):
     def test_newer_versions_put_to_use_since(self) -> None:
         self._start()
         self._write_row()
-        self._sql("PRAGMA user_version = 5")
+        self._sql(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
         newer = {"config_version": CONFIG_VERSION + 1, "k": "newer"}
         self.settings.write_text(json.dumps(newer), encoding="utf-8")
         self._assert_kept("monitor.db", f"v{SCHEMA_VERSION + 1}", "settings.json", f"v{CONFIG_VERSION + 1}")
-        self.assertEqual(self._db_state()[1:], (5, 21))
+        self.assertEqual(self._db_state()[1:], (SCHEMA_VERSION + 1, 21))
         self.assertEqual(json.loads(self.settings.read_text("utf-8")), newer)
 
     def test_any_change_of_the_database(self) -> None:
@@ -366,7 +366,7 @@ class ChangedAfterACutRestoreTests(_Origin):
 
         def newer() -> None:
             self._foreign(range(1, 34))
-            self._sql("PRAGMA user_version = 5")
+            self._sql(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
 
         for number in (1, 2, 3):  # nothing, settings.json, all of the config is back
             for change in (row, wal, other, newer):
@@ -528,7 +528,7 @@ class IncompleteRecordTests(_Origin):
                 self.assertEqual(self._files(), before)
 
     def test_journal_parts_that_contradict(self) -> None:
-        for change in (lambda s: s["migrated_db"].update(user_version=5), lambda s: s.update(format=1),
+        for change in (lambda s: s["migrated_db"].update(user_version=SCHEMA_VERSION + 1), lambda s: s.update(format=1),
                        lambda s: s.update(components=["database"])):
             self._reset()
             self._v3_db()
@@ -612,7 +612,7 @@ class IncompleteRecordTests(_Origin):
             ("older format with newer fields", lambda s: s.update(format=1)),
             ("not an upgrade", lambda s: s.update(schema_from=s["schema_to"], config_from=s["config_to"])),
             ("backwards", lambda s: s.update(schema_from=9)),
-            ("float version", lambda s: s.update(schema_to=4.0)),
+            ("float version", lambda s: s.update(schema_to=float(s["schema_to"]))),
             ("scope without the database", lambda s: s.update(components=["config"])),
             ("source without the database", lambda s: s.update(source={})),
             ("unknown component", lambda s: s.update(components=["config", "database", "x"])),

@@ -225,7 +225,7 @@ class MultiChannelWebhookTests(unittest.TestCase):
         self.assertTrue(len(sign) > 10)
 
         logger, _buf = _make_logger("test-feishu")
-        fake_resp = mock.Mock(json=mock.Mock(return_value={"code": 0}))
+        fake_resp = mock.Mock(status_code=200, json=mock.Mock(return_value={"code": 0}))
         with mock.patch("requests.post", return_value=fake_resp) as post_mock:
             ok = FeishuNotifier("https://open.feishu.cn/hook/abc", logger, secret="fs-secret").send_markdown(
                 '# <font color="warning">网哨告警</font>\n> **故障对象**：核心路由'
@@ -270,7 +270,7 @@ class MultiChannelWebhookTests(unittest.TestCase):
             "custom_webhook_enabled": True,
             "custom_webhook_url": "https://ops.internal/hook",
         }
-        ok_resp = mock.Mock(json=mock.Mock(return_value={"errcode": 0, "code": 0}))
+        ok_resp = mock.Mock(status_code=200, json=mock.Mock(return_value={"errcode": 0, "code": 0}))
         with mock.patch("requests.post", return_value=ok_resp) as post_mock:
             delivered = MultiChannelNotifier(settings, logger).send_markdown("# 网哨告警\n> **故障对象**：SW1")
         self.assertTrue(delivered)

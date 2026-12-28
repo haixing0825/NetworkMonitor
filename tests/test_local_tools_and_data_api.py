@@ -187,6 +187,19 @@ class ToolsRouteTests(ToolsDataHarness):
         probe = self.post("/api/local/tools/oid-profiles/probe", {"address": "-oX", "profile": created})
         self.assertEqual(probe.status_code, 400)
 
+    def test_oid_profiles_with_unknown_fields_or_foreign_oids_are_refused_before_anything_is_sent(self) -> None:
+        good = {"label": "国产A", "enterprise_prefixes": "1.3.6.1.4.1.99999", "cpu_oids": "1.3.6.1.4.1.99999.1.1"}
+        with mock.patch("app.web.routers.tools_data.snmp_check.probe_oid_profile", return_value={"ok": True}) as probe:
+            for change in ({"set_oids": ["1.3.6.1.2.1.1.5.0"]}, {"cpu_oids": "1.3.6.1.4.1.99999"}, {"cpu_oids": "1.3.6.1.6.3.1"}):
+                with self.subTest(change=change):
+                    bad = {**good, **change}
+                    self.assertEqual(self.post("/api/local/tools/oid-profiles", bad).status_code, 400)
+                    body = {"address": "192.0.2.1", "profile": bad}
+                    self.assertEqual(self.post("/api/local/tools/oid-profiles/probe", body).status_code, 400)
+            probe.assert_not_called()
+            self.assertEqual(self.post("/api/local/tools/oid-profiles/probe", {"address": "192.0.2.1", "profile": good}).json(), {"ok": True})
+        self.assertEqual(self.client.get("/api/local/tools/oid-profiles").json(), [])
+
     def test_ssh_credentials_never_return_passwords(self) -> None:
         self.assertEqual(self.post("/api/local/tools/ssh-credentials", {"name": "ro", "username": "u"}).status_code, 400)
         cred = self.post("/api/local/tools/ssh-credentials", {"name": "ro", "username": "u", "password": "pw!"}).json()["credential"]
@@ -277,6 +290,13 @@ class DataRouteTests(ToolsDataHarness):
                             "settings.json": "{}"})
         r = self._import(bundle, "?dry_run=true")
         self.assertEqual(r.json()["targets"], 1)
+        self.assertEqual(len(self.rt.get_state_snapshot()["targets"]), 2)
+
+    def test_a_bundle_with_a_forbidden_template_is_not_imported(self) -> None:
+        targets = json.dumps([{"name": "A", "address": "10.1.1.1", "check_type": "ping"}])
+        bundle = self._zip({"targets.json": targets, "settings.json": "{}", "custom_oid_profiles.json": json.dumps([{"label": "x", "action": "set"}])})
+        for query in ("", "?dry_run=true"):
+            self.assertEqual(self._import(bundle, query).status_code, 400)
         self.assertEqual(len(self.rt.get_state_snapshot()["targets"]), 2)
 
     def test_bundle_import_refuses_bombs_garbage_and_oversize(self) -> None:

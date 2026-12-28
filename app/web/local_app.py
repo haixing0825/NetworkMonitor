@@ -37,6 +37,7 @@ from app.web.routers.settings_system import build_settings_system_router
 from app.web.routers.targets import build_targets_router
 from app.web.routers.tools_data import build_tools_data_router
 from app.web.routers.platform_health import build_platform_health_router
+from app.web.routers.snmp_inspections import build_snmp_inspections_router
 from app.web.diag_stream import LiveDiagManager
 from app.web.security_shared import content_security_policy, mask_settings_secrets, spa_content_security_policy
 
@@ -289,6 +290,7 @@ def create_local_app(
         build_maintenance_router(runtime, targets_edit_lock),
         build_tools_data_router(runtime, diag, targets_edit_lock),
         build_platform_health_router(runtime),
+        build_snmp_inspections_router(runtime, targets_edit_lock),
     ):
         app.include_router(extra_router, prefix="/api/local", dependencies=[Depends(auth.verify_request)])
 

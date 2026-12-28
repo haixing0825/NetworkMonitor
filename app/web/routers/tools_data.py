@@ -49,6 +49,7 @@ from app.core.availability import NO_DATA, local_spans
 from app.core.import_conflicts import Matched, find_conflicts, mark, match_configuration, with_identity
 from app.core.maintenance import absorb_muted_until, group_ref, parse_windows, window_to_dict
 from app.core import port_scan
+from app.core.snmp_inspection.readonly_guard import validate_config_bundle, validate_custom_profile_raw
 from app.core.snmp_profiles import (
     VENDOR_PROFILES,
     load_custom_profiles,
@@ -248,6 +249,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
                 raise HTTPException(status_code=404, detail="模板不存在。")
             new_id = profile_id or f"custom_{uuid.uuid4().hex[:8]}"
             try:
+                validate_custom_profile_raw({**body, "id": new_id})
                 draft = normalize_oid_profile({**body, "id": new_id})
             except ValueError as error:
                 raise _bad(str(error)) from None
@@ -265,7 +267,9 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         if not is_safe_host_argument(address):
             raise _bad("设备地址不合法。")
         try:
-            profile = normalize_oid_profile(body.get("profile") or {})
+            raw = body.get("profile") or {}
+            validate_custom_profile_raw(raw)  # before anything is sent to the device
+            profile = normalize_oid_profile(raw)
             port = int(body.get("port", 161))
         except (TypeError, ValueError) as error:
             raise _bad(str(error)) from None
@@ -726,6 +730,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "bundle.zip"
                 path.write_bytes(data)
+                validate_config_bundle(path, max_member_bytes=MAX_IMPORT_BYTES)
                 return import_config_bundle(path, max_member_bytes=MAX_IMPORT_BYTES)
 
         try:

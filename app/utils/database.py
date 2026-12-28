@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -15,12 +16,163 @@ from app.core.availability import CYCLES_PER_RESULT, Shares, local_spans, measur
 from app.core.identity import Alias, Known, Plan, Triple, ranges_by_key
 from app.core.result_kinds import KIND_LABELS, ensure_kind
 from app.utils import identity_store
-from app.utils.history_cleanup import Cleanup, Limits
+from app.utils.history_cleanup import BATCH_ROWS, PAUSE_SECONDS, Cleanup, Limits, pause
 from app.version import APP_VERSION
 
 _CLEANUP_STATUS = "history_cleanup"
 WAL_KEEP_BYTES = 64 * 1024 * 1024  # what is left of a WAL that had to grow for a while
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+
+# The SNMP inspection (schema v5). Foreign keys are off in this database and stay off, so nothing here
+# relies on them: ``cleanup_snmp_inspections`` deletes the children of a run itself. A TEXT PRIMARY KEY
+# may be NULL in SQLite unless it says NOT NULL, and one NULL run_id would hide every orphan.
+_SNMP_INSPECTION_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS snmp_readonly_confirmations (
+        target_ref TEXT NOT NULL PRIMARY KEY,
+        target_key TEXT NOT NULL,
+        device_role TEXT NOT NULL DEFAULT 'other',
+        credential_fingerprint TEXT NOT NULL,
+        approved_custom_profiles_json TEXT NOT NULL DEFAULT '{}',
+        confirmed_at TEXT NOT NULL,
+        confirmed_by TEXT NOT NULL DEFAULT '本地管理员',
+        note TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS snmp_inspection_plans (
+        plan_id TEXT NOT NULL PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        effective_from TEXT NOT NULL,
+        schedule_times_json TEXT NOT NULL,
+        scope_type TEXT NOT NULL,
+        scope_refs_json TEXT NOT NULL,
+        metrics_json TEXT NOT NULL,
+        report_mode TEXT NOT NULL DEFAULT 'summary',
+        max_segments_per_batch INTEGER NOT NULL DEFAULT 6,
+        channels_json TEXT NOT NULL DEFAULT '[]',
+        hide_address INTEGER NOT NULL DEFAULT 1,
+        send_when_all_normal INTEGER NOT NULL DEFAULT 1,
+        cutoff_minutes INTEGER NOT NULL DEFAULT 5,
+        catchup_enabled INTEGER NOT NULL DEFAULT 1,
+        catchup_window_minutes INTEGER NOT NULL DEFAULT 60,
+        retention_days INTEGER NOT NULL DEFAULT 30,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS snmp_inspection_runs (
+        run_id TEXT NOT NULL PRIMARY KEY,
+        plan_id TEXT NOT NULL,
+        plan_name TEXT NOT NULL,
+        trigger_kind TEXT NOT NULL,
+        plan_date TEXT NOT NULL,
+        slot_time TEXT NOT NULL DEFAULT '',
+        scheduled_at TEXT,
+        started_at TEXT NOT NULL,
+        cutoff_at TEXT NOT NULL,
+        finished_at TEXT,
+        purge_after TEXT NOT NULL,
+        crash_retry_count INTEGER NOT NULL DEFAULT 0,
+        collection_status TEXT NOT NULL,
+        delivery_status TEXT NOT NULL DEFAULT 'not_sent',
+        skip_reason TEXT NOT NULL DEFAULT '',
+        report_mode TEXT NOT NULL,
+        hide_address INTEGER NOT NULL DEFAULT 1,
+        send_on_complete INTEGER NOT NULL DEFAULT 1,
+        summary_counts_json TEXT NOT NULL DEFAULT '{}',
+        config_snapshot_json TEXT NOT NULL DEFAULT '{}'
+    )
+    """,
+    # One run for each slot of a plan. A run that crashed, or was skipped during a pause, gives its slot back.
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_snmp_runs_claim
+    ON snmp_inspection_runs(plan_id, plan_date, slot_time)
+    WHERE trigger_kind IN ('scheduled', 'catchup')
+        AND slot_time <> ''
+        AND collection_status NOT IN ('aborted_crash', 'skipped_paused')
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_snmp_runs_plan_time ON snmp_inspection_runs(plan_id, started_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_snmp_runs_purge ON snmp_inspection_runs(purge_after)",
+    """
+    CREATE TABLE IF NOT EXISTS snmp_inspection_items (
+        run_id TEXT NOT NULL,
+        target_ref TEXT NOT NULL,
+        asset_id TEXT NOT NULL DEFAULT '',
+        target_key TEXT NOT NULL,
+        target_name TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        target_group TEXT NOT NULL DEFAULT '默认',
+        target_addr TEXT NOT NULL,
+        device_role TEXT NOT NULL DEFAULT 'other',
+        collection_status TEXT NOT NULL,
+        conclusion TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        in_maintenance INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT,
+        finished_at TEXT,
+        latency_ms REAL,
+        uptime_ticks INTEGER,
+        error_kind TEXT NOT NULL DEFAULT '',
+        error_msg TEXT NOT NULL DEFAULT '',
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        diff_json TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (run_id, target_ref)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS snmp_inspection_reports (
+        run_id TEXT NOT NULL,
+        report_mode TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        segment_index INTEGER NOT NULL,
+        segment_total INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        content_markdown TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, report_mode, channel, segment_index)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS snmp_inspection_deliveries (
+        delivery_id TEXT NOT NULL PRIMARY KEY,
+        send_batch_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        is_resend INTEGER NOT NULL DEFAULT 0,
+        channel TEXT NOT NULL,
+        webhook_hash TEXT NOT NULL DEFAULT '',
+        report_mode TEXT NOT NULL,
+        segment_index INTEGER NOT NULL,
+        segment_total INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        retryable INTEGER NOT NULL DEFAULT 1,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        last_error TEXT NOT NULL DEFAULT '',
+        expires_at TEXT NOT NULL,
+        next_retry_at TEXT,
+        sent_at TEXT,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_snmp_deliveries_seg
+    ON snmp_inspection_deliveries(send_batch_id, channel, segment_index)
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_snmp_deliveries_run ON snmp_inspection_deliveries(run_id, channel, segment_index)",
+    "CREATE INDEX IF NOT EXISTS idx_snmp_deliveries_retry ON snmp_inspection_deliveries(status, next_retry_at)",
+)
+# The *_json columns that hold a list; the others hold an object.
+_SNMP_JSON_LISTS = {
+    ("snmp_inspection_plans", "schedule_times_json"), ("snmp_inspection_plans", "scope_refs_json"),
+    ("snmp_inspection_plans", "metrics_json"), ("snmp_inspection_plans", "channels_json"),
+    ("snmp_inspection_items", "tags_json"),
+}
+_SNMP_RUN_CHILDREN = ("snmp_inspection_deliveries", "snmp_inspection_reports", "snmp_inspection_items")
+_SNMP_PURGEABLE = """purge_after < ? AND collection_status <> 'running' AND NOT EXISTS (
+    SELECT 1 FROM snmp_inspection_deliveries d WHERE d.run_id = r.run_id AND d.status IN ('pending', 'sending'))"""
 
 
 def schema_state() -> dict[str, str]:
@@ -228,6 +380,8 @@ def apply_schema(connection: sqlite3.Connection) -> None:
     )
     connection.execute("CREATE INDEX IF NOT EXISTS idx_notification_log_time ON notification_log(sent_at)")
     identity_store.create_tables(connection)
+    for statement in _SNMP_INSPECTION_SCHEMA:
+        connection.execute(" ".join(statement.split()))  # SQLite keeps the text as it is
     now = datetime.now().isoformat(timespec="seconds")
     connection.executemany(
         """INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
@@ -240,6 +394,106 @@ def apply_schema(connection: sqlite3.Connection) -> None:
     if current_version < SCHEMA_VERSION:
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     connection.commit()
+
+
+def _snmp_values(connection: sqlite3.Connection, table: str, row: dict[str, Any], *, fixed: tuple[str, ...] = ()) -> dict[str, Any]:
+    """``row`` as it is stored: ``*_json`` columns as text. A column the table does not have, or one of
+    ``fixed``, is an error and not dropped in silence."""
+    known = {str(column[1]) for column in connection.execute(f"PRAGMA table_info({table})")} - set(fixed)
+    if unknown := sorted(set(row) - known):
+        raise ValueError(f"{table} 不能写入字段：{', '.join(unknown)}")
+    values = dict(row)
+    for name, value in row.items():
+        if name.endswith("_json"):
+            if isinstance(value, str):
+                json.loads(value)  # already encoded; ValueError if it is not
+            else:
+                values[name] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return values
+
+
+def _snmp_insert(connection: sqlite3.Connection, table: str, row: dict[str, Any]) -> None:
+    values = _snmp_values(connection, table, row)
+    connection.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})", tuple(values.values()))
+
+
+def _snmp_update(connection: sqlite3.Connection, table: str, key: str, value: str, patch: dict[str, Any]) -> bool:
+    """Whether the row is there."""
+    values = _snmp_values(connection, table, patch, fixed=(key,))
+    sets = ", ".join(f"{name} = ?" for name in values) or f"{key} = {key}"
+    return connection.execute(f"UPDATE {table} SET {sets} WHERE {key} = ?", (*values.values(), value)).rowcount == 1
+
+
+def _snmp_upsert(connection: sqlite3.Connection, table: str, key: str, row: dict[str, Any], *, keep: tuple[str, ...] = ()) -> None:
+    """Columns that ``row`` leaves out, and those of ``keep``, stay as they are in a row that exists."""
+    values = _snmp_values(connection, table, row)
+    sets = ", ".join(f"{name} = excluded.{name}" for name in values if name != key and name not in keep)
+    connection.execute(
+        f"INSERT INTO {table} ({', '.join(values)}) VALUES ({', '.join('?' * len(values))}) "
+        f"ON CONFLICT({key}) DO UPDATE SET {sets}", tuple(values.values()))
+
+
+def _snmp_select(connection: sqlite3.Connection, table: str, rest: str = "", params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    """Rows with their ``*_json`` columns decoded; what is damaged reads as empty."""
+    cursor = connection.execute(f"SELECT {table}.* FROM {table} {rest}", params)
+    names = [column[0] for column in cursor.description]
+    rows = [dict(zip(names, values, strict=True)) for values in cursor]
+    for row in rows:
+        for name in names:
+            if name.endswith("_json"):
+                kind: type = list if (table, name) in _SNMP_JSON_LISTS else dict
+                try:
+                    value = json.loads(row[name])
+                except (TypeError, ValueError):
+                    value = None
+                row[name] = value if isinstance(value, kind) else kind()
+    return rows
+
+
+def cleanup_snmp_inspections(
+    connection: sqlite3.Connection, now_iso: str, *, batch_limit: int = 200,
+    stop: Callable[[], bool] | None = None, turn: AbstractContextManager[Any] | None = None,
+) -> int:
+    """Delete the SNMP inspections whose ``purge_after`` is over; returns how many runs.
+
+    In short transactions, each complete in itself and each within ``turn``, like ``history_cleanup.Cleanup``.
+    A run that is still running, or still has something to send, stays. ``connection`` must not be
+    inside a transaction.
+    """
+    turn = turn if turn is not None else nullcontext()
+    stopped = stop if stop is not None else lambda: False
+    limit, removed = max(1, int(batch_limit)), 0
+    find = f"""SELECT run_id, (SELECT COUNT(*) FROM snmp_inspection_items i WHERE i.run_id = r.run_id)
+        FROM snmp_inspection_runs r WHERE {_SNMP_PURGEABLE} ORDER BY purge_after LIMIT ?"""
+    while not stopped():
+        if not connection.execute(find, (now_iso, 1)).fetchall():
+            break
+        with turn:
+            connection.execute("BEGIN IMMEDIATE")
+            begin = time.monotonic()
+            with connection:
+                # Asked again in here: someone may have resent an old report in the meantime.
+                batch: list[tuple[str]] = []
+                rows = 0
+                for run_id, items in connection.execute(find, (now_iso, limit)).fetchall():
+                    batch.append((run_id,))
+                    rows += 1 + items
+                    if rows >= BATCH_ROWS:
+                        break
+                for table in (*_SNMP_RUN_CHILDREN, "snmp_inspection_runs"):
+                    connection.executemany(f"DELETE FROM {table} WHERE run_id = ?", batch)
+            seconds = time.monotonic() - begin
+        removed += len(batch)
+        pause(max(PAUSE_SECONDS, seconds))  # whoever waits for the database gets it now
+    orphan = "run_id NOT IN (SELECT run_id FROM snmp_inspection_runs)"
+    if not stopped() and any(connection.execute(f"SELECT 1 FROM {table} WHERE {orphan} LIMIT 1").fetchone()
+                             for table in _SNMP_RUN_CHILDREN):
+        with turn:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                for table in _SNMP_RUN_CHILDREN:
+                    connection.execute(f"DELETE FROM {table} WHERE {orphan}")
+    return removed
 
 
 class _Turn:
@@ -479,11 +733,17 @@ class MonitorDatabase:
             connection.close()
         return str(row[0]) if row else None
 
-    def list_platform_events(self, *, open_only: bool = False, closed_only: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+    def list_platform_events(
+        self, *, open_only: bool = False, closed_only: bool = False, limit: int = 50, without_prefix: str = "",
+    ) -> list[dict[str, Any]]:
         """Newest first; ``affected`` is the list of check names stored with the event.
-        With ``open_only`` each row also has ``state``: what else was stored for a restart."""
-        where = "WHERE closed_at IS NULL" if open_only else "WHERE closed_at IS NOT NULL" if closed_only else ""
-        return self._platform_event_rows(where, (), limit, with_state=open_only)
+        With ``open_only`` each row also has ``state``: what else was stored for a restart.
+        ``without_prefix``: leave out the events whose rule key begins with it; they do not count for ``limit``."""
+        conditions = ["closed_at IS NULL"] if open_only else ["closed_at IS NOT NULL"] if closed_only else []
+        if without_prefix:
+            conditions.append("substr(rule_key, 1, length(?)) <> ?")  # LIKE would take "_" for any character
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return self._platform_event_rows(where, (without_prefix,) * 2 if without_prefix else (), limit, with_state=open_only)
 
     def _platform_event_rows(
         self, where: str, params: tuple[Any, ...], limit: int, *, with_state: bool,
@@ -728,6 +988,140 @@ class MonitorDatabase:
         finally:
             connection.close()
         return int(count), self.list_notifications(1, failed_only=True)[0] if count else None
+
+    # --- SNMP inspection -------------------------------------------------------------------------------
+
+    @contextmanager
+    def _snmp_write(self) -> Iterator[sqlite3.Connection]:
+        """One write transaction in this program's turn."""
+        with closing(self._connect()) as connection, self._write_turn():
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                yield connection
+
+    def upsert_readonly_confirmation(self, row: dict[str, Any]) -> None:
+        with self._snmp_write() as connection:
+            _snmp_upsert(connection, "snmp_readonly_confirmations", "target_ref", row)
+
+    def delete_readonly_confirmations(self, target_refs: list[str]) -> int:
+        with self._snmp_write() as connection:
+            return sum(connection.execute("DELETE FROM snmp_readonly_confirmations WHERE target_ref = ?", (ref,)).rowcount
+                       for ref in target_refs)
+
+    def list_readonly_confirmations(self) -> dict[str, dict[str, Any]]:
+        """By ``target_ref``."""
+        with closing(self._connect()) as connection:
+            return {row["target_ref"]: row for row in _snmp_select(connection, "snmp_readonly_confirmations")}
+
+    def save_snmp_plan(self, plan: dict[str, Any]) -> None:
+        """Create or change a plan. Of one that exists, ``created_at`` and what ``plan`` leaves out stay."""
+        with self._snmp_write() as connection:
+            _snmp_upsert(connection, "snmp_inspection_plans", "plan_id", plan, keep=("created_at",))
+
+    def get_snmp_plan(self, plan_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as connection:
+            return next(iter(_snmp_select(connection, "snmp_inspection_plans", "WHERE plan_id = ?", (plan_id,))), None)
+
+    def list_snmp_plans(self) -> list[dict[str, Any]]:
+        with closing(self._connect()) as connection:
+            return _snmp_select(connection, "snmp_inspection_plans", "ORDER BY created_at, plan_id")
+
+    def delete_snmp_plan(self, plan_id: str) -> bool:
+        """Its runs stay until their own ``purge_after``."""
+        with self._snmp_write() as connection:
+            return connection.execute("DELETE FROM snmp_inspection_plans WHERE plan_id = ?", (plan_id,)).rowcount == 1
+
+    def claim_snmp_run(self, run: dict[str, Any]) -> bool:
+        """Store a new run; False if its slot already has one. Anything else that is wrong with the row
+        raises, which an INSERT OR IGNORE would have hidden as a slot that is taken."""
+        try:
+            with self._snmp_write() as connection:
+                _snmp_insert(connection, "snmp_inspection_runs", run)
+        except sqlite3.IntegrityError as error:
+            if str(error).startswith("UNIQUE constraint failed"):
+                return False
+            raise
+        return True
+
+    def finalize_snmp_run_atomic(
+        self, run_id: str, run_patch: dict[str, Any], items: list[dict[str, Any]], reports: list[dict[str, Any]],
+        deliveries: list[dict[str, Any]],
+    ) -> None:
+        """How a run ended, with its results, its report and what is to be sent: all of it or nothing.
+        With an empty ``run_patch`` it only adds rows to a run, as for a report that is sent again."""
+        with self._snmp_write() as connection:
+            if not _snmp_update(connection, "snmp_inspection_runs", "run_id", run_id, run_patch):
+                raise ValueError("SNMP 巡检批次不存在")
+            for table, rows in (("snmp_inspection_items", items), ("snmp_inspection_reports", reports),
+                                ("snmp_inspection_deliveries", deliveries)):
+                for row in rows:
+                    _snmp_insert(connection, table, {**row, "run_id": run_id})
+
+    def claim_snmp_delivery(self, delivery_id: str, now_iso: str) -> bool:
+        """Mark it as being sent, before anything is sent; False if someone else has done so or it is settled.
+        Whether another attempt is still allowed (``retryable``, ``max_attempts``, ``expires_at``) is for the caller."""
+        with self._snmp_write() as connection:
+            return connection.execute(
+                """UPDATE snmp_inspection_deliveries SET status = 'sending', attempts = attempts + 1, updated_at = ?
+                WHERE delivery_id = ? AND status IN ('pending', 'failed')""", (now_iso, delivery_id)).rowcount == 1
+
+    def update_snmp_delivery(self, delivery_id: str, patch: dict[str, Any]) -> None:
+        with self._snmp_write() as connection:
+            if not _snmp_update(connection, "snmp_inspection_deliveries", "delivery_id", delivery_id,
+                                {"updated_at": self._timestamp(), **patch}):
+                raise ValueError("SNMP 巡检投递记录不存在")
+
+    def list_snmp_runs(self, filters: dict[str, Any]) -> list[dict[str, Any]]:
+        """The newest first. Filters, all optional: ``plan_id``, ``date_from`` and ``date_to`` (days of the plan,
+        both included), ``collection_status``, ``delivery_status``, ``limit`` (50, at most 500) and ``offset``."""
+        conditions = {"plan_id": "plan_id = ?", "date_from": "plan_date >= ?", "date_to": "plan_date <= ?",
+                      "collection_status": "collection_status = ?", "delivery_status": "delivery_status = ?"}
+        if unknown := sorted(set(filters) - conditions.keys() - {"limit", "offset"}):
+            raise ValueError(f"不支持的筛选条件：{', '.join(unknown)}")
+        used = [name for name in conditions if filters.get(name) not in (None, "")]
+        where = f"WHERE {' AND '.join(conditions[name] for name in used)}" if used else ""
+        limit = min(500, max(1, int(filters.get("limit") or 50)))
+        offset = max(0, int(filters.get("offset") or 0))
+        with closing(self._connect()) as connection:
+            return _snmp_select(connection, "snmp_inspection_runs", f"{where} ORDER BY started_at DESC, run_id LIMIT ? OFFSET ?",
+                                (*(filters[name] for name in used), limit, offset))
+
+    def get_snmp_run_detail(self, run_id: str) -> dict[str, Any] | None:
+        """The run with its ``items``, ``reports`` and ``deliveries``."""
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")  # all four as of the same moment
+            runs = _snmp_select(connection, "snmp_inspection_runs", "WHERE run_id = ?", (run_id,))
+            if not runs:
+                return None
+            order = {"items": "target_ref", "reports": "report_mode, channel, segment_index",
+                     "deliveries": "is_resend, send_batch_id, channel, segment_index"}
+            return {**runs[0], **{name: _snmp_select(connection, f"snmp_inspection_{name}", f"WHERE run_id = ? ORDER BY {by}", (run_id,))
+                                  for name, by in order.items()}}
+
+    def list_snmp_deliveries(self, *, statuses: tuple[str, ...] = (), run_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        """In the order in which they were added: those with one of ``statuses``, of ``run_ids`` (None: of all runs)."""
+        if run_ids is not None and not run_ids:
+            return []
+        conditions = [f"{name} IN ({', '.join('?' * len(values))})" for name, values in (("status", statuses), ("run_id", run_ids)) if values]
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        with closing(self._connect()) as connection:
+            return _snmp_select(connection, "snmp_inspection_deliveries", f"{where} ORDER BY rowid", (*statuses, *(run_ids or ())))
+
+    def find_previous_day_valid_items(self, plan_id: str, slot_time: str, prev_date: str) -> dict[str, dict[str, Any]]:
+        """What the same slot of a plan found on another day, by ``target_ref``: only what was really
+        collected. A manual run has no slot, and so nothing to be compared with."""
+        if not slot_time:
+            return {}
+        with closing(self._connect()) as connection:
+            rows = _snmp_select(connection, "snmp_inspection_items", """JOIN snmp_inspection_runs r USING (run_id)
+                WHERE r.plan_id = ? AND r.slot_time = ? AND r.plan_date = ? AND r.trigger_kind IN ('scheduled', 'catchup')
+                AND r.collection_status NOT IN ('running', 'aborted_crash')
+                AND snmp_inspection_items.collection_status = 'valid' ORDER BY r.started_at""", (plan_id, slot_time, prev_date))
+        return {row["target_ref"]: row for row in rows}
+
+    def cleanup_snmp_inspections(self, now_iso: str, *, batch_limit: int = 200, stop: Callable[[], bool] | None = None) -> int:
+        with closing(self._connect()) as connection:
+            return cleanup_snmp_inspections(connection, now_iso, batch_limit=batch_limit, stop=stop, turn=self._write_turn())
 
     def load_incident_notes(self) -> dict[str, str]:
         """Load operator resolution notes keyed by '<target_key>|<started_at>'."""
