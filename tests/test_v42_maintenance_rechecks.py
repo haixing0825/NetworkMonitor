@@ -29,6 +29,7 @@ class RecheckTests(MaintenanceLive):
         self.addCleanup(checker.stop)
         self.slow = threading.Event()
         self.slow.set()
+        self.addCleanup(self.slow.set)
         self.runtime.update_targets([{**A, "interval": 3600}, {**B, "interval": 3600}])
 
     def _checker(self, address: str, **_kw: Any) -> dict[str, Any]:

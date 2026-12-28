@@ -1208,8 +1208,13 @@ class RestoreChoice:
     done: bool = False  # already restored and nothing upgraded since: it would change nothing
 
 
+def _same_place(one: Path, other: Path) -> bool:
+    """Also when one is written with a short name (Windows) or goes through a link."""
+    return one == other or os.path.realpath(one) == os.path.realpath(other)
+
+
 def _candidates_text(root: Path, unless: Path | None = None) -> str:
-    paths = [path for path, _ in _backup_dirs(Path(root) / "data") if path != unless]
+    paths = [path for path, _ in _backup_dirs(Path(root) / "data") if unless is None or not _same_place(path, unless)]
     if not paths:
         return ""
     return ("\n其他升级前备份不会被自动选用。确认要恢复到哪一份后，可以明确指定它的目录"

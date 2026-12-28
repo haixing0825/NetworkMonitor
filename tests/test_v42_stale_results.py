@@ -36,6 +36,13 @@ class _Channel:
         return True
 
 
+def finish(monitor: MonitorEngine) -> None:
+    """Until nothing uses the database any more: Windows does not delete an open file."""
+    monitor.shutdown()
+    monitor._executor.shutdown(wait=True)
+    monitor._platform_executor.shutdown(wait=True)
+
+
 class _Live(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -50,7 +57,7 @@ class _Live(unittest.TestCase):
         self.channel, self.events = _Channel(), queue.Queue()
         self.engine = AlertEngine(self.settings, self.channel, mock.Mock(), self.db)  # type: ignore[arg-type]
         self.monitor = MonitorEngine([dict(A), dict(B)], self.db, self.engine, self.events, mock.Mock())
-        self.addCleanup(self.monitor.shutdown)
+        self.addCleanup(finish, self.monitor)
         beep = mock.patch("app.core.runtime.play_alert_beep")
         self.beep = beep.start()
         self.addCleanup(beep.stop)

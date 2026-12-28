@@ -350,10 +350,12 @@ class ChangedAfterACutRestoreTests(_Origin):
         def row() -> None:
             self._write_row()
 
+        readers: list[sqlite3.Connection] = []
+
         def wal() -> None:
             MonitorDatabase(self.db)  # switches to WAL mode
             reader = sqlite3.connect(self.db)
-            self.addCleanup(reader.close)
+            readers.append(reader)
             reader.execute("BEGIN")
             reader.execute("SELECT COUNT(*) FROM check_history").fetchone()
             self._write_row()
@@ -372,7 +374,11 @@ class ChangedAfterACutRestoreTests(_Origin):
                     with self.subTest(number=number, change=change.__name__, rows=rows):
                         self._start(number, rows)
                         change()
-                        self._assert_kept("monitor.db")
+                        try:
+                            self._assert_kept("monitor.db")
+                        finally:
+                            while readers:  # Windows does not delete an open file
+                                readers.pop().close()
 
     def test_change_after_the_database_was_replaced(self) -> None:
         self._upgrade()
