@@ -20,6 +20,7 @@ from typing import Any, Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
+from app.core.snmp_inspection import RULE_PREFIX as SNMP_INSPECTION_RULES
 from app.core.assets import collect_warranty_warnings
 from app.core.ops_reports import build_ops_report_data
 from app.core.topology import build_topology_graph
@@ -226,11 +227,13 @@ def create_readonly_app(
 
     @app.get("/api/platform-events", dependencies=[Depends(require_session)])
     def platform_events() -> dict[str, Any]:
-        """What the monitor cannot check, by name. The rule keys stay here: they hold addresses."""
+        """What the monitor cannot check, by name. The rule keys stay here: they hold addresses. So do the
+        events of the SNMP inspection: they are for this computer only, and name its plans."""
         database = state().get("database")
 
         def rows(**which: bool) -> list[dict[str, Any]]:
-            found = database.list_platform_events(limit=RECENT_PLATFORM_EVENTS, **which) if database is not None else []
+            found = database.list_platform_events(
+                limit=RECENT_PLATFORM_EVENTS, without_prefix=SNMP_INSPECTION_RULES, **which) if database is not None else []
             return [{name: row[name] for name in ("title", "affected", "opened_at", "closed_at")} for row in found]
 
         return {"open": rows(open_only=True), "recent": rows(closed_only=True)}

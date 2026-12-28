@@ -733,11 +733,17 @@ class MonitorDatabase:
             connection.close()
         return str(row[0]) if row else None
 
-    def list_platform_events(self, *, open_only: bool = False, closed_only: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+    def list_platform_events(
+        self, *, open_only: bool = False, closed_only: bool = False, limit: int = 50, without_prefix: str = "",
+    ) -> list[dict[str, Any]]:
         """Newest first; ``affected`` is the list of check names stored with the event.
-        With ``open_only`` each row also has ``state``: what else was stored for a restart."""
-        where = "WHERE closed_at IS NULL" if open_only else "WHERE closed_at IS NOT NULL" if closed_only else ""
-        return self._platform_event_rows(where, (), limit, with_state=open_only)
+        With ``open_only`` each row also has ``state``: what else was stored for a restart.
+        ``without_prefix``: leave out the events whose rule key begins with it; they do not count for ``limit``."""
+        conditions = ["closed_at IS NULL"] if open_only else ["closed_at IS NOT NULL"] if closed_only else []
+        if without_prefix:
+            conditions.append("substr(rule_key, 1, length(?)) <> ?")  # LIKE would take "_" for any character
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return self._platform_event_rows(where, (without_prefix,) * 2 if without_prefix else (), limit, with_state=open_only)
 
     def _platform_event_rows(
         self, where: str, params: tuple[Any, ...], limit: int, *, with_state: bool,

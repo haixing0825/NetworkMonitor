@@ -250,11 +250,16 @@ class SnmpInspectionService:
             self._runtime.broadcast({"type": kind, **{name: run[name] for name in (
                 "run_id", "plan_id", "collection_status", "delivery_status", "summary_counts")}})
 
+    def open_events(self) -> list[dict[str, Any]]:
+        """For the health page of this computer."""
+        return [{name: event[name] for name in ("rule_key", "title", "affected", "open_notified")}
+                for event in self._database.list_platform_events(open_only=True, limit=500) if event["rule_key"].startswith(RULE_PREFIX)]
+
     def _tell(self, rule: str, title: str, text: str) -> None:
         """Only on this computer: the tray and the health page, never a robot."""
         try:
             rule = RULE_PREFIX + rule
-            if not any(event["rule_key"] == rule for event in self._database.list_platform_events(open_only=True, limit=500)):
+            if not any(event["rule_key"] == rule for event in self.open_events()):
                 self._database.open_platform_event(SimpleNamespace(rule_key=rule, title=title, affected=()), iso(self._now()))
             self._runtime.broadcast({"type": "platform_event", "action": "open", "rule_key": rule, "title": title})
             self._runtime._show_platform_message(title, text)
@@ -264,7 +269,7 @@ class SnmpInspectionService:
     def _settle(self, rule: str) -> None:
         try:
             rule = RULE_PREFIX + rule
-            if any(event["rule_key"] == rule for event in self._database.list_platform_events(open_only=True, limit=500)):
+            if any(event["rule_key"] == rule for event in self.open_events()):
                 self._database.close_platform_event(rule, iso(self._now()))
                 self._runtime.broadcast({"type": "platform_event", "action": "close", "rule_key": rule, "title": ""})
         except Exception:

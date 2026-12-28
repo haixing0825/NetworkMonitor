@@ -679,6 +679,40 @@ class ApiTests(InspectionCase):
                 self.assertIn(outside.request(method.upper(), found.format(plan_id="x", run_id="x")).status_code, (404, 405), found)
         self.assertEqual(outside.get(URL + "/plans").status_code, 404)
 
+    def test_its_events_are_shown_on_this_computer_and_not_in_the_local_network(self):
+        plan = self.plan(name="计划 10.1.2.7", scope_refs=["chk1"])
+        self.db.open_platform_event(mock.Mock(rule_key="snmpXinspection:other", title="别的事件", affected=()), "2026-12-28T07:00:00")
+        self.answers["SW1"] = "failed"
+        self.tick()
+        self.assertEqual([e["rule_key"] for e in self.service.open_events()], [f"snmp_inspection:empty:{plan}"])
+        self.assertIn("计划 10.1.2.7", self.service.open_events()[0]["title"])
+        outside = TestClient(create_readonly_app(self.runtime.build_legacy_web_state, password=""), client=("127.0.0.1", 52000))
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                if closed:
+                    self.service._settle(f"empty:{plan}")
+                    # Hidden events must not use up the places of the others.
+                    for _ in range(60):
+                        self.service._tell("error:x", "计划 10.1.2.7", "")
+                        self.service._settle("error:x")
+                shown = outside.get("/api/platform-events")
+                self.assertEqual(shown.status_code, 200)
+                self.assertNotIn("10.1.2.7", shown.text)
+                self.assertEqual([e["title"] for e in shown.json()["open"]], ["别的事件"])
+        self.db.close_platform_event("snmpXinspection:other", "2026-12-28T07:30:00")
+        self.assertEqual([e["title"] for e in outside.get("/api/platform-events").json()["recent"]], ["别的事件"])
+
+    def test_the_health_page_of_this_computer_has_its_open_events(self):
+        plan = self.plan(scope_refs=["chk1"])
+        self.answers["SW1"] = "failed"
+        self.tick()
+        self.runtime.alert_engine.platform_events.open_events.return_value = []
+        self.monitor.health = dict
+        response = self.client.get("/api/local/platform-health", headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text[:300])
+        found = [e for e in response.json()["platform_events"]["open"] if e["rule_key"] == f"snmp_inspection:empty:{plan}"]
+        self.assertEqual([(e["affected"], e["open_notified"]) for e in found], [([], False)])
+
     def test_errors_are_answers(self):
         draft = self.draft(name="x")
         for changes in ({"schedule_times": ["25:00"]}, {"schedule_times": []}, {"metrics": ["disk"]}, {"channels": ["mail"]}, {"channels": []},
