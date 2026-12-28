@@ -19,7 +19,7 @@ from unittest import mock
 
 from app.utils.config import CONFIG_VERSION
 from app.utils.database import SCHEMA_VERSION, MonitorDatabase
-from app.utils.upgrade_guard import UpgradeBlocked, ensure_upgrade_safe
+from app.utils.upgrade_guard import UpgradeBlocked, _in_use, ensure_upgrade_safe
 from tests.test_v42_restore_guards import _Guarded
 
 IDENTITY = "database_identity"
@@ -286,8 +286,8 @@ class ChangedAfterACutRestoreTests(_Origin):
         """Python 3.10 has no sqlite_errorcode."""
         for text, in_use in (("database or disk is full", False), ("database disk image is malformed", False),
                              ("database is locked", True), ("数据库正被其他程序占用，无法完成检查点", True)):
-            self.assertEqual(upgrade_guard._in_use(sqlite3.OperationalError(text)), in_use, text)
-        self.assertTrue(upgrade_guard._in_use(ValueError("原库的 -wal 文件在检查点后仍有内容")))
+            self.assertEqual(_in_use(sqlite3.OperationalError(text)), in_use, text)
+        self.assertTrue(_in_use(ValueError("原库的 -wal 文件在检查点后仍有内容")))
 
     def test_rows_that_cannot_be_folded_in_are_kept_aside(self) -> None:
         full = sqlite3.OperationalError("database or disk is full")

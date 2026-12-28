@@ -289,8 +289,8 @@ class TransientLockTests(_ResumeBase):
         self.addCleanup(sleep.stop)
 
     def _locked(self, name: str, op: str, failures: int):
-        """Patch os.unlink / os.replace so ``failures`` attempts on ``name`` hit a sharing violation."""
-        real = getattr(os, op)
+        """Patch Path.unlink / os.replace so ``failures`` attempts on ``name`` hit a sharing violation."""
+        real = Path.unlink if op == "unlink" else os.replace
         state = {"left": failures, "hits": 0}
 
         def fake(*args, **kwargs):
@@ -304,7 +304,9 @@ class TransientLockTests(_ResumeBase):
                     raise error
             return real(*args, **kwargs)
 
-        return mock.patch(f"app.utils.upgrade_guard.os.{op}", side_effect=fake), state
+        if op == "unlink":  # before Python 3.11 pathlib does not look up os.unlink when it is called
+            return mock.patch.object(Path, "unlink", fake), state
+        return mock.patch("app.utils.upgrade_guard.os.replace", side_effect=fake), state
 
     def test_leftover_journal_at_config_migrated_is_simply_removed(self):
         self._kill_at("config_migrated")

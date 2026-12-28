@@ -9,7 +9,7 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from app.core.maintenance import to_utc_text
+from app.core.maintenance import read_iso, to_utc_text
 from app.web.readonly_app import create_readonly_app
 from tests.test_local_targets_api import LocalApiHarness
 
@@ -101,7 +101,7 @@ class WindowApiTests(LocalApiHarness):
         for minutes in (30, 120):
             self.client.post(mute, json={"minutes": minutes}, headers=self.hdrs)
         self.assertEqual([w["quick"] for w in self._stored()], [False, True])
-        until = datetime.fromisoformat(self._row()["maintenance"]["until"]) - datetime.now(timezone.utc)
+        until = read_iso(self._row()["maintenance"]["until"]) - datetime.now(timezone.utc)
         self.assertAlmostEqual(until.total_seconds(), 7200, delta=30)
 
     def test_mute_until_a_local_time(self) -> None:
