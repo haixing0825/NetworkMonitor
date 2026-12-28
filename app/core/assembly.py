@@ -12,6 +12,7 @@ from app.core.identity_sync import identify_at_start
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.monitor import MonitorEngine
 from app.core.runtime import MonitorRuntime
+from app.core.snmp_inspection.service import SnmpInspectionService
 from app.core.snmp_profiles import load_custom_profiles, set_custom_profiles
 from app.core.ssh_credentials import load_ssh_credentials
 from app.integrations.notifiers import MultiChannelNotifier
@@ -84,4 +85,5 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
         config=config, database=database, monitor=monitor, alert_engine=alert_engine, notifier=notifier,
         event_queue=event_queue, logger=logger, targets=targets, settings=settings, maintenance=maintenance,
     )
+    runtime.snmp_inspections = SnmpInspectionService(runtime, config_dir=config.config_dir)
     return MonitorCore(config, settings, targets, logger, database, event_queue, notifier, monitor, runtime)

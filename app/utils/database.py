@@ -1092,6 +1092,15 @@ class MonitorDatabase:
             return {**runs[0], **{name: _snmp_select(connection, f"snmp_inspection_{name}", f"WHERE run_id = ? ORDER BY {by}", (run_id,))
                                   for name, by in order.items()}}
 
+    def list_snmp_deliveries(self, *, statuses: tuple[str, ...] = (), run_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        """In the order in which they were added: those with one of ``statuses``, of ``run_ids`` (None: of all runs)."""
+        if run_ids is not None and not run_ids:
+            return []
+        conditions = [f"{name} IN ({', '.join('?' * len(values))})" for name, values in (("status", statuses), ("run_id", run_ids)) if values]
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        with closing(self._connect()) as connection:
+            return _snmp_select(connection, "snmp_inspection_deliveries", f"{where} ORDER BY rowid", (*statuses, *(run_ids or ())))
+
     def find_previous_day_valid_items(self, plan_id: str, slot_time: str, prev_date: str) -> dict[str, dict[str, Any]]:
         """What the same slot of a plan found on another day, by ``target_ref``: only what was really
         collected. A manual run has no slot, and so nothing to be compared with."""

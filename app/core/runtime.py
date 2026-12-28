@@ -110,6 +110,7 @@ class MonitorRuntime:
             self._show_platform_message, logger,
             changed=lambda action, rule, title: self.broadcast({"type": "platform_event", "action": action, "rule_key": rule, "title": title}))
         monitor.refuse_large = self.storage.refuse_large
+        self.snmp_inspections: Any = None  # a SnmpInspectionService; see ``assembly``
         self._thread: threading.Thread | None = None
         self._tray_dirty = True
         self._last_tray_refresh = float("-inf")
@@ -128,8 +129,19 @@ class MonitorRuntime:
         if hasattr(self.monitor, "heartbeats"):  # the window self-test has no scheduler
             self._watchdog.start()
             self.storage.start()
+            if self.snmp_inspections is not None:
+                self.snmp_inspections.start()
+
+    def stop_inspections(self) -> None:
+        """Before the monitor, from which the inspection borrows its devices. May be called twice."""
+        if self.snmp_inspections is not None:
+            self.snmp_inspections.stop()
 
     def shutdown(self) -> None:
+        self.stop_inspections()
+        end_monitor = getattr(self.monitor, "shutdown", None)  # the window self-test has none
+        if callable(end_monitor):
+            end_monitor()
         self._stop.set()
         self._watchdog.stop()
         self.storage.stop()

@@ -317,8 +317,11 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             replaced = [
                 {**claimed(t), **changes, "asset_id": asset, "check_id": new_id()}
                 if target_key(t) == key or old and t.get("asset_id") == old else t for t in targets]
-            runtime.update_targets(redirect_marks(replaced, {
-                before["check_id"]: now for before, now in zip(targets, replaced, strict=True) if before is not now}))
+            successors = {before["check_id"]: now for before, now in zip(targets, replaced, strict=True) if before is not now}
+            runtime.update_targets(redirect_marks(replaced, successors))
+            inspections = getattr(runtime, "snmp_inspections", None)
+            if inspections is not None:  # the plans follow; whether the new device is read-only is to be confirmed
+                inspections.replace_refs({ref: now["check_id"] for ref, now in successors.items()})
             return {"target": saved(targets[find(targets, key)])}
 
     @router.get("/targets/{key:path}/detail")
