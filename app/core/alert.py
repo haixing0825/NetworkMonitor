@@ -110,6 +110,10 @@ def evaluate_performance_warnings(
         if isinstance(down_ports, list) and down_ports:
             warnings.append(f"关键端口断开：{'、'.join(str(p) for p in down_ports)}")
 
+        unread_ports = metrics.get("critical_ports_unread")
+        if isinstance(unread_ports, list) and unread_ports:
+            warnings.append(f"关键端口状态未能读取（设备中途停止应答）：{'、'.join(str(p) for p in unread_ports)}")
+
         if bool(settings.get("snmp_hardware_alert_enabled", True)):
             hw_issues = metrics.get("hardware_issues")
             if isinstance(hw_issues, list) and hw_issues:

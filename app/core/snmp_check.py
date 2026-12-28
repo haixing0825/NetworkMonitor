@@ -452,13 +452,19 @@ async def _fetch_disks(engine: Any, auth: Any, transport: Any, context: Any) -> 
 
 
 def evaluate_critical_ports(
-    descrs_by_idx: dict[int, str], oper_by_idx: dict[int, int], critical_ports: list[str],
+    descrs_by_idx: dict[int, str], oper_by_idx: dict[int, int], critical_ports: list[str], *, complete: bool = True,
 ) -> tuple[dict[str, str], list[str]]:
-    """Match configured critical port names against walked interface table."""
+    """Match configured critical port names against walked interface table.
+
+    Of a table that was cut off (``complete=False``) a port that was read counts as always; one that
+    is not there is "UNREAD" instead of missing, also where only a part of its name fits another.
+    """
     if not critical_ports:
         return {}, []
     lower_to_state: dict[str, tuple[str, int]] = {}
     for idx, name in descrs_by_idx.items():
+        if not complete and idx not in oper_by_idx:
+            continue
         lower_to_state[name.strip().lower()] = (name.strip(), oper_by_idx.get(idx, 4))
 
     states: dict[str, str] = {}
@@ -466,6 +472,9 @@ def evaluate_critical_ports(
     for wanted in critical_ports:
         key = wanted.strip().lower()
         hit = lower_to_state.get(key)
+        if hit is None and not complete:
+            states[wanted] = "UNREAD"
+            continue
         if hit is None:
             # Allow substring match (e.g. "GE0/0/24" matching "GigabitEthernet0/0/24" if unique)
             for cand_key, cand_val in lower_to_state.items():
@@ -836,9 +845,11 @@ async def _check_async(
             wanted_ports = parse_critical_ports(critical_ports)
             if wanted_ports:
                 descrs = {oid[-1]: snmp_name(val) for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
-                # Of a table that was cut off nothing can be said to be missing.
-                port_states, down_ports = ({}, []) if _incomplete(engine) else evaluate_critical_ports(
-                    descrs, oper_by_idx, wanted_ports)
+                port_states, down_ports = evaluate_critical_ports(
+                    descrs, oper_by_idx, wanted_ports, complete=not _incomplete(engine))
+                unread = [name for name, state in port_states.items() if state == "UNREAD"]
+                if unread:
+                    metrics["critical_ports_unread"] = unread
                 metrics["critical_port_states"] = port_states
                 if down_ports:
                     metrics["critical_ports_down"] = down_ports

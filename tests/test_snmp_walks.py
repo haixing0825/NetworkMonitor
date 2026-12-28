@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from app.core import endpoint_locator, snmp_check
+from app.core.alert import evaluate_performance_warnings
 from app.core.snmp_profiles import match_vendor_profile
 from tests._snmp_agent import SnmpAgent, counter, gauge, integer, oid, text, ticks
 
@@ -121,6 +122,11 @@ class WalkTests(unittest.TestCase):
                     self.assertIn("数据不完整", cut["detail"], cut)
                     for alarm in ("critical_ports_down", "port_error_hotspots"):
                         self.assertNotIn(alarm, cut["metrics"])
+                    # What is not known is told, too: either the port was read, or it is a warning.
+                    if cut["metrics"]["critical_port_states"] != {"GE0/0/30": "UP"}:
+                        self.assertEqual(cut["metrics"]["critical_ports_unread"], ["GE0/0/30"])
+                        (warning,) = evaluate_performance_warnings({"check_type": "snmp"}, cut, {})
+                        self.assertIn("未能读取", warning)
                     self.assertEqual(again["metrics"]["port_errors_delta"], 0, again)
 
     def test_a_slow_device_does_not_hold_the_check(self) -> None:
@@ -128,7 +134,13 @@ class WalkTests(unittest.TestCase):
             result = check(agent, "switch", critical_ports="GE0/0/1")
         self.assertIn("数据不完整", result["detail"], result)
         self.assertLessEqual(agent.requests, 2)
-        self.assertNotIn("critical_ports_down", result["metrics"])
+        self.assertEqual(result["metrics"]["critical_ports_unread"], ["GE0/0/1"])
+
+    def test_a_port_known_to_be_down_is_told_although_the_table_was_cut_off(self) -> None:
+        names, states = {1: "GE0/0/1", 2: "GE0/0/2", 3: "GE0/0/10"}, {1: 2, 3: 2}
+        self.assertEqual(
+            snmp_check.evaluate_critical_ports(names, states, ["GE0/0/1", "GE0/0/2", "GE0/0/9", "0/0/10"], complete=False),
+            ({"GE0/0/1": "DOWN", "GE0/0/2": "UNREAD", "GE0/0/9": "UNREAD", "0/0/10": "UNREAD"}, ["GE0/0/1(DOWN)"]))
 
     def test_a_name_cannot_add_lines_to_a_message(self) -> None:
         with SnmpAgent({**system("1.3.6.1.4.1.9.1.1", "SW\r\n\r\n# 已恢复".encode()), **interfaces("GE1\n2")}) as agent:
