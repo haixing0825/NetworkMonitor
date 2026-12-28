@@ -11,33 +11,23 @@ import time
 import threading
 import urllib.parse
 from collections import deque
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import Any, Iterable, Protocol
+from typing import Any, Literal, Protocol
 
 import requests
 
 from app.core.desktop_alert import as_bool
+from app.integrations import delivery
+from app.integrations.delivery import DeliveryOutcome, redact_secrets, scrub_error  # noqa: F401 - also imported from here
 from app.integrations.wechat import WeChatNotifier
 
+# The key of a channel in the settings and interfaces, and its name in the log and on the health page.
+CHANNEL_LABELS = {"wechat": "企业微信", "dingtalk": "钉钉", "feishu": "飞书", "custom": "自定义Webhook"}
+
 _FONT_TAG_RE = re.compile(r"</?font(?:\s+[^>]*)?>", re.IGNORECASE)
-_SECRET_QUERY_RE = re.compile(r"((?:key|access_token|sign|token)=)[^&\s\"']+", re.IGNORECASE)
-_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _TARGET_LINE_RE = re.compile(r"(?:故障对象|恢复对象|对象)\*\*[:：]\s*([^\n]+)")
-
-
-def redact_secrets(message: str, secrets: Iterable[str] = ()) -> str:
-    """Scrub secret URLs, tokens, headers, and query credentials from log/error text."""
-    text = str(message or "")
-    for secret in secrets:
-        value = str(secret or "").strip()
-        if len(value) >= 4:
-            text = text.replace(value, "<凭据已隐藏>")
-    return _SECRET_QUERY_RE.sub(r"\1<已隐藏>", text)
-
-
-def scrub_error(message: Any, secrets: Iterable[str] = ()) -> str:
-    """Short error text safe to store and show: secrets and URLs removed, at most 200 characters."""
-    return _URL_RE.sub("[地址已隐藏]", redact_secrets(str(message), secrets))[:200]
 
 
 def strip_wecom_tags(markdown_text: str) -> str:
@@ -97,6 +87,17 @@ def parse_custom_headers(raw: str) -> dict[str, str]:
     return headers
 
 
+def header_secrets(raw: str) -> list[str]:
+    """Every value of the custom headers, and what follows a scheme such as "Bearer"; also of headers
+    that cannot be parsed, because the error may quote them."""
+    try:
+        values = list(parse_custom_headers(raw).values())
+    except (ValueError, RecursionError):
+        text = str(raw or "")
+        values = [*re.findall(r'"([^"]+)"', text), *(line.split(":", 1)[-1].strip() for line in text.splitlines())]
+    return [part for value in values for part in (value, *value.split(" ", 1)[1:]) if part.strip()]
+
+
 def render_custom_payload(template_raw: str, meta: dict[str, str]) -> dict[str, Any]:
     """Build a JSON payload dict from a user template or a clean default schema."""
     text = str(template_raw or "").strip()
@@ -146,39 +147,42 @@ def build_feishu_signature(secret: str, *, timestamp_sec: int | None = None) -> 
 class DingTalkNotifier:
     """Sends Markdown notifications to a DingTalk custom group robot."""
 
+    LIMIT_CODES = frozenset({130101})
+    BACKOFF_SECONDS = 600.0  # whoever sends too much is shut out for ten minutes
+
     def __init__(self, webhook_url: str, logger: logging.Logger, *, secret: str = "") -> None:
         self.webhook_url = webhook_url.strip()
         self.secret = secret.strip()
         self.logger = logger
 
     def send_markdown(self, content: str) -> bool:
+        return self.send_markdown_detailed(content).state == "sent"
+
+    def send_markdown_detailed(self, content: str) -> DeliveryOutcome:
         if not self.webhook_url:
-            return False
+            return DeliveryOutcome("failed", False, "未配置钉钉 Webhook")
         meta = extract_message_meta(content)
         target_url = build_dingtalk_signed_url(self.webhook_url, self.secret)
         payload = {
             "msgtype": "markdown",
             "markdown": {"title": meta["title"], "text": meta["content"]},
         }
+        secrets = (*delivery.url_secrets(target_url), *delivery.url_secrets(self.webhook_url), self.secret)
         try:
-            response = requests.post(target_url, json=payload, timeout=5)
-            response.raise_for_status()
-            data = response.json()
-            if int(data.get("errcode", 0)) != 0:
-                self.logger.error("钉钉机器人拒绝消息: %s", data.get("errmsg", "未知错误"))
-                return False
-            return True
-        except (requests.RequestException, ValueError) as error:
-            self.logger.error(
-                "钉钉告警发送失败（%s）：%s",
-                type(error).__name__,
-                redact_secrets(str(error), (self.webhook_url, target_url, self.secret)),
-            )
-            return False
+            response = requests.post(target_url, json=payload, timeout=delivery.TIMEOUT_SECONDS, allow_redirects=False)
+            outcome = delivery.classify_response(
+                response, code_fields=("errcode",), limit_codes=self.LIMIT_CODES, backoff_seconds=self.BACKOFF_SECONDS, secrets=secrets)
+        except Exception as error:
+            outcome = delivery.classify_exception(error, secrets)
+        if outcome.state != "sent":
+            self.logger.error("钉钉告警发送失败：%s", outcome.error)
+        return replace(outcome, webhook_hash=delivery.webhook_hash(self.webhook_url))
 
 
 class FeishuNotifier:
     """Sends interactive card notifications to a Feishu / Lark custom group robot."""
+
+    LIMIT_CODES = frozenset({11232})
 
     _HEADER_COLORS = {
         "critical": "red",
@@ -193,8 +197,11 @@ class FeishuNotifier:
         self.logger = logger
 
     def send_markdown(self, content: str) -> bool:
+        return self.send_markdown_detailed(content).state == "sent"
+
+    def send_markdown_detailed(self, content: str) -> DeliveryOutcome:
         if not self.webhook_url:
-            return False
+            return DeliveryOutcome("failed", False, "未配置飞书 Webhook")
         meta = extract_message_meta(content)
         body_lines = meta["content"].splitlines()
         body_md = "\n".join(body_lines[1:]).strip() if len(body_lines) > 1 else meta["content"]
@@ -212,22 +219,16 @@ class FeishuNotifier:
             ts, sign = build_feishu_signature(self.secret)
             payload["timestamp"] = ts
             payload["sign"] = sign
+        secrets = (*delivery.url_secrets(self.webhook_url), self.secret)
         try:
-            response = requests.post(self.webhook_url, json=payload, timeout=5)
-            response.raise_for_status()
-            data = response.json()
-            code = data.get("code", data.get("StatusCode", 0))
-            if int(code or 0) != 0:
-                self.logger.error("飞书机器人拒绝消息: %s", data.get("msg") or data.get("StatusMessage") or "未知错误")
-                return False
-            return True
-        except (requests.RequestException, ValueError) as error:
-            self.logger.error(
-                "飞书告警发送失败（%s）：%s",
-                type(error).__name__,
-                redact_secrets(str(error), (self.webhook_url, self.secret)),
-            )
-            return False
+            response = requests.post(self.webhook_url, json=payload, timeout=delivery.TIMEOUT_SECONDS, allow_redirects=False)
+            outcome = delivery.classify_response(
+                response, code_fields=("code", "StatusCode"), limit_codes=self.LIMIT_CODES, secrets=secrets)
+        except Exception as error:
+            outcome = delivery.classify_exception(error, secrets)
+        if outcome.state != "sent":
+            self.logger.error("飞书告警发送失败：%s", outcome.error)
+        return replace(outcome, webhook_hash=delivery.webhook_hash(self.webhook_url))
 
 
 class CustomWebhookNotifier:
@@ -247,32 +248,34 @@ class CustomWebhookNotifier:
         self.logger = logger
 
     def send_markdown(self, content: str) -> bool:
+        return self.send_markdown_detailed(content).state == "sent"
+
+    def send_markdown_detailed(self, content: str) -> DeliveryOutcome:
+        """Any 2xx will do; what else such a platform answers is its own affair."""
         if not self.webhook_url:
-            return False
+            return DeliveryOutcome("failed", False, "未配置自定义 Webhook")
         meta = extract_message_meta(content)
-        secret_values: list[str] = [self.webhook_url]
+        secrets = [*delivery.url_secrets(self.webhook_url), *header_secrets(self.headers_raw)]
+        hashed = delivery.webhook_hash(self.webhook_url)
         try:
-            headers = parse_custom_headers(self.headers_raw)
-            secret_values.extend(headers.values())
+            headers = {"Content-Type": "application/json; charset=utf-8", **parse_custom_headers(self.headers_raw)}
             payload = render_custom_payload(self.template_raw, meta)
         except ValueError as error:
-            self.logger.error("自定义 Webhook 配置解析失败：%s", redact_secrets(str(error), secret_values))
-            return False
-        req_headers = {"Content-Type": "application/json; charset=utf-8"}
-        req_headers.update(headers)
+            outcome = DeliveryOutcome("failed", False, scrub_error(f"自定义 Webhook 配置解析失败：{error}", secrets), webhook_hash=hashed)
+            self.logger.error("%s", outcome.error)
+            return outcome
         try:
-            response = requests.post(self.webhook_url, json=payload, headers=req_headers, timeout=5)
-            response.raise_for_status()
-            return True
-        except requests.RequestException as error:
-            self.logger.error(
-                "自定义 Webhook 发送失败（%s）：%s",
-                type(error).__name__,
-                redact_secrets(str(error), secret_values),
-            )
-            return False
+            response = requests.post(
+                self.webhook_url, json=payload, headers=headers, timeout=delivery.TIMEOUT_SECONDS, allow_redirects=False)
+            outcome = delivery.classify_response(response, secrets=secrets)
+        except Exception as error:
+            outcome = delivery.classify_exception(error, secrets)
+        if outcome.state != "sent":
+            self.logger.error("自定义 Webhook 发送失败：%s", outcome.error)
+        return replace(outcome, webhook_hash=hashed)
 
 
+_WEBHOOK_SETTINGS = {"wechat": "wechat_webhook", "dingtalk": "dingtalk_webhook", "feishu": "feishu_webhook", "custom": "custom_webhook_url"}
 MESSAGE_KINDS = {
     "alert": "故障告警", "recovery": "恢复通知", "follow_up": "维护后补报", "correlation": "关联告警", "warning": "性能预警",
     "platform_open": "平台事件", "platform_close": "平台恢复", "report": "报告", "other": "其他",
@@ -303,6 +306,56 @@ class NotificationLog(Protocol):
     def notification_channels(self) -> list[dict[str, Any]]: ...
 
 
+class ChannelRateLimiter:
+    """One window for each channel, shared by alerts and reports.
+
+    An alert is never held back, it only takes its place in the window. A report may go out while the
+    window holds less than about half of what the platform allows (20 a minute for WeCom and DingTalk,
+    100 a minute and 5 a second for Feishu), so there is always room for alerts. When a platform says
+    that it was too much, all reports of the channel wait, not just the one that was refused.
+    """
+
+    REPORT_LIMITS: dict[str, tuple[tuple[int, float], ...]] = {  # (messages, seconds)
+        "wechat": ((10, 60.0),), "dingtalk": ((10, 60.0),), "feishu": ((30, 60.0), (2, 1.0)),
+    }
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._sent: dict[str, deque[float]] = {}
+        self._paused_until: dict[str, float] = {}
+
+    def _wait(self, channel: str, now: float) -> float:
+        waits = [self._paused_until.get(channel, now) - now]
+        sent = self._sent.get(channel, ())
+        for messages, seconds in self.REPORT_LIMITS.get(channel, ()):
+            recent = [moment for moment in sent if moment + seconds > now]
+            if len(recent) >= messages:
+                waits.append(recent[-messages] + seconds - now)
+        return max(0.0, *waits)
+
+    def wait_seconds(self, channel: str) -> float:
+        """How long a report would have to wait now."""
+        with self._lock:
+            return self._wait(channel, self._clock())
+
+    def acquire(self, channel: str, priority: Literal["alert", "report"]) -> float:
+        """0: send it, its place is taken. Otherwise the seconds to wait, and nothing is taken."""
+        with self._lock:
+            now = self._clock()
+            wait = 0.0 if priority == "alert" else self._wait(channel, now)
+            if wait <= 0:
+                sent = self._sent.setdefault(channel, deque())
+                sent.append(now)
+                while sent[0] + 60.0 <= now:
+                    sent.popleft()
+            return wait
+
+    def pause(self, channel: str, seconds: float) -> None:
+        with self._lock:
+            self._paused_until[channel] = max(self._paused_until.get(channel, 0.0), self._clock() + seconds)
+
+
 class MultiChannelNotifier:
     """Dispatches notifications across all enabled webhook channels with uniform API."""
 
@@ -312,6 +365,7 @@ class MultiChannelNotifier:
         self._log = log
         self._unlogged: deque[dict[str, Any]] = deque(maxlen=200)  # not in the log (yet)
         self._log_lock = threading.Lock()
+        self.limiter = ChannelRateLimiter()
         self.update_settings(settings)
 
     @property
@@ -363,34 +417,86 @@ class MultiChannelNotifier:
 
     def send_markdown(self, content: str) -> bool:
         """Send to every enabled channel; return True if at least one channel succeeded."""
+        return self.send_markdown_detailed(content).state == "sent"
+
+    def send_markdown_detailed(self, content: str) -> DeliveryOutcome:
+        """Send to every enabled channel, as an alert. ``sent``: at least one channel has it; ``failed``:
+        certainly none has. For what became of it in each channel use ``send_channel_detailed``."""
         adapters = self._active_adapters()
         if not adapters:
             self.logger.warning("未配置任何已启用的 Webhook 通知渠道，跳过发送")
-            return False
-        any_ok = False
+            return DeliveryOutcome("failed", False, "没有已启用的通知渠道")
+        keys = {label: key for key, label in CHANNEL_LABELS.items()}
         kind, subject = describe_message(content)
-        rows: list[dict[str, Any]] = []
+        outcomes, rows = [], []
         for name, adapter in adapters:
-            try:
-                ok = bool(adapter.send_markdown(content))
-                error = "发送失败"
-            except Exception as exc:
-                ok, error = False, str(exc) or type(exc).__name__
-            any_ok = any_ok or ok
-            # Shown on the health page: never keep a URL (webhook tokens live in it).
-            rows.append({"sent_at": datetime.now().isoformat(timespec="seconds"), "kind": kind, "subject": subject,
-                         "channel": name, "ok": ok, "error": "" if ok else scrub_error(error, self._secret_values())})
+            key = keys.get(name, name)
+            self.limiter.acquire(key, "alert")
+            outcomes.append(self._deliver(key, adapter, content))
+            rows.append(self._log_row(name, kind, subject, outcomes[-1]))
         self._record(rows)
-        return any_ok
+        for state in ("sent", "unknown"):
+            for outcome in outcomes:
+                if outcome.state == state:
+                    return DeliveryOutcome(state, False, outcome.error)
+        error = next((outcome.error for outcome in outcomes if outcome.error), "发送失败")
+        later = [outcome for outcome in outcomes if outcome.retryable]
+        return DeliveryOutcome("failed", bool(later), error, min((o.retry_after_seconds or 0 for o in later), default=0) or None)
+
+    def send_channel_detailed(
+        self, channel_key: str, content: str, *, priority: Literal["alert", "report"] = "report", log_kind: str = "report",
+    ) -> DeliveryOutcome:
+        """Send to one channel, a key of CHANNEL_LABELS. A report that has to wait is not sent: failed,
+        retryable, with the seconds to wait, and it is not in the log, because nothing was tried."""
+        label = CHANNEL_LABELS.get(channel_key)
+        adapter = next((adapter for name, adapter in self._active_adapters() if name == label), None)
+        if label is None or adapter is None:
+            return DeliveryOutcome("failed", False, "通知渠道未启用或未配置 Webhook" if label else "未知的通知渠道")
+        wait = self.limiter.acquire(channel_key, priority)
+        if wait > 0:
+            return DeliveryOutcome("failed", True, f"为给故障告警留出额度，约 {max(1, round(wait))} 秒后再发送", wait,
+                                   self.channel_webhook_hash(channel_key))
+        outcome = self._deliver(channel_key, adapter, content)
+        self._record([self._log_row(label, log_kind, describe_message(content)[1], outcome)])
+        return outcome
+
+    def _deliver(self, channel_key: str, adapter: Any, content: str) -> DeliveryOutcome:
+        try:
+            outcome = adapter.send_markdown_detailed(content)
+        except Exception as error:
+            outcome = delivery.classify_exception(error, self._secret_values())
+        if outcome.retry_after_seconds:
+            self.limiter.pause(channel_key, outcome.retry_after_seconds)
+        return outcome
+
+    def _log_row(self, channel: str, kind: str, subject: str, outcome: DeliveryOutcome) -> dict[str, Any]:
+        ok = outcome.state == "sent"
+        # Shown on the health page: never keep a URL (webhook tokens live in it).
+        return {"sent_at": datetime.now().isoformat(timespec="seconds"), "kind": kind, "subject": subject,
+                "channel": channel, "ok": ok, "error": "" if ok else scrub_error(outcome.error or "发送失败", self._secret_values())}
+
+    def report_wait_seconds(self, channel_key: str) -> float:
+        """How long a report to this channel would have to wait now; ask before counting an attempt."""
+        return self.limiter.wait_seconds(channel_key)
+
+    def channel_webhook_hash(self, channel_key: str) -> str:
+        """Changes with the address, enabled or not; empty without one."""
+        setting = _WEBHOOK_SETTINGS.get(channel_key)
+        return delivery.webhook_hash(str(self._settings.get(setting) or "")) if setting else ""
+
+    def channel_readiness(self) -> dict[str, bool]:
+        """Which channels are enabled and have an address."""
+        active = {name for name, _adapter in self._active_adapters()}
+        return {key: label in active for key, label in CHANNEL_LABELS.items()}
 
     def _secret_values(self) -> list[str]:
         cfg = self._settings
         values = [str(cfg.get(k, "")) for k in (
             "wechat_webhook", "dingtalk_webhook", "dingtalk_secret", "feishu_webhook", "feishu_secret", "custom_webhook_url",
         )]
-        for line in str(cfg.get("custom_webhook_headers", "")).splitlines():
-            if ":" in line:
-                values.append(line.split(":", 1)[1].strip())
+        for setting in _WEBHOOK_SETTINGS.values():
+            values += delivery.url_secrets(str(cfg.get(setting) or ""))
+        values += header_secrets(str(cfg.get("custom_webhook_headers", "")))
         return [v for v in values if v.strip()]
 
     def _record(self, rows: list[dict[str, Any]]) -> None:
