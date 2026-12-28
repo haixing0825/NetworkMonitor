@@ -45,6 +45,27 @@ _TABLES = (
         ("故障", "incident_id"), ("结论", "resolution"), ("更新时间", "updated_at"))),
     ("维护记录", "maintenance_spans", ("target_key", "start_utc"), "start_utc", (
         ("目标", "target_key"), ("开始(UTC)", "start_utc"), ("结束(UTC)", "end_utc"))),
+    # Only operational fields. Keep snapshots, raw device data, messages, notes and credential
+    # or webhook digests out of both the export and the comparison with the backup.
+    ("SNMP巡检计划", "snmp_inspection_plans", ("plan_id",), "created_at", (
+        ("计划编号", "plan_id"), ("名称", "name"), ("启用", "enabled"), ("生效时间", "effective_from"),
+        ("巡检时间", "schedule_times_json"), ("范围类型", "scope_type"), ("报告模式", "report_mode"),
+        ("保留天数", "retention_days"), ("创建时间", "created_at"), ("更新时间", "updated_at"))),
+    ("SNMP巡检批次", "snmp_inspection_runs", ("run_id",), "started_at", (
+        ("巡检编号", "run_id"), ("计划编号", "plan_id"), ("计划名称", "plan_name"), ("触发方式", "trigger_kind"),
+        ("计划日期", "plan_date"), ("时段", "slot_time"), ("开始时间", "started_at"), ("结束时间", "finished_at"),
+        ("采集状态", "collection_status"), ("投递状态", "delivery_status"), ("报告模式", "report_mode"))),
+    ("SNMP巡检明细", "snmp_inspection_items", ("run_id", "target_ref"), "started_at", (
+        ("巡检编号", "run_id"), ("目标标识", "target_ref"), ("名称", "target_name"), ("设备角色", "device_role"),
+        ("采集状态", "collection_status"), ("结论", "conclusion"), ("维护中", "in_maintenance"),
+        ("开始时间", "started_at"), ("结束时间", "finished_at"), ("延迟(ms)", "latency_ms"),
+        ("运行时间(百分之一秒)", "uptime_ticks"), ("错误类型", "error_kind"))),
+    ("SNMP巡检投递", "snmp_inspection_deliveries", ("delivery_id",), "updated_at", (
+        ("投递编号", "delivery_id"), ("巡检编号", "run_id"), ("发送批次", "send_batch_id"), ("补发", "is_resend"),
+        ("通道", "channel"), ("分段序号", "segment_index"), ("总段数", "segment_total"), ("状态", "status"),
+        ("尝试次数", "attempts"), ("发送时间", "sent_at"), ("更新时间", "updated_at"))),
+    ("SNMP只读确认", "snmp_readonly_confirmations", ("target_ref",), "confirmed_at", (
+        ("目标标识", "target_ref"), ("设备角色", "device_role"), ("确认时间", "confirmed_at"), ("确认人", "confirmed_by"))),
 )
 
 
@@ -79,6 +100,9 @@ def export_since(root: Path, backup_db: Path, *, now: datetime | None = None) ->
             with contextlib.closing(connection.execute(_new_rows(connection, table, keys, order, columns))) as rows:
                 if table == "check_history":
                     rows = _noting(rows, [column for _header, column in columns].index("check_time"), period)
+                elif table.startswith("snmp_"):
+                    # Even a user-supplied label can contain a pasted webhook.
+                    rows = (tuple("[地址已隐藏]" if isinstance(v, str) and "://" in v else v for v in row) for row in rows)
                 count = _write(part / f"{name}.csv", columns, rows)
             if count:
                 written[name] = count

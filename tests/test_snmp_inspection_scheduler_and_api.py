@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -316,7 +316,7 @@ class CrashTests(InspectionCase):
         plan = self.plan(send_when_all_normal=True)
         self.tick()
         run_id = self.run_of(plan)["run_id"]
-        with sqlite3.connect(self.db.db_path) as connection:
+        with closing(sqlite3.connect(self.db.db_path)) as connection, connection:
             connection.execute("DELETE FROM snmp_inspection_deliveries")
         self.service = self.new_service()
         self.service.recover()
@@ -765,11 +765,26 @@ class ApiTests(InspectionCase):
 
 
 class AssemblyTests(unittest.TestCase):
+    @contextmanager
+    def installation(self):
+        # The application logger outlives the runtime. Release only this installation's
+        # file handler before Windows tries to remove the temporary directory.
+        logger = logging.getLogger("network_monitor")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            try:
+                yield ConfigManager(root)
+            finally:
+                for handler in list(logger.handlers):
+                    if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).parent == root / "logs":
+                        logger.removeHandler(handler)
+                        handler.close()
+
     def test_the_program_has_the_service(self):
         from app.core.assembly import build_monitor_core
 
-        with tempfile.TemporaryDirectory() as tmp:
-            core = build_monitor_core(ConfigManager(Path(tmp)))
+        with self.installation() as config:
+            core = build_monitor_core(config)
             try:
                 self.assertIsInstance(core.runtime.snmp_inspections, SnmpInspectionService)
             finally:
@@ -780,8 +795,8 @@ class AssemblyTests(unittest.TestCase):
         from app.core.target_schema import normalize_target
         from tests.test_snmp_inspection_collector import interfaces, system
 
-        with tempfile.TemporaryDirectory() as tmp, SnmpAgent({**system(), **interfaces(["GE1/0/1"], down=("GE1/0/1",))}) as agent:
-            core = build_monitor_core(ConfigManager(Path(tmp)))
+        with self.installation() as config, SnmpAgent({**system(), **interfaces(["GE1/0/1"], down=("GE1/0/1",))}) as agent:
+            core = build_monitor_core(config)
             service, sent = core.runtime.snmp_inspections, []
             core.runtime.update_settings({**core.settings, "wechat_enabled": True, "wechat_webhook": "https://example.invalid/send?key=hook-token",
                                         "daily_report_enabled": False})

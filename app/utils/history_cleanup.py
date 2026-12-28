@@ -78,7 +78,17 @@ class Cleanup:
                 and self._inspections()
                 and self._rows("inspection_items", "rowid", "run_id NOT IN (SELECT run_id FROM inspection_runs)", ())
                 and self._rows("maintenance_spans", "rowid", "end_utc < ? AND running = 0", utc)
-                and self._rows("notification_log", "id", "sent_at < ?", local))
+                and self._rows("notification_log", "id", "sent_at < ?", local)
+                and self._snmp_inspections())
+
+    def _snmp_inspections(self) -> bool:
+        from app.utils.database import cleanup_snmp_inspections  # database imports Cleanup
+
+        # Each run already has its own retention period folded into purge_after, in local time.
+        self.removed += cleanup_snmp_inspections(
+            self._connection, datetime.now().isoformat(timespec="seconds"),
+            batch_limit=200, stop=self._stop, turn=self._turn)
+        return not self._stop()
 
     def _rows(self, table: str, key: str, where: str, params: tuple[str, ...], *, count: bool = False) -> bool:
         ahead = _HISTORY_AHEAD if count else f"SELECT COUNT(*) FROM (SELECT {key} FROM {table} WHERE {where} LIMIT ?)"
