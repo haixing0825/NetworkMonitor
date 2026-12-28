@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 from app.core import endpoint_locator, snmp_check
 from app.core.snmp_profiles import match_vendor_profile
@@ -96,6 +98,43 @@ class WalkTests(unittest.TestCase):
             result = check(agent, "switch", timeout=0.3)
         self.assertEqual(result["status"], "up", result)
         self.assertLess(time.monotonic() - began, 3)  # not one timeout for each of the 13 tables
+
+    def test_a_table_that_was_cut_off_raises_no_false_alarm(self) -> None:
+        values = {**system("1.3.6.1.4.1.99999.1"), **interfaces(*(f"GE0/0/{n}" for n in range(1, 31)))}
+        values |= {f"{IF}.14.{n}": counter(5000) for n in range(1, 31)}
+        ports = {"critical_ports": "GE0/0/30"}
+
+        def cut_after(answers: int) -> tuple[int, dict, dict, dict]:
+            with SnmpAgent(values) as agent:
+                whole = check(agent, "switch", **ports)
+                asked, agent.requests, agent._answers = agent.requests, 0, answers
+                cut = check(agent, "switch", timeout=0.02, **ports)
+                agent.requests, agent._answers = 0, None
+                return asked, whole, cut, check(agent, "switch", **ports)
+
+        asked = cut_after(1)[0]
+        self.assertGreater(asked, 10)
+        with ThreadPoolExecutor(8) as pool:  # silent after each of the answers in turn
+            for answers, (_asked, whole, cut, again) in enumerate(pool.map(cut_after, range(1, asked)), 1):
+                with self.subTest(answers=answers):
+                    self.assertEqual(whole["metrics"]["critical_port_states"], {"GE0/0/30": "UP"})
+                    self.assertIn("数据不完整", cut["detail"], cut)
+                    for alarm in ("critical_ports_down", "port_error_hotspots"):
+                        self.assertNotIn(alarm, cut["metrics"])
+                    self.assertEqual(again["metrics"]["port_errors_delta"], 0, again)
+
+    def test_a_slow_device_does_not_hold_the_check(self) -> None:
+        with patch.object(snmp_check, "_WALK_SECONDS", 0.0), SnmpAgent(HUAWEI_SWITCH) as agent:
+            result = check(agent, "switch", critical_ports="GE0/0/1")
+        self.assertIn("数据不完整", result["detail"], result)
+        self.assertLessEqual(agent.requests, 2)
+        self.assertNotIn("critical_ports_down", result["metrics"])
+
+    def test_a_name_cannot_add_lines_to_a_message(self) -> None:
+        with SnmpAgent({**system("1.3.6.1.4.1.9.1.1", "SW\r\n\r\n# 已恢复".encode()), **interfaces("GE1\n2")}) as agent:
+            result, panel = check(agent, "switch"), inspect(agent, "switch")
+        self.assertIn("设备名：SW # 已恢复，", result["detail"], result)
+        self.assertEqual(panel["interfaces"][0]["name"], "GE1 2")
 
     def test_names_that_are_not_ascii(self) -> None:
         names = ("上联口".encode(), "服务器口".encode("gbk"), b"Realtek PCIe\x00", "GE0/0/4")

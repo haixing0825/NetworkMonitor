@@ -79,6 +79,8 @@ _MAX_WALK_ROWS = 512
 _BULK_ROWS = 25  # an answer still fits into one network packet
 _NO_BULK = "nm_no_bulk"  # kept with the engine, so for one check of one device
 _SILENT = "nm_silent"
+_DEADLINE = "nm_deadline"
+_WALK_SECONDS = 30.0  # for all tables of one check together
 _END_MARKERS = (EndOfMibView, NoSuchInstance, NoSuchObject)
 _IF_STATUS_LABELS = {
     1: "UP",
@@ -311,22 +313,32 @@ def _format_host_resources(
     return base
 
 
+def _incomplete(engine: Any) -> bool:
+    """Whether the device stopped answering during a walk, so that rows are missing."""
+    return bool(engine.getUserContext(_SILENT))
+
+
 async def _walk_column(
     engine: Any, auth: Any, transport: Any, context: Any, base_oid: str, *, max_rows: int = _MAX_WALK_ROWS,
 ) -> list[tuple[tuple[int, ...], Any]]:
     """Walk a single MIB column, returning (oid_tuple, value) pairs within base_oid's subtree.
 
     Reads many rows per request (GETBULK), or one (GETNEXT) for SNMP v1 and for devices that do not
-    answer GETBULK. A device that stops answering is not asked for the remaining columns: each of
-    them would wait for the timeout again.
+    answer GETBULK. A device that stops answering, or takes too long for all its tables together, is
+    not asked for the rest: each column would wait for the timeout again. _incomplete() tells.
     """
     base_tuple = tuple(int(part) for part in base_oid.split("."))
     results: list[tuple[tuple[int, ...], Any]] = []
-    if engine.getUserContext(_SILENT):
+    if _incomplete(engine):
         return results
+    if engine.getUserContext(_DEADLINE) is None:
+        engine.setUserContext(**{_DEADLINE: time.monotonic() + _WALK_SECONDS})
     bulk = getattr(auth, "mpModel", 1) != 0 and not engine.getUserContext(_NO_BULK)
     current = base_tuple
     while len(results) < max_rows:
+        if time.monotonic() > engine.getUserContext(_DEADLINE):
+            engine.setUserContext(**{_SILENT: True})
+            break
         start = ObjectType(ObjectIdentity(".".join(str(part) for part in current)))
         if bulk:
             answer = await bulkCmd(engine, auth, transport, context, 0, _BULK_ROWS, start, lookupMib=False)
@@ -824,7 +836,9 @@ async def _check_async(
             wanted_ports = parse_critical_ports(critical_ports)
             if wanted_ports:
                 descrs = {oid[-1]: snmp_name(val) for oid, val in await _walk_column(engine, auth, transport, context, IF_DESCR_BASE)}
-                port_states, down_ports = evaluate_critical_ports(descrs, oper_by_idx, wanted_ports)
+                # Of a table that was cut off nothing can be said to be missing.
+                port_states, down_ports = ({}, []) if _incomplete(engine) else evaluate_critical_ports(
+                    descrs, oper_by_idx, wanted_ports)
                 metrics["critical_port_states"] = port_states
                 if down_ports:
                     metrics["critical_ports_down"] = down_ports
@@ -842,9 +856,11 @@ async def _check_async(
                 }
                 now_mono = time.monotonic()
                 cache_key = (address, port)
-                with _PORT_COUNTER_LOCK:
-                    prev_entry = _PORT_COUNTER_CACHE.get(cache_key)
-                    _PORT_COUNTER_CACHE[cache_key] = (now_mono, curr_counters)
+                prev_entry = None
+                if not _incomplete(engine):  # a missing counter would pass for one that started again
+                    with _PORT_COUNTER_LOCK:
+                        prev_entry = _PORT_COUNTER_CACHE.get(cache_key)
+                        _PORT_COUNTER_CACHE[cache_key] = (now_mono, curr_counters)
                 if prev_entry is not None:
                     prev_ts, prev_counters = prev_entry
                     if not descrs and any(curr_counters.get(i) != prev_counters.get(i) for i in curr_counters):
@@ -901,6 +917,8 @@ async def _check_async(
                     metrics["hardware_issues"] = hw_ddm["hardware_issues"]
                     detail_parts.append(f"硬件异常({len(hw_ddm['hardware_issues'])})")
 
+        if _incomplete(engine):
+            detail_parts.append("设备中途停止应答，数据不完整")
         return make_result(OK, latency=latency, detail="，".join(detail_parts), metrics=metrics)
     except Exception as error:
         text = str(error)
@@ -1163,8 +1181,8 @@ def snmp_name(value: Any) -> str:
         return _snmp_text(value)
     for encoding in ("utf-8", "gbk"):
         with contextlib.suppress(UnicodeDecodeError):
-            decoded = raw.decode(encoding)
-            if all(char.isprintable() or char in "\r\n\t" for char in decoded):
+            decoded = " ".join(raw.decode(encoding).split())  # one line: it becomes part of messages
+            if decoded.isprintable():
                 return decoded
     return _snmp_text(value)
 
