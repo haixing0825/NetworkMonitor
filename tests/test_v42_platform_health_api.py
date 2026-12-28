@@ -9,6 +9,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from tests._local_session import login
+from tests.test_v42_stale_results import finish
 
 
 def _now() -> str:
@@ -44,6 +45,7 @@ class PlatformHealthApiTests(unittest.TestCase):
         self.alert = AlertEngine(settings, mock.Mock(), mock.Mock())
         self.notifier = MultiChannelNotifier({"wechat_webhook": "https://example.invalid/hook?key=SECRET"}, mock.Mock())
         self.monitor = MonitorEngine(self.targets, self.db, self.alert, queue.Queue(), mock.Mock())
+        self.addCleanup(finish, self.monitor)
         self.rt = MonitorRuntime(
             config=cfg, database=self.db, monitor=self.monitor, alert_engine=self.alert, notifier=self.notifier,
             event_queue=queue.Queue(), logger=mock.Mock(), targets=self.targets, settings=settings, tray=None,

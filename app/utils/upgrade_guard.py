@@ -339,6 +339,15 @@ def _checkpoint_source(db: Path) -> None:
         raise ValueError("原库的 -wal 文件在检查点后仍有内容，可能有其他程序正在使用数据库")
 
 
+def _in_use(exc: Exception) -> bool:
+    """Whether _checkpoint_source failed because something else uses the database."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED: sqlite3 names them from Python 3.11
+    # Its own two errors, and all of SQLite's before Python 3.11.
+    return isinstance(exc, ValueError) or any(word in str(exc) for word in ("占用", "locked"))
+
+
 def _copy_with_sha256(source: Path, dest: Path, *, private: bool = False) -> tuple[int, str]:
     """Sequential byte copy; returns (bytes, sha256 of the stream read from ``source``)."""
     digest = hashlib.sha256()
@@ -1136,8 +1145,7 @@ def _fold_wal(db: Path) -> bool:
     try:
         _checkpoint_source(db)
     except (sqlite3.DatabaseError, ValueError) as exc:
-        code = getattr(exc, "sqlite_errorcode", None)  # None: _checkpoint_source found it in use
-        if code is None or code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if _in_use(exc):
             raise UpgradeBlocked(f"恢复失败：当前数据库正被占用（{exc}）",
                                  "请确认网哨和其他使用该数据库的程序都已退出，再重新执行恢复。当前数据未做任何修改。") from exc
         _logger.warning("无法合并数据库的 -wal 或 -journal 文件，将另存原来的数据库：%s", exc)
@@ -1200,8 +1208,13 @@ class RestoreChoice:
     done: bool = False  # already restored and nothing upgraded since: it would change nothing
 
 
+def _same_place(one: Path, other: Path) -> bool:
+    """Also when one is written with a short name (Windows) or goes through a link."""
+    return one == other or os.path.realpath(one) == os.path.realpath(other)
+
+
 def _candidates_text(root: Path, unless: Path | None = None) -> str:
-    paths = [path for path, _ in _backup_dirs(Path(root) / "data") if path != unless]
+    paths = [path for path, _ in _backup_dirs(Path(root) / "data") if unless is None or not _same_place(path, unless)]
     if not paths:
         return ""
     return ("\n其他升级前备份不会被自动选用。确认要恢复到哪一份后，可以明确指定它的目录"

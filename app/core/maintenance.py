@@ -49,12 +49,18 @@ def to_utc_text(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def read_iso(text: str) -> datetime:
+    """datetime.fromisoformat, with the Z of JavaScript and of to_utc_text also before Python 3.11."""
+    text = text.strip()
+    return datetime.fromisoformat(f"{text[:-1]}+00:00" if text[-1:] in ("Z", "z") else text)
+
+
 def parse_utc(raw: object) -> datetime | None:
     """A moment with a time zone, in UTC and whole seconds; None for anything else."""
     if not isinstance(raw, str):
         return None
     try:
-        moment = datetime.fromisoformat(raw.strip())
+        moment = read_iso(raw)
     except ValueError:
         return None
     if moment.tzinfo is None or not 1999 <= moment.year <= 2101:
@@ -195,7 +201,7 @@ def parse_muted_until(raw: object) -> datetime | None:
     if not isinstance(raw, str):
         return None
     try:
-        moment = datetime.fromisoformat(raw.strip())
+        moment = read_iso(raw)
         return parse_utc(moment.replace(year=min(moment.year, 2099)).astimezone().isoformat())
     except (ValueError, OverflowError, OSError):
         return None

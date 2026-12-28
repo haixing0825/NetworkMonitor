@@ -4,6 +4,7 @@ The older version cannot read these records, and the backup that is put back doe
 """
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import logging
@@ -73,10 +74,12 @@ def export_since(root: Path, backup_db: Path, *, now: datetime | None = None) ->
         for name, table, keys, order, columns in _TABLES:
             if not _columns(connection, "main", table):
                 continue
-            rows = connection.execute(_new_rows(connection, table, keys, order, columns))
-            if table == "check_history":
-                rows = _noting(rows, [column for _header, column in columns].index("check_time"), period)
-            count = _write(part / f"{name}.csv", columns, rows)
+            # Closed also after an error: its traceback would keep the cursor, the cursor the
+            # database file, and Windows then lets nobody replace that.
+            with contextlib.closing(connection.execute(_new_rows(connection, table, keys, order, columns))) as rows:
+                if table == "check_history":
+                    rows = _noting(rows, [column for _header, column in columns].index("check_time"), period)
+                count = _write(part / f"{name}.csv", columns, rows)
             if count:
                 written[name] = count
             else:

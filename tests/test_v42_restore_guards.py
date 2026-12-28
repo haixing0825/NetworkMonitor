@@ -234,6 +234,17 @@ class InterruptedRestoreTests(_Guarded):
                     for needle in ("restore-in-progress.json", str(self.record), "另存一份"):
                         self.assertIn(needle, text)
 
+    def test_the_same_directory_by_another_way_is_not_another_backup(self) -> None:
+        backup = self._half_restored()
+        link = self.root.with_name(self.root.name + "-link")
+        try:
+            link.symlink_to(self.root, target_is_directory=True)
+        except OSError:
+            self.skipTest("no right to create links")
+        self.addCleanup(link.unlink)
+        self.assertNotIn(backup.name, upgrade_guard._candidates_text(link, backup))
+        self.assertIn(backup.name, upgrade_guard._candidates_text(link))
+
     def test_mistyped_directory_after_a_cut_restore_names_the_right_one(self) -> None:
         backup = self._half_restored()
         code, text = self._restore(str(backup) + "x")

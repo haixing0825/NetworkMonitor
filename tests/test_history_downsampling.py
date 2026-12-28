@@ -52,7 +52,7 @@ class FullWindowHistoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = MonitorDatabase(Path(tmp) / "m.db")
             target = {"name": "core", "address": "10.0.0.1", "check_type": "ping"}
-            start = datetime.now().replace(microsecond=0) - timedelta(hours=24) + timedelta(minutes=1)
+            start = datetime.now().replace(microsecond=0) - timedelta(hours=24) + timedelta(minutes=10)  # more than the inserts take
             for rec in _samples(1439, start):
                 db.save_result(target, {**rec, "error_msg": ""})
 
