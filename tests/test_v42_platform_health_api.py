@@ -85,7 +85,7 @@ class PlatformHealthApiTests(unittest.TestCase):
         self.assertEqual(
             set(body),
             {"scheduler", "last_success_at", "storage_errors", "disk", "latest_backup", "notifications",
-             "collection", "platform_events"},
+             "collection", "platform_events", "credential_url_warnings"},
         )
         self.assertEqual(set(body["scheduler"]), {"heartbeat_at", "heartbeat_age_s", "in_flight", "due_backlog"})
         self.assertTrue(body["last_success_at"])

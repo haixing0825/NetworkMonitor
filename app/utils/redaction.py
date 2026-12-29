@@ -15,21 +15,50 @@ from app.utils.address import SCHEME, has_login, is_port, login_end, login_parts
 HIDDEN = "***"
 # One address: up to a space or the next address.
 _URL = re.compile(r"://((?:(?![A-Za-z][A-Za-z0-9+.\-]{0,15}://)\S)*)")
-# Web checks put http:// before an address without it; it also stands in keys (name|address|type) and names.
-_BARE_LOGIN = re.compile(r"(^|[|(\s])[^/?#\s|(]*:[^/?#\s|]*@")
-# The same with a password that holds "/", "?" or "#": then no port follows the first colon.
-_BARE_ODD_LOGIN = re.compile(r"(^|[|(\s])([^/?#\s|(:@]+):([^/?#\s|@]*)([/?#][^\s|]*)@")
+_WORDS = re.compile(r"[^\s|]+")  # "|" stands in keys (name|address|type)
+_AFTER_PORT = ",;.)]}>'\"\u3001\uff0c\u3002\uff1b\uff09\u300d\u201d"
 
 
-def _hide_in_url(found: re.Match[str]) -> str:
-    end = login_end(found[1])
-    return f"://{HIDDEN}@{found[1][end:]}" if end else found[0]
+def _hide_in_urls(text: str) -> str:
+    parts, done = [], 0
+    for found in _URL.finditer(text):
+        begin, end = found.start(1), found.end(1)
+        if begin < done:
+            continue
+        hidden = login_end(found[1])
+        if not hidden and _cut_short(found[1]):
+            # A password with a space: up to the last "@" before the next address or line.
+            stop = min((at for at in (text.find("://", end), text.find("\n", end)) if at >= 0), default=len(text))
+            hidden = text.rfind("@", end, stop) + 1 - begin
+        if hidden > 0:
+            parts += [text[done:begin], HIDDEN, "@"]
+            done = begin + hidden
+    return "".join((*parts, text[done:]))
 
 
-def _hide_odd(found: re.Match[str]) -> str:
-    if is_port(found[3]) or not found[3] and found[4].startswith("//"):
-        return found[0]
-    return f"{found[1]}{HIDDEN}@"
+def _cut_short(rest: str) -> bool:
+    """What should be the port is none, and no "@" follows it: ``name:pass`` of ``name:pass word@host``."""
+    port = re.split(r"[/?#]", rest, maxsplit=1)[0].rpartition(":")
+    last = port[2].rstrip(_AFTER_PORT)
+    return bool(port[1] and last and not is_port(last) and not rest.startswith("["))
+
+
+def _hide_in_word(found: re.Match[str]) -> str:
+    """Web checks put http:// before an address without it: name:password@host also stands alone."""
+    word = found[0]
+    last, colon = word.rfind("@"), word.find(":")
+    if last < 0 or not 0 <= colon < last:
+        return word
+    begin = word.rfind("(", 0, colon) + 1
+    path = re.compile(r"[/?#]").search(word, begin)
+    if path is None or path.start() > colon:
+        at = word.rfind("@", colon, path.start() if path else len(word))
+        if at >= 0:
+            return f"{word[:begin]}{HIDDEN}{word[at:]}"
+        # The same with a password that holds "/", "?" or "#": then no port follows the colon.
+        if path and "://" not in word and not is_port(word[colon + 1:path.start()]) and "@" not in word[begin:colon]:
+            return f"{word[:begin]}{HIDDEN}{word[last:]}"
+    return word
 
 
 def without_login(value: Any, *, written: bool = False) -> Any:
@@ -46,8 +75,8 @@ def without_login(value: Any, *, written: bool = False) -> Any:
             return json.dumps(without_login(json.loads(value)), ensure_ascii=False)
         except (ValueError, RecursionError):  # just a text that looks like it
             pass
-    value = _URL.sub(_hide_in_url, value)
-    return value if written else _BARE_ODD_LOGIN.sub(_hide_odd, _BARE_LOGIN.sub(rf"\1{HIDDEN}@", value))
+    value = _hide_in_urls(value)
+    return value if written else _WORDS.sub(_hide_in_word, value)
 
 
 def safe_address(address: Any) -> str:
@@ -60,6 +89,12 @@ def safe_address(address: Any) -> str:
     scheme = found[0] if found else ""
     rest = text[len(scheme):]
     return f"{scheme}{HIDDEN}@{rest[login_end(rest):]}"
+
+
+def shown_name(name: Any, address: Any = None) -> str:
+    """The name of a target in a list of names: many are named like their address."""
+    text = str(redact_text(str(name or ""), address))
+    return safe_address(text) if SCHEME.match(text) else text
 
 
 def redact_text(value: Any, *addresses: Any) -> Any:

@@ -10,6 +10,7 @@ import logging
 import queue
 import secrets
 import tempfile
+import time
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -84,6 +85,22 @@ class LoginInTextTests(unittest.TestCase):
         self.assertEqual(safe_address("http://u:p q/r@192.0.2.1/x"), "http://***@192.0.2.1/x")
         self.assertEqual(strip_login("http://u:p q/r@192.0.2.1/x"), "http://192.0.2.1/x")
         self.assertEqual(safe_address("root@192.0.2.1"), "***@192.0.2.1")
+
+    def test_a_password_with_a_space_in_any_text(self) -> None:
+        for text in ("故障：http://admin:Se cret@192.0.2.1/x、网页", "bad http://admin:Se/x cret#1@192.0.2.1/x"):
+            shown = without_login(text)
+            for piece in ("admin", "Se", "cret"):
+                self.assertNotIn(piece, shown)
+            self.assertIn("192.0.2.1/x", shown)
+        self.assertEqual(without_login("打开 http://192.0.2.1:8080, 联系 a@b.example"), "打开 http://192.0.2.1:8080, 联系 a@b.example")
+
+    def test_long_texts_take_no_longer_than_they_are_long(self) -> None:
+        for part in ("(a:/", "(a:", "a:/@", "(", ":/", "http://a:b", "://", "a:b/c@", "|a:", " x:y/"):
+            text = part * (200_000 // len(part))
+            began = time.perf_counter()
+            without_login(text)
+            without_login(text + "@")
+            self.assertLess(time.perf_counter() - began, 2.0, part)
 
     def test_what_is_no_login_stays(self) -> None:
         for text in ("http://h:80/a@b", "https://h/x?m=a@b.c", "10:30 联系 a@b.example", "SW1|192.0.2.1:80|tcp", "[2001:db8::1]:443", ""):
@@ -413,6 +430,10 @@ class MessagesTests(CanaryHarness):
             engine.process(target, {**down, "status": "up", "latency": 50.0, "error_msg": ""})
         self.assertGreaterEqual(len(sent), 5)
         names = [target["name"] for target in self.targets]
+        spaced = {"name": f"http://{self.user}:12 {self.password}@192.0.2.30/", "address": f"http://{self.user}:12 {self.password}@192.0.2.30/", "check_type": "http"}
+        engine.settings["correlation_alert_threshold"] = 1
+        engine.process(spaced, {"status": "down", "latency": None, "error_msg": "x", "detail": "", "check_time": now})
+        names.append(spaced["name"])
         sent += [AlertEngine._correlation_message(names, ""), AlertEngine._together_message(names)]
         self.assertClean("\n".join(sent))
         self.assertEqual(AlertEngine._key(self.targets[1]), self.key)  # what alerts are told apart by has not changed

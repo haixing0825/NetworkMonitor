@@ -8,13 +8,13 @@ import queue
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 
 from app.core.desktop_alert import as_bool
 from app.core.identity import Triple, moved_keys
-from app.utils.redaction import redact_row, without_login
 from app.core.maintenance import is_target_muted
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.ops_reports import find_down_ancestor
@@ -25,6 +25,7 @@ from app.core.snmp_inspection import RULE_PREFIX as SNMP_INSPECTION_RULES
 from app.core.storage_guard import RULE_PREFIX as STORAGE_RULES
 from app.integrations.wechat import WeChatNotifier
 from app.utils.database import MonitorDatabase
+from app.utils.redaction import redact_row, shown_name, without_login
 
 _CORRELATION_WINDOW_SECONDS = 60
 # Platform event notifications list at most this many affected checks.
@@ -607,7 +608,7 @@ class AlertEngine:
         """Send one claimed notice and report its outcome."""
         delivered, outcome = False, None
         try:
-            delivered = bool(self.notifier.send_markdown(self._platform_message(action, event, stamp)))
+            delivered = bool(self.notifier.send_markdown(self._platform_message(action, self._shown_event(event), stamp)))
         except Exception:
             self.logger.exception("平台事件通知发送异常：%s", event.title)
         finally:
@@ -863,7 +864,7 @@ class AlertEngine:
                 and self._clock() - min(since) < _TOGETHER_AT_MOST_SECONDS:
             return
         while told := self._claim_follow_ups():
-            delivered = self.notifier.send_markdown(self._together_message([name for name, _state in told]))
+            delivered = self.notifier.send_markdown(self._together_message(self._shown_names(name for name, _state in told)))
             with self._lock:
                 for _name, state in told:
                     key = self._key_now(state)
@@ -1006,7 +1007,7 @@ class AlertEngine:
                         self._last_correlation_alert = now
                         state["notifying"] = "alert"
                         self._in_correlation = [state]
-                        return "correlation", self._correlation_message(distinct_names, result.get("check_time", ""))
+                        return "correlation", self._correlation_message(self._shown_names(distinct_names), result.get("check_time", ""))
                     # Suppress individual storm alert within active correlation cooldown.
                     state["alerted"] = True
                     state["last_alert"] = now
@@ -1047,6 +1048,18 @@ class AlertEngine:
             f"> **时间**：{result['check_time']}"
         )
 
+    def _shown_names(self, names: Iterable[str]) -> list[str]:
+        """Each without the login of its own address, which names may repeat in any form."""
+        known = self._targets_by_name
+        return [shown_name(name, known.get(name, {}).get("address")) for name in names]
+
+    def _shown_event(self, event: PlatformEvent) -> PlatformEvent:
+        title = event.title
+        for name in event.affected:
+            title = title.replace(name, self._shown_names([name])[0]) if name and "@" in name else title
+        return replace(event, title=title, affected=tuple(self._shown_names(event.affected)),
+                       remaining=tuple(self._shown_names(event.remaining)), unseen=tuple(self._shown_names(event.unseen)))
+
     @staticmethod
     def _platform_message(action: str, event: PlatformEvent, stamp: str) -> str:
         names = list(event.affected)
@@ -1078,7 +1091,7 @@ class AlertEngine:
 
     @staticmethod
     def _together_message(names: list[str]) -> str:
-        names = without_login(names)
+        names = [shown_name(name) for name in names]
         return (
             "# <font color=\"warning\">网哨告警</font>\n"
             f"> **说明**：维护已结束，以下 **{len(names)}** 台设备仍未恢复\n"
@@ -1088,7 +1101,7 @@ class AlertEngine:
 
     @staticmethod
     def _correlation_message(names: list[str], check_time: str) -> str:
-        names = without_login(names)
+        names = [shown_name(name) for name in names]
         listed = "、".join(names[:10]) + (f" 等 {len(names)} 台" if len(names) > 10 else "")
         return (
             "# <font color=\"warning\">网哨关联告警（防刷屏合并）</font>\n"

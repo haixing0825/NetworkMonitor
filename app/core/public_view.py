@@ -18,7 +18,7 @@ from typing import Any
 from app.core.assets import collect_warranty_warnings
 from app.core.identity import valid_id
 from app.utils.address import has_login, login_parts
-from app.utils.redaction import redact_text, safe_address, without_login
+from app.utils.redaction import redact_text, safe_address, shown_name, without_login
 
 Row = dict[str, Any]
 _SALT = secrets.token_bytes(32)  # keys of targets without an id are good until the next start
@@ -82,7 +82,7 @@ class PublicView:
         for target in targets:
             name, address = str(target.get("name") or ""), str(target.get("address") or "")
             key = f"{target.get('name', '')}|{target.get('address', '')}|{target.get('check_type', '')}"
-            shown = str(redact_text(name, address))
+            shown = shown_name(name, address)
             base, number = shown, 2
             while shown != name and shown in taken:  # names tell the nodes of the map apart
                 shown, number = f"{base} ({number})", number + 1
@@ -103,7 +103,7 @@ class PublicView:
 
     def name(self, name: Any) -> str:
         text = str(name or "")
-        return self._names.get(text) or str(without_login(text))
+        return self._names.get(text) or shown_name(text)
 
     def text(self, value: Any) -> Any:
         """A text that may be about any target."""
