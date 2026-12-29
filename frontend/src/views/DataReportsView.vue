@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { api, encodeKey } from "../api/client";
+import { ExternalLink } from "lucide-vue-next";
+import { api, encodeKey, isReadonlyMode } from "../api/client";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import { percentText, SHARE_LABELS, type Shares } from "../utils/availability";
+import { launchExternalClient } from "../utils/launcher";
 import ConflictList from "../components/targets/ConflictList.vue";
 import { decisionsOf, questionOf, type ImportItem } from "../utils/identity";
 import NmButton from "../components/ui/NmButton.vue";
@@ -16,6 +18,7 @@ interface Incident { incident_key: string; target_key: string; name: string; add
 interface ReportData { generated_at: string; days: number; total_targets: number; overall_availability: number | null; overall?: Shares; total_incidents: number; incidents: Incident[] }
 
 const store = useMonitorStore();
+const readonly = isReadonlyMode();
 const days = ref("7");
 const report = ref<ReportData | null>(null);
 const loading = ref(false);
@@ -53,6 +56,17 @@ function duration(i: Incident): string {
 function openReview(i: Incident): void {
   reviewing.value = i;
   conclusion.value = i.resolution;
+}
+
+async function launchIncidentDevice(i: Incident): Promise<void> {
+  if (readonly) return;
+  const matched = store.targets.find((t) => t.key === i.target_key);
+  await launchExternalClient({
+    asset_id: matched?.asset_id || undefined,
+    target_key: i.target_key,
+    offline: !i.recovered_at,
+    deviceName: i.name,
+  });
 }
 const reviewOpen = computed({ get: () => reviewing.value !== null, set: (v: boolean) => { if (!v) reviewing.value = null; } });
 async function saveReview(): Promise<void> {
@@ -176,7 +190,13 @@ async function restore(): Promise<void> {
             <td class="reason">{{ i.error_msg }}</td>
             <td class="review">
               <span v-if="i.resolution" class="resolution">{{ i.resolution }}</span>
-              <NmButton size="sm" variant="quiet" @click="openReview(i)">{{ i.resolution ? "修改" : "填写复盘" }}</NmButton>
+              <div class="review-actions">
+                <NmButton size="sm" variant="quiet" @click="openReview(i)">{{ i.resolution ? "修改" : "填写复盘" }}</NmButton>
+                <NmButton v-if="!readonly" size="sm" variant="quiet" data-test="report-incident-launch" @click="launchIncidentDevice(i)">
+                  <ExternalLink :size="13" aria-hidden="true" />
+                  <span>外部登录</span>
+                </NmButton>
+              </div>
             </td>
           </tr>
         </tbody>
@@ -231,6 +251,7 @@ async function restore(): Promise<void> {
 .device > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .reason { max-width: 260px; color: var(--ink-secondary); }
 .review { max-width: 280px; }
+.review-actions { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .resolution { display: block; font-size: 12.5px; margin-bottom: 4px; white-space: pre-wrap; }
 .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
 @media (max-width: 1200px) { .cols { grid-template-columns: 1fr; } }

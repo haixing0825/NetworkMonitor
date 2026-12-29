@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, inject, onMounted, onUnmounted, ref } from "vue";
+import { routerKey } from "vue-router";
 import { api, isReadonlyMode } from "../api/client";
 import { useMonitorStore } from "../stores/monitor";
 import type { PlatformHealth } from "../types/monitor";
 import { KIND_LABELS } from "../utils/kinds";
 import NotificationList from "../components/health/NotificationList.vue";
+import NmButton from "../components/ui/NmButton.vue";
 import NmSettingsGroup from "../components/ui/NmSettingsGroup.vue";
 import NmSettingsRow from "../components/ui/NmSettingsRow.vue";
 
@@ -12,6 +14,7 @@ const POLL_MS = 10_000;
 const STALL_AGE_S = 60;
 
 const store = useMonitorStore();
+const router = inject(routerKey, null);
 const health = ref<PlatformHealth | null>(null);
 const loadError = ref("");
 let timer: ReturnType<typeof setInterval> | null = null;
@@ -68,6 +71,14 @@ const backlogged = computed(() => (health.value?.scheduler.due_backlog ?? 0) > 0
 const kindRows = computed(() => Object.keys(KIND_LABELS).map((kind) => ({
   kind, label: KIND_LABELS[kind][0], count: health.value?.collection.by_kind?.[kind] ?? 0,
 })));
+const credentialWarnings = computed(() => {
+  const w = health.value?.credential_url_warnings;
+  if (!w || !w.count) return null;
+  return { count: w.count, names: w.names ?? [] };
+});
+function goMigrateTarget(name: string): void {
+  void router?.push({ path: "/targets", query: { search: name } });
+}
 </script>
 
 <template>
@@ -83,6 +94,28 @@ const kindRows = computed(() => Object.keys(KIND_LABELS).map((kind) => ({
     <p v-else-if="!health" class="muted-text">加载中…</p>
 
     <template v-if="health">
+      <NmSettingsGroup
+        v-if="credentialWarnings"
+        title="存量含账号 URL 迁移提醒"
+        footer="为避免凭据明文泄露，此处仅展示目标名称（不含地址或密码）。请前往「设备资产」将账号密码迁入双密码保险箱，再编辑目标清理监控地址中的内联账号。"
+        data-test="credential-url-warnings"
+      >
+        <NmSettingsRow
+          title="待迁移监控目标"
+          :description="`检测到 ${credentialWarnings.count} 个监控目标的 URL 中包含内联账号凭据（如 user:pass@），建议逐台迁入保险箱后清理。`"
+        >
+          <span class="flag bad num">{{ credentialWarnings.count }} 台</span>
+        </NmSettingsRow>
+        <NmSettingsRow
+          v-for="name in credentialWarnings.names"
+          :key="name"
+          :title="name"
+          description="请先将密码存入双密码保险箱，再清理目标 URL 中的内联账号"
+        >
+          <NmButton size="sm" @click="goMigrateTarget(name)">前往迁移</NmButton>
+        </NmSettingsRow>
+      </NmSettingsGroup>
+
       <NmSettingsGroup title="调度与采集">
         <NmSettingsRow title="调度心跳">
           <span class="num" :class="{ bad: stalled }" data-test="heartbeat">

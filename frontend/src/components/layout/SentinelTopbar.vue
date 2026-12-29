@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
-import { Volume2, VolumeX } from "lucide-vue-next";
+import { Search, Volume2, VolumeX } from "lucide-vue-next";
 import { api, isReadonlyMode } from "../../api/client";
 import { useInspection } from "../../composables/inspection";
 import { showToast, toastError } from "../../composables/toast";
@@ -10,6 +10,7 @@ import { formatClock, sentinelSummary } from "../../utils/status";
 import NmButton from "../ui/NmButton.vue";
 import NmSwitch from "../ui/NmSwitch.vue";
 
+const emit = defineEmits<{ "open-quick-search": [] }>();
 const store = useMonitorStore();
 const router = useRouter();
 const readonly = isReadonlyMode();
@@ -88,6 +89,11 @@ function showFaults(): void {
       <span class="sentinel-meta num" role="status">{{ timeText }}</span>
     </div>
     <div v-if="!readonly" class="topbar-right">
+      <button type="button" class="icon-toggle quick-k-btn" title="快捷搜索并一键登录设备 (Ctrl+K)" data-test="topbar-quick-search" @click="emit('open-quick-search')">
+        <Search :size="13" aria-hidden="true" />
+        <span>快搜</span>
+        <kbd class="num">Ctrl+K</kbd>
+      </button>
       <button type="button" class="icon-toggle" :class="{ active: soundOn }" :aria-pressed="soundOn" title="本机故障提示音开关" @click="toggleSound">
         <Volume2 v-if="soundOn" :size="14" aria-hidden="true" /><VolumeX v-else :size="14" aria-hidden="true" />
         <span>{{ soundOn ? "告警音已开" : "告警音已关" }}</span>
@@ -111,4 +117,6 @@ function showFaults(): void {
 .pill-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
 .pill-ring { width: 7.5px; height: 7.5px; border-radius: 50%; border: 1.6px solid var(--ink-tertiary); display: inline-block; }
 .pill-tri { width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 8.5px solid currentColor; display: inline-block; }
+.quick-k-btn kbd { font-size: 11px; padding: 0 4px; border-radius: 4px; background: var(--surface-2); border: 1px solid var(--line); color: var(--ink-secondary); }
+@media (max-width: 1120px) { .sentinel-meta { display: none; } }
 </style>

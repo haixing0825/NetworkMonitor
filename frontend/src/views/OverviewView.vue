@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed, inject, ref } from "vue";
+import { computed, inject, onMounted, ref } from "vue";
 import { routerKey } from "vue-router";
+import { KeyRound } from "lucide-vue-next";
 import { isReadonlyMode } from "../api/client";
+import { sessionHostApi } from "../api/sessionHost";
 import { useInspection } from "../composables/inspection";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
+import type { ExpiringCredentialItem } from "../types/v44";
 import { faultReason, formatCheckTime, formatLatency, uiStatus } from "../utils/status";
 import { countPercent, upShare } from "../utils/availability";
 import LanPlatformEvents from "../components/health/LanPlatformEvents.vue";
@@ -19,6 +22,33 @@ const router = inject(routerKey, null);
 const readonly = isReadonlyMode();
 const inspection = useInspection();
 const showAllStability = ref(false);
+const expiringCredentials = ref<ExpiringCredentialItem[]>([]);
+const expiringVaultState = ref<"idle" | "loaded" | "locked" | "unavailable">("idle");
+
+async function loadExpiringCredentials(): Promise<void> {
+  if (readonly) return;
+  try {
+    const items = await sessionHostApi.getExpiringCredentials();
+    // Never fabricate expiry dates: keep strictly items with a real expires_at date.
+    expiringCredentials.value = items.filter((item) => Boolean(item.expires_at && !Number.isNaN(new Date(item.expires_at).getTime())));
+    expiringVaultState.value = "loaded";
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg.includes("锁定") || msg.includes("423")) {
+      expiringVaultState.value = "locked";
+    } else {
+      expiringVaultState.value = "unavailable";
+    }
+  }
+}
+
+onMounted(() => {
+  void loadExpiringCredentials();
+});
+
+function openCredentialAsset(assetId: string): void {
+  void router?.push({ path: "/targets", query: { credential: assetId } });
+}
 
 const overview = computed(() => (store.snapshot?.overview ?? {}) as Record<string, unknown>);
 const trends = computed(() => (overview.value.trends ?? []) as Trend[]);
@@ -143,6 +173,41 @@ function focusRow(row: TargetRow): void {
       </section>
     </div>
 
+    <!-- AC-10: Password expiry reminder card (local mode only; never fabricates unknown expiry dates) -->
+    <section
+      v-if="!readonly && (expiringCredentials.length || expiringVaultState === 'locked')"
+      class="table-card panel expiry-panel"
+      data-test="password-expiry-card"
+    >
+      <div class="panel-head">
+        <h2 class="expiry-title"><KeyRound :size="15" aria-hidden="true" />密码临期提醒</h2>
+        <span class="muted-text">仅展示已配置有效期的凭据，未知有效期绝不估算到期日</span>
+      </div>
+      <div v-if="expiringVaultState === 'locked'" class="expiry-locked">
+        <span class="muted-text">保险箱当前处于锁定状态，解锁后可查看密码临期提醒。</span>
+        <NmButton size="sm" @click="router?.push({ path: '/targets', query: { credential: 'vault' } })">前往解锁</NmButton>
+      </div>
+      <div v-else class="cards">
+        <button
+          v-for="item in expiringCredentials"
+          :key="`${item.set_id}-${item.slot}`"
+          type="button"
+          class="warn-card expiry-item"
+          @click="openCredentialAsset(item.asset_id)"
+        >
+          <div class="wc-title">
+            <span>{{ item.asset_name }}（槽位 {{ item.slot }}）</span>
+            <span class="num" :class="item.days_left < 0 ? 'danger' : ''">
+              {{ item.days_left < 0 ? `已过期 ${Math.abs(item.days_left)} 天` : `${item.days_left} 天后到期` }}
+            </span>
+          </div>
+          <div class="muted-text num">
+            到期日：{{ item.expires_at.slice(0, 10) }}<template v-if="item.username"> · 账号：{{ item.username }}</template>
+          </div>
+        </button>
+      </div>
+    </section>
+
     <section class="table-card stability" :class="{ 'stale-dim': store.isStaleView }">
       <div class="panel-head padded">
         <h2>近 24 小时稳定性排行</h2>
@@ -220,4 +285,8 @@ function focusRow(row: TargetRow): void {
 .heat-cell.mix { background: var(--warn); }
 .heat-cell.down { background: var(--danger); }
 .more { display: flex; justify-content: center; }
+.expiry-panel { margin-top: 16px; }
+.expiry-title { display: inline-flex; align-items: center; gap: 6px; }
+.expiry-locked { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.expiry-item .wc-title { justify-content: space-between; }
 </style>

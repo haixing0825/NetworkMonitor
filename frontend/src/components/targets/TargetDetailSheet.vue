@@ -5,6 +5,7 @@ import { showToast, toastError } from "../../composables/toast";
 import { useMonitorStore } from "../../stores/monitor";
 import type { TargetRow } from "../../types/monitor";
 import { extractHost } from "../../utils/host";
+import { launchExternalClient } from "../../utils/launcher";
 import { CHECK_TYPE_LABELS, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../../utils/status";
 import { percentText, SHARE_LABELS, type Shares } from "../../utils/availability";
 import { maintenanceText, muteResult } from "../../utils/maintenance";
@@ -45,7 +46,7 @@ const props = withDefaults(
   { readonlyMode: () => isReadonlyMode(), onSaveQuickMeta: undefined },
 );
 const open = defineModel<boolean>("open", { default: false });
-const emit = defineEmits<{ edit: [target: TargetRow]; replace: [target: TargetRow]; claim: [target: TargetRow] }>();
+const emit = defineEmits<{ edit: [target: TargetRow]; replace: [target: TargetRow]; claim: [target: TargetRow]; credentials: [target: TargetRow] }>();
 
 const store = useMonitorStore();
 const hours = ref("24");
@@ -199,12 +200,26 @@ async function flushNotes(): Promise<void> {
 }
 
 async function launch(kind: "ssh" | "rdp" | "browser"): Promise<void> {
-  try {
-    const res = await api.post<{ message?: string }>("/system/launch-client", { kind, target_key: row.value!.key });
-    showToast(res.message || "已在本机打开");
-  } catch (error) {
-    toastError(error, "打开本机客户端失败");
-  }
+  if (!row.value) return;
+  const s = uiStatus(row.value);
+  await launchExternalClient({
+    asset_id: row.value.asset_id || undefined,
+    target_key: row.value.key,
+    protocol: kind === "browser" ? "HTTPS" : kind.toUpperCase(),
+    offline: s === "down" || s === "unknown" || s === "suppressed",
+    deviceName: row.value.name,
+  });
+}
+
+async function launchPrimary(): Promise<void> {
+  if (!row.value) return;
+  const s = uiStatus(row.value);
+  await launchExternalClient({
+    asset_id: row.value.asset_id || undefined,
+    target_key: row.value.key,
+    offline: s === "down" || s === "unknown" || s === "suppressed",
+    deviceName: row.value.name,
+  });
 }
 
 async function mute(minutes: number): Promise<void> {
@@ -253,6 +268,8 @@ defineExpose({ startDiag: (kind: "ping" | "traceroute") => terminal.value?.start
       <span v-if="muteText" class="mute-tag">{{ muteText }}</span>
     </template>
     <template v-if="!readonlyMode && row" #actions>
+      <NmButton size="sm" variant="primary" @click="launchPrimary">一键外部登录</NmButton>
+      <NmButton size="sm" @click="emit('credentials', row)">双密码凭据</NmButton>
       <NmButton size="sm" @click="emit('edit', row)">编辑目标</NmButton>
       <NmButton size="sm" @click="launch('ssh')">SSH 终端</NmButton>
       <NmButton size="sm" @click="launch('rdp')">远程桌面</NmButton>
