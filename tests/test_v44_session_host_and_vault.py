@@ -334,13 +334,29 @@ class LockTests(HostCase):
                 mock.patch("app.session_host.dpapi.unprotect", side_effect=lambda blob, entropy: blob[2:][::-1]):
             self.refused(423, "VAULT_LOCKED", "PATCH", "/vault/settings", {"dpapi_enabled": True})
             self.ok("POST", "/vault/unlock", {"master_password": MASTER})
-            self.assertTrue(self.ok("PATCH", "/vault/settings", {"dpapi_enabled": True})["dpapi_enabled"])
+            self.assertTrue(self.ok("PATCH", "/vault/settings", {"dpapi_enabled": True, "master_password": MASTER})["dpapi_enabled"])
             self.put()
             self.ok("POST", "/vault/lock", {})
             self.assertEqual(self.ok("POST", "/vault/unlock", {})["state"], "unlocked")
             self.assertEqual(self.reveal(), "pw-one")
             self.ok("PATCH", "/vault/settings", {"dpapi_enabled": False})
         self.assertEqual(self.sql("SELECT dpapi_blob FROM vault"), [(None,)])
+
+    def test_quick_unlock_is_switched_on_only_with_the_master_password(self) -> None:
+        self.init()
+        with mock.patch("app.session_host.dpapi.available", return_value=True), mock.patch("app.session_host.dpapi.protect", return_value=b"blob") as protect:
+            for missing in ({}, {"master_password": None}, {"master_password": ""}, {"master_password": 1}):
+                self.refused(403, "MASTER_PASSWORD_REQUIRED", "PATCH", "/vault/settings", {"dpapi_enabled": True, **missing})
+            for _ in range(5):
+                self.refused(403, "WRONG_PASSWORD", "PATCH", "/vault/settings", {"dpapi_enabled": True, "master_password": "wrong password"})
+            response = self.send("PATCH", "/vault/settings", {"dpapi_enabled": True, "master_password": MASTER})
+            self.assertEqual((response.status_code, response.json()["code"], response.headers["retry-after"]), (429, "RETRY_LATER", "30"))
+            protect.assert_not_called()
+            self.assertEqual(self.sql("SELECT dpapi_enabled, dpapi_blob FROM vault"), [(0, None)])
+            self.assertFalse(self.ok("PATCH", "/vault/settings", {"dpapi_enabled": False})["dpapi_enabled"])  # needs none, not even now
+            self.clock.now += 30
+            self.assertTrue(self.ok("PATCH", "/vault/settings", {"dpapi_enabled": True, "master_password": MASTER})["dpapi_enabled"])
+            self.assertFalse(self.ok("PATCH", "/vault/settings", {"dpapi_enabled": False})["dpapi_enabled"])
 
 
 class CryptoTests(HostCase):
@@ -697,9 +713,25 @@ class BackupTests(HostCase):
         self.put("B", "pw-two")
 
     def export(self) -> bytes:
-        response = self.send("POST", "/vault/backup", {"backup_password": self.PASSWORD})
+        response = self.send("POST", "/vault/backup", {"backup_password": self.PASSWORD, "master_password": MASTER})
         self.assertEqual((response.status_code, response.headers["content-type"]), (200, "application/octet-stream"))
         return response.content
+
+    def test_an_open_vault_is_not_enough_to_take_everything_along(self) -> None:
+        for missing in ({}, {"master_password": None}, {"master_password": ""}, {"master_password": [MASTER]}):
+            self.refused(403, "MASTER_PASSWORD_REQUIRED", "POST", "/vault/backup", {"backup_password": self.PASSWORD, **missing})
+        with mock.patch.object(backup_file, "pack") as pack:
+            for _ in range(3):
+                self.refused(403, "WRONG_PASSWORD", "POST", "/vault/backup", {"backup_password": self.PASSWORD, "master_password": "wrong password"})
+            for _ in range(2):  # counted together with "show the password": else each door would give five more tries
+                self.refused(403, "WRONG_PASSWORD", "POST", "/vault/sets/s1/slots/A/reveal", {"master_password": "wrong password"})
+            answer = self.refused(429, "RETRY_LATER", "POST", "/vault/backup", {"backup_password": self.PASSWORD, "master_password": MASTER})
+            pack.assert_not_called()
+        self.assertEqual(answer["detail"]["retry_after_seconds"], 30)
+        self.refused(429, "RETRY_LATER", "POST", "/vault/backup", {"backup_password": self.PASSWORD})
+        self.assertFalse(self.ok("GET", "/vault/status")["backup_exported"])
+        self.clock.now += 30
+        self.assertTrue(backup_file.is_backup(self.export()))
 
     def inspect(self, raw: bytes, password: str = PASSWORD):
         return self.send("POST", "/vault/restore/inspect", content=raw, headers={"X-NM-Backup-Password": password, "Content-Type": "application/octet-stream"})

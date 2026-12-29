@@ -78,7 +78,7 @@ class HostApp:
             ("POST", "/vault/unlock", lambda body: vault.unlock(body.get("master_password"))),
             ("POST", "/vault/lock", lambda _body: (vault.lock(), vault.status())[1]),
             ("POST", "/vault/master-password", lambda body: (vault.change_master(body.get("current_password"), body.get("new_password")), {"ok": True})[1]),
-            ("PATCH", "/vault/settings", lambda body: vault.set_dpapi(body.get("dpapi_enabled"))),
+            ("PATCH", "/vault/settings", lambda body: vault.set_dpapi(body.get("dpapi_enabled"), body.get("master_password"))),
             ("GET", "/vault/expiring", lambda _body: vault.expiring()),
             ("DELETE", one_set, lambda _body, set_id: (vault.delete_set(set_id), {"deleted": True})[1]),
             ("GET", one_set + "/history", lambda _body, set_id: vault.history(set_id)),
@@ -166,7 +166,8 @@ class HostApp:
         if (method, path) == ("GET", "/vault/sets"):
             return JSONResponse(await run_in_threadpool(self._host.vault.list_sets, request.query_params.get("asset_id")))
         if (method, path) == ("POST", "/vault/backup"):
-            raw = await run_in_threadpool(self._host.vault.export, (await read_json(request)).get("backup_password"))
+            body = await read_json(request)
+            raw = await run_in_threadpool(self._host.vault.export, body.get("backup_password"), body.get("master_password"))
             return Response(raw, media_type="application/octet-stream", headers={"Content-Disposition": 'attachment; filename="netmonitor-vault.nmvault"'})
         if (method, path) == ("POST", "/vault/restore/inspect"):
             raw = await read_body(request, backup_file.MAX_BYTES, _body_too_large)

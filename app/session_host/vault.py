@@ -108,7 +108,8 @@ class Vault:
         self._key: bytearray | None = None
         self._last_used = 0.0
         self._checked: bool | None = None  # None: the file has not been looked at yet
-        self._unlock_tries, self._reveal_tries, self._change_tries = Backoff(clock), Backoff(clock), Backoff(clock)
+        # ``_confirm_tries``: of all that asks for the master password although the vault is open.
+        self._unlock_tries, self._confirm_tries, self._change_tries = Backoff(clock), Backoff(clock), Backoff(clock)
 
     # ------------------------------------------------------------------ the key
     def _there(self) -> bool:
@@ -163,6 +164,14 @@ class Vault:
             raise tries.failed()
         tries.succeeded()
         return key
+
+    def _confirm(self, password: Any) -> None:
+        """The master password once more, even though the vault is open: somebody else may sit there now."""
+        self._require_key()
+        if not isinstance(password, str) or not password:
+            self._confirm_tries.check()
+            raise HostApiError(403, "MASTER_PASSWORD_REQUIRED", "请输入主密码以确认此操作。")
+        crypto.wipe(self._check_master(password, self._confirm_tries))
 
     def _take_key(self, key: bytearray) -> None:
         if self._key is not None:
@@ -234,7 +243,8 @@ class Vault:
             if self._key is not None:
                 self._last_used = self._clock()
 
-    def set_dpapi(self, enabled: Any) -> Row:
+    def set_dpapi(self, enabled: Any, master_password: Any = None) -> Row:
+        """To switch it on takes the master password: from then on Windows opens the vault without it."""
         if type(enabled) is not bool:
             raise invalid("dpapi_enabled 只能是 true 或 false。")
         with self._lock:
@@ -242,6 +252,7 @@ class Vault:
                 raise HostApiError(400, "DPAPI_NOT_SUPPORTED", "快捷解锁依赖 Windows 的 DPAPI，当前系统不支持；请继续使用主密码解锁。")
             blob, head = None, self._head()
             if enabled:
+                self._confirm(master_password)
                 blob = dpapi.protect(bytes(self._require_key()), head["vault_id"].encode())
             with self._write() as connection:
                 _update(connection, "vault", {"dpapi_enabled": int(enabled), "dpapi_blob": blob}, "id = 1")
@@ -379,10 +390,10 @@ class Vault:
                 return self._password(connection, owner, row)
 
     def reveal(self, set_id: str, slot: str, master_password: Any) -> Row:
-        """The master password each time, even though the vault is open: somebody else may sit there now."""
+        """The master password each time."""
         with self._lock:
             self._require_key()
-            crypto.wipe(self._check_master(master_password, self._reveal_tries))
+            crypto.wipe(self._check_master(master_password, self._confirm_tries))
             password = self.password(set_id, slot)
             with self._write() as connection:
                 self._note(connection, set_id, "查看密码", slot)
@@ -580,12 +591,13 @@ class Vault:
         return "discarded"
 
     # ------------------------------------------------------------------ backup and restore
-    def export(self, password: Any) -> bytes:
+    def export(self, password: Any, master_password: Any = None) -> bytes:
+        """All passwords at once, so not for whoever finds the vault open. ``password``: of the backup."""
         # The page sends this password in a header when it restores: whatever a header cannot carry would never open again.
         if not isinstance(password, str) or not re.fullmatch(r"[\x21-\x7e](?:[\x20-\x7e]{0,254}[\x21-\x7e])?", password) or len(password) < MIN_BACKUP:
             raise invalid(f"备份口令至少 {MIN_BACKUP} 位，只能使用英文字母、数字和半角符号，且首尾不能是空格。")
         with self._lock:
-            self._require_key()
+            self._confirm(master_password)
             with self.db.read() as connection:
                 sets = [self._exported(connection, owner)
                         for owner in connection.execute("SELECT * FROM credential_set WHERE state = 'active' ORDER BY rowid").fetchall()]
