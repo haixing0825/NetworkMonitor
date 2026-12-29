@@ -74,6 +74,9 @@ class InspectionPlatformTests(unittest.TestCase):
             [report_row(content_markdown=hook)], [delivery_row("d1", last_error=hook, webhook_hash="private-hash")])
         folder = rollback_export.export_since(self.root, backup)
         self.assertIsNotNone(folder)
+        self.assertEqual({path.name for path in folder.glob("SNMP*.csv")}, {
+            "SNMP巡检计划.csv", "SNMP巡检批次.csv", "SNMP巡检明细.csv", "SNMP巡检投递.csv", "SNMP只读确认.csv",
+        })
         for name, column, value in (("巡检计划", "计划编号", "p1"), ("巡检批次", "巡检编号", "r1"),
                                     ("巡检明细", "名称", "核心"), ("巡检投递", "投递编号", "d1"), ("只读确认", "目标标识", "t1")):
             with (folder / f"SNMP{name}.csv").open(encoding="utf-8-sig", newline="") as handle:
@@ -84,6 +87,49 @@ class InspectionPlatformTests(unittest.TestCase):
             self.assertNotIn(secret, exported)
         shutil.copyfile(self.path, backup)
         self.assertIsNone(rollback_export.export_since(self.root, backup))
+
+    def test_rollback_export_redacts_snmp_labels_and_preserves_operational_fields(self):
+        backup = self.root / "before.db"
+        shutil.copyfile(self.path, backup)
+        self.db.save_snmp_plan(plan_row(name="巡检 https://example.invalid/send?key=hook-secret"))
+        run_id = "run-20261228-001"
+        self.db.claim_snmp_run(run_row(
+            run_id, plan_name="早班 192.0.2.10 token=secret123 Bearer secret_tok v4.2.0.1", started_at=NOW))
+        self.db.finalize_snmp_run_atomic(
+            run_id, {"collection_status": "completed"},
+            [item_row(target_name="核心 2001:db8::42 password=pass-secret 版本 4.2.0.1 "
+                                  "token = spaced-secret key='quoted secret'")],
+            [report_row(content_markdown="private-report")], [delivery_row("d1")])
+        self.db.upsert_readonly_confirmation({
+            "target_ref": "t1", "target_key": "private-target", "credential_fingerprint": "private-fingerprint",
+            "approved_custom_profiles_json": {"template": "private-digest"}, "confirmed_at": NOW,
+            "confirmed_by": "运维 key=key-secret&access_token=access-secret&sign=sign-secret"})
+        folder = rollback_export.export_since(self.root, backup)
+        self.assertIsNotNone(folder)
+
+        def read_row(name):
+            with (folder / f"SNMP{name}.csv").open(encoding="utf-8-sig", newline="") as handle:
+                row, = csv.DictReader(handle)
+                return row
+
+        self.assertEqual(read_row("巡检计划")["名称"], "[地址已隐藏]")
+        run = read_row("巡检批次")
+        self.assertEqual((run["巡检编号"], run["计划编号"], run["开始时间"], run["采集状态"]),
+                         (run_id, "p1", NOW, "completed"))
+        self.assertIn("早班 [地址已隐藏]", run["计划名称"])
+        self.assertIn("v4.2.0.1", run["计划名称"])
+        item = read_row("巡检明细")
+        self.assertIn("核心 [地址已隐藏]", item["名称"])
+        self.assertIn("版本 4.2.0.1", item["名称"])
+        self.assertEqual((item["目标标识"], item["采集状态"]), ("t1", "valid"))
+        confirmation = read_row("只读确认")
+        self.assertEqual(set(confirmation), {"目标标识", "设备角色", "确认时间", "确认人"})
+        self.assertIn("运维", confirmation["确认人"])
+        exported = "".join(path.read_text("utf-8-sig") for path in folder.iterdir())
+        for secret in ("example.invalid", "hook-secret", "192.0.2.10", "2001:db8::42", "secret123", "secret_tok",
+                       "pass-secret", "spaced-secret", "quoted secret", "key-secret", "access-secret", "sign-secret", "private-report",
+                       "private-fingerprint", "private-digest", "snmp_inspection_reports"):
+            self.assertNotIn(secret, exported)
 
     def test_v4_to_v5_upgrade_guard_and_cross_machine_db_copy(self):
         with closing(sqlite3.connect(self.path)) as con, con:

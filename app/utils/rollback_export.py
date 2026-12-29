@@ -26,6 +26,16 @@ MAX_SHEET_ROWS = 1_048_575  # what a spreadsheet can show below the header
 _LOGIN = re.compile(r"://[^/?#\s]*@")  # up to the last @: a password may have some
 # Web checks put http:// before an address without it; it also stands in keys (name|address|type) and names.
 _BARE_LOGIN = re.compile(r"(^|[|(\s])[^/?#\s|(]*:[^/?#\s|]*@")
+# Supplement redact_secrets for pasted headers, passwords and quoted or spaced assignments.
+_SNMP_CREDENTIAL = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"bearer\s+"
+    r"|(?:password|passwd|pwd|secret|community)\s*[:=]\s*"
+    r"""|(?:key|token|sign)(?=\s|=["'\s])\s*=\s*"""
+    r")"
+    r"""(?:"[^"]*"|'[^']*'|\S+)""",
+    re.IGNORECASE,
+)
 _WRITTEN = {"resolution"}  # the user's own words
 _logger = logging.getLogger(__name__)
 
@@ -101,8 +111,7 @@ def export_since(root: Path, backup_db: Path, *, now: datetime | None = None) ->
                 if table == "check_history":
                     rows = _noting(rows, [column for _header, column in columns].index("check_time"), period)
                 elif table.startswith("snmp_"):
-                    # Even a user-supplied label can contain a pasted webhook.
-                    rows = (tuple("[地址已隐藏]" if isinstance(v, str) and "://" in v else v for v in row) for row in rows)
+                    rows = _snmp_rows(rows)
                 count = _write(part / f"{name}.csv", columns, rows)
             if count:
                 written[name] = count
@@ -149,6 +158,23 @@ def _new_rows(connection: sqlite3.Connection, table: str, keys: tuple[str, ...],
         same += [f"was.{column} IS main.{table}.{column}" for _header, column in columns if column in here & there]
         query += f" WHERE NOT EXISTS (SELECT 1 FROM old.{table} AS was WHERE {' AND '.join(same)})"
     return f"{query} ORDER BY {order}"
+
+
+def _snmp_rows(rows: Iterable[tuple[Any, ...]]) -> Iterator[tuple[Any, ...]]:
+    """Labels can contain pasted addresses and credentials even in the operational columns."""
+    from app.core.snmp_inspection.readonly_guard import HIDDEN_ADDRESS, redact_ip_addresses
+    from app.integrations.notifiers import redact_secrets
+
+    def clean(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        if "://" in value:
+            return HIDDEN_ADDRESS
+        value = _SNMP_CREDENTIAL.sub("<凭据已隐藏>", value)
+        return redact_ip_addresses(redact_secrets(value))
+
+    for row in rows:
+        yield tuple(clean(value) for value in row)
 
 
 def _write(path: Path, columns: tuple[tuple[str, str], ...], rows: Iterable[tuple[Any, ...]]) -> int:
