@@ -549,6 +549,29 @@ class ImportTests(LedgerApi):
         self.assertIn("active", host.ops.values())
         self.assertEqual(self.commit(digest, self.DECISIONS)["credentials"], "active")
 
+    def test_a_file_that_comes_only_in_part_is_not_taken(self) -> None:
+        host = self.host()
+        host.rows["imp1"] = self.rows()
+        whole = host.answer
+        host.answer = lambda action, body: (200, {**whole(action, body)[1], "total": 99}) if action == "rows" else whole(action, body)
+        self.assertEqual(self.precheck(status=502)["code"], "HOST_CONTRACT_VIOLATION")
+
+    def test_a_ledger_fault_before_the_writing_leaves_nothing_open(self) -> None:
+        host = self.host()
+        host.rows["imp1"] = self.rows()
+        digest = self.precheck()["precheck_digest"]
+        real, calls = self.ledger.imports._judged, []
+
+        def judged(rows):
+            calls.append(1)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(rows)
+
+        with mock.patch.object(self.ledger.imports, "_judged", side_effect=judged), self.assertRaises(sqlite3.OperationalError):
+            self.commit(digest, self.DECISIONS)
+        self.assertEqual((self.sql("SELECT state FROM op_log"), list(host.ops.values())), ([("rolled_back",)], ["discarded"]))
+
     def test_a_host_that_sends_a_password_is_not_listened_to(self) -> None:
         self.host().rows["imp1"] = [row(2, "x", password="row-secret")]
         body = self.precheck(status=502)

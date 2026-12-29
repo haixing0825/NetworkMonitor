@@ -29,7 +29,6 @@ from typing import Any
 from app.core.assets import warranty_days_left
 from app.core.identity import LEDGER_FIELDS, new_id
 from app.core.ledger_model import (
-    ASSET_INPUT,
     InputError,
     clean_asset,
     clean_endpoints,
@@ -545,7 +544,7 @@ class LedgerService:
             raise LedgerError(400, "REVISION_REQUIRED", "缺少版本号，请刷新后重试。")
         if action not in (None, *CONFLICT_ACTIONS):
             raise LedgerError(400, "INVALID_INPUT", "不支持的冲突处理方式。")
-        changes = self._input(clean_asset, {name: value for name, value in body.items() if name in ASSET_INPUT or name not in ("asset_id",)}, partial=True)
+        changes = self._input(clean_asset, {name: value for name, value in body.items() if name != "asset_id"}, partial=True)
         with self.targets_edit_lock:
             asset, own = self._load(asset_id)
             if asset["revision"] != revision:

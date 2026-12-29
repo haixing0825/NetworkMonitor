@@ -134,6 +134,8 @@ class LedgerImports:
             rows += part
             if len(rows) >= total or not part:
                 break
+        if len(rows) != total:
+            raise LedgerError(502, "HOST_CONTRACT_VIOLATION", "登录会话组件没有给出全部行，请重新选择文件。")
         cleaned = [_clean(row, number) for number, row in enumerate(rows, 1)]
         if len({row["row_no"] for row in cleaned}) != len(cleaned):
             raise LedgerError(502, "HOST_CONTRACT_VIOLATION", "登录会话组件给出的行号有重复。")
@@ -189,15 +191,18 @@ class LedgerImports:
             if isinstance(error, ledger_backup.BackupError):
                 raise LedgerError(507, "LEDGER_BACKUP_FAILED", f"{error}没有导入任何内容。") from None
             raise
+        writing = False
         try:
             with ledger.targets_edit_lock:
                 now = ledger.targets()
                 # Nothing was locked while the host was asked.
                 if now != before or self._judged(rows)[1] != seal:
-                    ledger.undo(op_id, plan)
                     raise self._stale()
+                writing = True  # from here on it undoes itself, or leaves it to the next start
                 ledger.write_both(op_id, plan, before, after)
         except BaseException:
+            if not writing:
+                ledger.undo(op_id, plan)
             self._settle_quietly()
             raise
         result = plan["result"]
