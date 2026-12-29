@@ -41,6 +41,8 @@ export interface NotificationRow {
 export interface TargetRow {
   key: string;
   name: string;
+  /** Sanitized display name for legacy targets whose name carries credentials; edit/API still uses `key`. */
+  name_display?: string;
   address: string;
   check_type: string;
   group?: string;
@@ -139,6 +141,8 @@ export interface PlatformHealth {
     unknown_checks: UnknownCheck[];
   };
   platform_events: { open: PlatformEventOpen[]; recent: PlatformEventRecent[] };
+  /** P1-1: existing targets whose monitoring URL still carries inline user:pass@ credentials. */
+  credential_url_warnings?: { count: number; names: string[] };
 }
 
 export type SnmpReadonlyState = "confirmed" | "unconfirmed" | "invalidated";

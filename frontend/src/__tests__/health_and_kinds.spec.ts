@@ -192,18 +192,18 @@ describe("platform event badge", () => {
 
     const router = createRouter({ history: createMemoryHistory(), routes });
     const wrapper = mount(SidebarNav, { global: { plugins: [router] } });
-    const item = () => wrapper.findAll(".nav-item").find((b) => b.text().includes("平台健康"))!;
-    expect(item().find(".nav-count").text()).toBe("2");
+    const healthBtn = () => wrapper.find("[data-test=sidebar-health-entry]");
+    expect(healthBtn().find(".nav-count").text()).toBe("2");
 
     open = 1;
     listeners.platform_event();
     await flushPromises();
-    expect(item().find(".nav-count").text()).toBe("1");
+    expect(healthBtn().find(".nav-count").text()).toBe("1");
 
     open = 0;
     listeners.platform_event();
     await flushPromises();
-    expect(item().find(".nav-count").exists()).toBe(false);
+    expect(healthBtn().find(".nav-count").exists()).toBe(false);
     store.stop();
   });
 });

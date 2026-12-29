@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { api, encodeKey } from "../api/client";
+import { ExternalLink } from "lucide-vue-next";
+import { api, encodeKey, isReadonlyMode } from "../api/client";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import { percentText, SHARE_LABELS, type Shares } from "../utils/availability";
+import { launchExternalClient } from "../utils/launcher";
 import ConflictList from "../components/targets/ConflictList.vue";
 import { decisionsOf, questionOf, type ImportItem } from "../utils/identity";
 import NmButton from "../components/ui/NmButton.vue";
@@ -16,7 +18,10 @@ interface Incident { incident_key: string; target_key: string; name: string; add
 interface ReportData { generated_at: string; days: number; total_targets: number; overall_availability: number | null; overall?: Shares; total_incidents: number; incidents: Incident[] }
 
 const store = useMonitorStore();
+const readonly = isReadonlyMode();
 const days = ref("7");
+/** Local-only opt-in: HTML ops report omits review conclusions by default unless explicitly requested. */
+const includeResolution = ref(false);
 const report = ref<ReportData | null>(null);
 const loading = ref(false);
 const reviewing = ref<Incident | null>(null);
@@ -54,6 +59,17 @@ function openReview(i: Incident): void {
   reviewing.value = i;
   conclusion.value = i.resolution;
 }
+
+async function launchIncidentDevice(i: Incident): Promise<void> {
+  if (readonly) return;
+  const matched = store.targets.find((t) => t.key === i.target_key);
+  await launchExternalClient({
+    asset_id: matched?.asset_id || undefined,
+    target_key: i.target_key,
+    offline: !i.recovered_at,
+    deviceName: i.name,
+  });
+}
 const reviewOpen = computed({ get: () => reviewing.value !== null, set: (v: boolean) => { if (!v) reviewing.value = null; } });
 async function saveReview(): Promise<void> {
   if (!reviewing.value) return;
@@ -70,13 +86,28 @@ async function saveReview(): Promise<void> {
   }
 }
 
-const downloads = computed(() => [
-  { title: "运维月报（HTML，可打印）", room: "report", desc: `近 ${days.value} 天可用率、故障明细与复盘结论。`, href: api.url("/data/ops-report.html", { days: days.value }) },
-  { title: "检测历史 CSV", room: "history", desc: "全部目标的历史检测记录（UTF-8 BOM，Excel 可直接打开）。", href: api.url("/data/export-history.csv") },
-  { title: "可用率 CSV", room: "report", desc: `近 ${days.value} 天各设备的可用率、覆盖率、未知与维护占比。`, href: api.url("/data/export-availability.csv", { days: days.value }) },
-  { title: "今日网页巡检 CSV", room: "", desc: "今天的网页巡检结果与失败原因。", href: api.url("/data/export-today-inspection.csv") },
-  { title: "资产台账 CSV", room: "", desc: "设备名称、地址、位置、负责人、资产编号与维保日期。", href: api.url("/data/export-assets.csv") },
-]);
+const downloads = computed(() => {
+  const htmlQuery: Record<string, string> = { days: days.value };
+  if (!readonly && includeResolution.value) {
+    htmlQuery.include_resolution = "true";
+  }
+  return [
+    {
+      key: "ops-report",
+      title: "运维月报（HTML，可打印）",
+      room: "report",
+      desc:
+        !readonly && includeResolution.value
+          ? `近 ${days.value} 天可用率、故障明细与复盘结论。`
+          : `近 ${days.value} 天可用率与故障明细（默认不含复盘结论）。`,
+      href: api.url("/data/ops-report.html", htmlQuery),
+    },
+    { key: "history", title: "检测历史 CSV", room: "history", desc: "全部目标的历史检测记录（UTF-8 BOM，Excel 可直接打开）。", href: api.url("/data/export-history.csv") },
+    { key: "availability", title: "可用率 CSV", room: "report", desc: `近 ${days.value} 天各设备的可用率、覆盖率、未知与维护占比。`, href: api.url("/data/export-availability.csv", { days: days.value }) },
+    { key: "inspection", title: "今日网页巡检 CSV", room: "", desc: "今天的网页巡检结果与失败原因。", href: api.url("/data/export-today-inspection.csv") },
+    { key: "assets", title: "资产台账 CSV", room: "", desc: "设备名称、地址、位置、负责人、资产编号与维保日期。", href: api.url("/data/export-assets.csv") },
+  ];
+});
 
 /** The browser says nothing of a download that is refused, so ask first. */
 async function download(event: MouseEvent, room: string): Promise<void> {
@@ -176,7 +207,13 @@ async function restore(): Promise<void> {
             <td class="reason">{{ i.error_msg }}</td>
             <td class="review">
               <span v-if="i.resolution" class="resolution">{{ i.resolution }}</span>
-              <NmButton size="sm" variant="quiet" @click="openReview(i)">{{ i.resolution ? "修改" : "填写复盘" }}</NmButton>
+              <div class="review-actions">
+                <NmButton size="sm" variant="quiet" @click="openReview(i)">{{ i.resolution ? "修改" : "填写复盘" }}</NmButton>
+                <NmButton v-if="!readonly" size="sm" variant="quiet" data-test="report-incident-launch" @click="launchIncidentDevice(i)">
+                  <ExternalLink :size="13" aria-hidden="true" />
+                  <span>外部登录</span>
+                </NmButton>
+              </div>
             </td>
           </tr>
         </tbody>
@@ -185,8 +222,14 @@ async function restore(): Promise<void> {
 
     <div class="cols">
       <NmSettingsGroup title="报告与导出">
-        <NmSettingsRow v-for="d in downloads" :key="d.title" :title="d.title" :description="d.desc">
-          <a class="link-btn" :href="d.href" download @click="download($event, d.room)">下载</a>
+        <NmSettingsRow v-for="d in downloads" :key="d.key" :title="d.title" :description="d.desc">
+          <div class="export-row-actions">
+            <label v-if="!readonly && d.key === 'ops-report'" class="report-opt">
+              <input v-model="includeResolution" type="checkbox" data-test="include-resolution-checkbox" />
+              <span>含复盘结论</span>
+            </label>
+            <a class="link-btn" :href="d.href" download @click="download($event, d.room)">下载</a>
+          </div>
         </NmSettingsRow>
       </NmSettingsGroup>
       <NmSettingsGroup title="配置包备份与恢复" footer="配置包包含监控目标、系统设置与拓扑布局。脱敏导出会清空机器人密钥、SNMP 团体名与访问密码，适合发给他人排查问题。">
@@ -231,9 +274,12 @@ async function restore(): Promise<void> {
 .device > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .reason { max-width: 260px; color: var(--ink-secondary); }
 .review { max-width: 280px; }
+.review-actions { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .resolution { display: block; font-size: 12.5px; margin-bottom: 4px; white-space: pre-wrap; }
 .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
 @media (max-width: 1200px) { .cols { grid-template-columns: 1fr; } }
 .review-input { width: 100%; height: auto; padding: 8px 10px; resize: vertical; margin-top: 8px; }
+.export-row-actions { display: inline-flex; align-items: center; gap: 12px; }
+.report-opt { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--ink-secondary); cursor: pointer; white-space: nowrap; }
 .warn-list { margin: 8px 0 0; padding-left: 18px; color: var(--warn-ink, #8A4B00); font-size: 13px; }
 </style>

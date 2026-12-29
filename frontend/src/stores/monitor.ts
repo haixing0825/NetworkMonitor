@@ -20,6 +20,9 @@ interface MonitorState {
   superseded: boolean;
   /** Open platform events (local mode only), from /platform-health. */
   openPlatformEventCount: number;
+  /** P1-1: count/names of targets with inline credentials in URLs (never contains addresses or passwords). */
+  credentialUrlWarningCount: number;
+  credentialUrlWarningNames: string[];
   /** Monotonic tick bumped when backend emits SNMP inspection run/delivery SSE events. */
   snmpInspectionTick: number;
   lastSnmpInspectionEvent: SnmpInspectionSseEvent | null;
@@ -45,6 +48,8 @@ export const useMonitorStore = defineStore("monitor", {
     daemonExited: false,
     superseded: false,
     openPlatformEventCount: 0,
+    credentialUrlWarningCount: 0,
+    credentialUrlWarningNames: [],
     snmpInspectionTick: 0,
     lastSnmpInspectionEvent: null,
     lastUpdatedAt: null,
@@ -54,6 +59,7 @@ export const useMonitorStore = defineStore("monitor", {
   getters: {
     settings: (s): Record<string, unknown> => s.snapshot?.settings ?? {},
     activeAlertCount: (s): number => Object.keys(s.snapshot?.active_alerts ?? {}).length,
+    healthWarningCount: (s): number => s.openPlatformEventCount + s.credentialUrlWarningCount,
     downCount(): number {
       return this.targets.filter((t) => t.status === "down").length;
     },
@@ -111,6 +117,8 @@ export const useMonitorStore = defineStore("monitor", {
     /** Authoritative count: refetched, never incremented (open/close of one rule_key must not double count). */
     applyPlatformHealth(health: PlatformHealth): void {
       this.openPlatformEventCount = health.platform_events?.open?.length ?? 0;
+      this.credentialUrlWarningCount = health.credential_url_warnings?.count ?? 0;
+      this.credentialUrlWarningNames = health.credential_url_warnings?.names ?? [];
     },
 
     async refreshPlatformEventCount(): Promise<void> {

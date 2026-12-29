@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { RouterView, useRoute, useRouter } from "vue-router";
 import SidebarNav from "./components/layout/SidebarNav.vue";
 import SentinelTopbar from "./components/layout/SentinelTopbar.vue";
 import StateBanner from "./components/layout/StateBanner.vue";
+import QuickSearchModal from "./components/layout/QuickSearchModal.vue";
 import NmToast from "./components/ui/NmToast.vue";
 import { useMonitorStore } from "./stores/monitor";
 import { isReadonlyMode } from "./api/client";
@@ -11,6 +12,8 @@ import { isReadonlyMode } from "./api/client";
 const store = useMonitorStore();
 const route = useRoute();
 const router = useRouter();
+const readonly = isReadonlyMode();
+const quickSearchOpen = ref(false);
 const immersive = computed(() => Boolean(route.meta.immersive));
 
 // F11 enters the NOC wall, Esc leaves it (spec §7.7).
@@ -41,11 +44,12 @@ onBeforeUnmount(() => {
   <div v-else class="app-root">
     <SidebarNav />
     <div class="main-stage">
-      <SentinelTopbar />
+      <SentinelTopbar @open-quick-search="quickSearchOpen = true" />
       <StateBanner />
       <RouterView />
     </div>
   </div>
+  <QuickSearchModal v-if="!readonly" v-model:open="quickSearchOpen" />
   <NmToast />
 </template>
 

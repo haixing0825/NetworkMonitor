@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { routerKey } from "vue-router";
 import * as echarts from "echarts/core";
 import { GraphChart } from "echarts/charts";
 import { TooltipComponent } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
+import { ExternalLink, KeyRound } from "lucide-vue-next";
 import { api, isReadonlyMode } from "../api/client";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
+import { launchExternalClient } from "../utils/launcher";
+import { targetDisplayName, uiStatus } from "../utils/status";
 import { buildGraphSeries, targetKeyOf, topologyTooltip, type TooltipParams, type TopoGraph, type TopoNode } from "../utils/topology";
 import LldpDiscoverySheet from "../components/topology/LldpDiscoverySheet.vue";
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
@@ -17,6 +21,7 @@ import NmDialog from "../components/ui/NmDialog.vue";
 echarts.use([GraphChart, TooltipComponent, CanvasRenderer]);
 
 const store = useMonitorStore();
+const router = inject(routerKey, null);
 const readonly = isReadonlyMode();
 const el = ref<HTMLDivElement | null>(null);
 const graph = ref<TopoGraph | null>(null);
@@ -24,6 +29,7 @@ const lldpOpen = ref(false);
 const resetOpen = ref(false);
 const detailOpen = ref(false);
 const detailTarget = ref<TargetRow | null>(null);
+const selectedTarget = ref<TargetRow | null>(null);
 let chart: echarts.ECharts | null = null;
 let observer: ResizeObserver | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -108,10 +114,28 @@ async function resetLayout(): Promise<void> {
 
 function openNode(node: TopoNode): void {
   const key = targetKeyOf(node);
-  const row = store.targets.find((t) => t.key === key);
+  const fallbackKey = `${node.name}|${node.address}|${node.check_type}`;
+  const row =
+    store.targets.find((t) => t.key === key || (Boolean(t.check_id) && t.check_id === key)) ??
+    store.targets.find((t) => t.key === fallbackKey);
   if (!row) return;
+  selectedTarget.value = row;
   detailTarget.value = row;
   detailOpen.value = true;
+}
+
+async function launchSelectedNode(row: TargetRow): Promise<void> {
+  const s = uiStatus(row);
+  await launchExternalClient({
+    asset_id: row.asset_id || undefined,
+    target_key: row.key,
+    offline: s === "down" || s === "unknown" || s === "suppressed",
+    deviceName: targetDisplayName(row),
+  });
+}
+
+function openNodeCredentials(row: TargetRow): void {
+  void router?.push({ path: "/targets", query: { credential: row.asset_id || row.key } });
 }
 
 onMounted(() => {
@@ -162,6 +186,23 @@ onBeforeUnmount(() => {
       <span><i class="lg-ring" />等待结果 <b class="num">{{ counts.unknown }}</b></span>
       <span class="muted-text">{{ linked }} 条上下游连线</span>
     </div>
+    <div v-if="!readonly && selectedTarget" class="topo-quick-bar" data-test="topo-node-launch-bar">
+      <div class="tqb-info">
+        <strong>{{ targetDisplayName(selectedTarget) }}</strong>
+        <span class="num muted-text">{{ selectedTarget.address }}</span>
+      </div>
+      <div class="tqb-actions">
+        <NmButton size="sm" variant="primary" data-test="topo-launch-btn" @click="launchSelectedNode(selectedTarget)">
+          <ExternalLink :size="13" aria-hidden="true" />
+          <span>一键外部登录</span>
+        </NmButton>
+        <NmButton size="sm" @click="openNodeCredentials(selectedTarget)">
+          <KeyRound :size="13" aria-hidden="true" />
+          <span>双密码凭据</span>
+        </NmButton>
+        <NmButton size="sm" variant="quiet" @click="detailTarget = selectedTarget; detailOpen = true">查看详情</NmButton>
+      </div>
+    </div>
     <div class="table-card canvas-card" :class="{ 'stale-dim': store.isStaleView }">
       <div ref="el" class="topo-canvas" role="img" aria-label="网络拓扑图" />
       <div v-if="graph && !graph.nodes.length" class="empty-box overlay"><h3>还没有监控目标</h3><p>添加目标并设置“上游设备”后，这里会自动生成分层拓扑。</p></div>
@@ -190,4 +231,11 @@ onBeforeUnmount(() => {
 .topo-canvas { position: absolute; inset: 0; }
 .overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
 .hint { position: absolute; left: 16px; bottom: 12px; }
+.topo-quick-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 9px 14px; margin-bottom: 10px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--line-strong);
+}
+.tqb-info { display: inline-flex; align-items: center; gap: 8px; min-width: 0; font-size: 13.5px; }
+.tqb-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 </style>

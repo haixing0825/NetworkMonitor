@@ -65,12 +65,12 @@ afterEach(() => {
 });
 
 describe("SNMP inspection navigation and route guards", () => {
-  it("shows 自动巡检 in local mode and hides/redirects it in LAN readonly mode", async () => {
+  it("shows SNMP 巡检 in local mode and hides/redirects it in LAN readonly mode", async () => {
     const localRouter = installGuards(createRouter({ history: createMemoryHistory(), routes }));
     await localRouter.push("/targets");
     await localRouter.isReady();
     const localNav = mount(SidebarNav, { global: { plugins: [localRouter] } });
-    expect(localNav.text()).toContain("自动巡检");
+    expect(localNav.text()).toContain("SNMP 巡检");
     await localRouter.push("/inspections");
     expect(localRouter.currentRoute.value.path).toBe("/inspections");
     localNav.unmount();
@@ -80,7 +80,7 @@ describe("SNMP inspection navigation and route guards", () => {
     await roRouter.push("/noc");
     await roRouter.isReady();
     const roNav = mount(SidebarNav, { global: { plugins: [roRouter] } });
-    expect(roNav.text()).not.toContain("自动巡检");
+    expect(roNav.text()).not.toContain("SNMP 巡检");
     await roRouter.push("/inspections");
     expect(roRouter.currentRoute.value.path).toBe("/noc");
     roNav.unmount();

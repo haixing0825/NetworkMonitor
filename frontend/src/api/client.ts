@@ -34,10 +34,61 @@ export function buildRequestHeaders(method: string, hasJsonBody = false): Record
   return headers;
 }
 
+export interface ParsedApiError {
+  code: string;
+  message: string;
+}
+
+/** Extracts stable `code` and readable `message` from `{code, detail: {code, message}}` or legacy shapes. */
+export function extractApiErrorInfo(
+  status: number,
+  body: unknown,
+  fallbackByStatus?: (code: number) => string | undefined,
+): ParsedApiError {
+  let code = "";
+  let message = "";
+
+  if (body && typeof body === "object") {
+    const rec = body as Record<string, unknown>;
+    const detail = rec.detail;
+    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+      const d = detail as Record<string, unknown>;
+      if (typeof d.code === "string" && d.code.trim()) code = d.code.trim();
+      if (typeof d.message === "string" && d.message.trim()) message = d.message.trim();
+    }
+    if (!code && typeof rec.code === "string" && rec.code.trim()) {
+      code = rec.code.trim();
+    }
+    if (!message && typeof rec.message === "string" && rec.message.trim()) {
+      message = rec.message.trim();
+    }
+    if (!message && typeof detail === "string" && detail.trim()) {
+      message = detail.trim();
+    }
+    if (!message && detail !== undefined && detail !== null && typeof detail === "object") {
+      message = JSON.stringify(detail);
+    }
+  }
+
+  if (!message) {
+    message = fallbackByStatus?.(status) ?? defaultStatusMessage(status);
+  }
+  return { code, message };
+}
+
+function defaultStatusMessage(status: number): string {
+  if (status === 401) return "会话已过期，请从托盘重新打开窗口";
+  if (status === 403) return "请求被安全策略拒绝";
+  if (status === 423) return "保险箱已锁定，请先解锁";
+  return `请求失败（HTTP ${status}）`;
+}
+
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public body?: unknown) {
+  public code: string;
+  constructor(public status: number, message: string, public body?: unknown, code?: string) {
     super(message);
     this.name = "ApiError";
+    this.code = code ?? extractApiErrorInfo(status, body).code;
   }
 }
 
@@ -62,18 +113,6 @@ export function withQuery(path: string, query?: Query): string {
   return qs ? `${path}${path.includes("?") ? "&" : "?"}${qs}` : path;
 }
 
-function errorMessage(status: number, body: unknown): string {
-  if (body && typeof body === "object" && "detail" in body) {
-    const detail = (body as { detail: unknown }).detail;
-    if (typeof detail === "string") return detail;
-    if (detail && typeof detail === "object" && "message" in detail) return String((detail as { message: unknown }).message);
-    return JSON.stringify(detail);
-  }
-  if (status === 401) return "会话已过期，请从托盘重新打开窗口";
-  if (status === 403) return "请求被安全策略拒绝";
-  return `请求失败（HTTP ${status}）`;
-}
-
 export interface RequestOptions {
   query?: Query;
   body?: unknown;
@@ -93,7 +132,10 @@ export async function request<T = unknown>(method: string, path: string, options
   });
   const type = response.headers.get("content-type") || "";
   const payload: unknown = type.includes("application/json") ? await response.json().catch(() => null) : await response.text();
-  if (!response.ok) throw new ApiError(response.status, errorMessage(response.status, payload), payload);
+  if (!response.ok) {
+    const info = extractApiErrorInfo(response.status, payload);
+    throw new ApiError(response.status, info.message, payload, info.code);
+  }
   return payload as T;
 }
 

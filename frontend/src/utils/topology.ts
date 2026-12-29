@@ -1,4 +1,6 @@
 export interface TopoNode {
+  /** Authoritative target key (or LAN check_id) returned by backend; preferred over legacy name|address|check_type. */
+  key?: string;
   name: string;
   address: string;
   check_type: string;
@@ -35,7 +37,8 @@ export function nodeStateLabel(state: string): string {
   return (NODE_STYLE[state] ?? NODE_STYLE.unknown).label;
 }
 
-export function targetKeyOf(node: Pick<TopoNode, "name" | "address" | "check_type">): string {
+export function targetKeyOf(node: Pick<TopoNode, "key" | "name" | "address" | "check_type">): string {
+  if (typeof node.key === "string" && node.key.trim()) return node.key.trim();
   return `${node.name}|${node.address}|${node.check_type}`;
 }
 
