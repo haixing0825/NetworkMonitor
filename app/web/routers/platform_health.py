@@ -65,6 +65,7 @@ def build_platform_health_router(runtime: Any) -> APIRouter:
             {"rule_key": e.rule_key, "title": e.title, "affected": list(e.affected), "open_notified": e.open_notified}
             for e in runtime.alert_engine.platform_events.open_events()
         ]
+        inspections = getattr(runtime, "snmp_inspections", None)
         return {
             "scheduler": runtime.monitor.health(),
             "last_success_at": runtime.database.last_success_time(datetime.now()),
@@ -74,7 +75,7 @@ def build_platform_health_router(runtime: Any) -> APIRouter:
             "notifications": runtime.notifier.failure_summary(),
             "collection": _collection(runtime, targets),
             "platform_events": {
-                "open": [*runtime.storage.open_events(), *open_events],
+                "open": [*runtime.storage.open_events(), *(inspections.open_events() if inspections is not None else ()), *open_events],
                 "recent": runtime.database.list_platform_events(closed_only=True, limit=RECENT_EVENT_LIMIT),
             },
         }

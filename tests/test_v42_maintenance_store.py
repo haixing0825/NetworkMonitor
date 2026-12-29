@@ -43,7 +43,7 @@ class StoreTests(unittest.TestCase):
         again = MonitorDatabase(self.path)
         for name in TABLES:
             self.assertEqual(self._sql(f"SELECT * FROM {name}"), [[]])
-        self.assertEqual((again.get_schema_version(), SCHEMA_VERSION), (4, 4))
+        self.assertEqual(again.get_schema_version(), SCHEMA_VERSION)
         self.assertEqual((again.load_app_state()["database_identity"], again.load_app_state()["probe"]), (identity, "kept"))
 
     def test_spans_are_updated_in_place(self) -> None:

@@ -484,7 +484,7 @@ class ReviewedGuardTests(_Guarded):
                 else:  # nothing in it can be read, its identity neither
                     without_schema += 1
                     self.assertIn("无法确认它的来源", str(choice.blocked))
-        self.assertLessEqual(without_schema, 1)
+        self.assertLessEqual(without_schema, 2)  # with schema v5 the list of tables lies in two places
 
     def _schema_is_readable(self) -> bool:
         """The list of tables does not fit into the first page; the rest of it is somewhere in the file."""

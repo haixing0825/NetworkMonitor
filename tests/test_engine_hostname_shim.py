@@ -72,5 +72,19 @@ class CredentialKeyStabilityTests(unittest.TestCase):
             self.assertTrue(ssh_credentials.encrypt_secret("pw", self.config_dir).startswith("enc:v1:"))
 
 
+class TestAgentTests(unittest.TestCase):
+    def test_the_v3_test_agent_starts_on_a_computer_with_a_chinese_name(self) -> None:
+        from tests._snmp_agent import text
+        from tests._snmp_v3_agent import MockSnmpV3Agent
+
+        def node() -> str:
+            return "运维电脑"
+
+        with (patch.object(platform, "node", node), patch.object(snmp_check, "_REAL_PLATFORM_NODE", node),
+              patch.object(snmp_check, "_NEEDS_ASCII_HOSTNAME_SHIM", True),
+              MockSnmpV3Agent("reader", "auth-secret", "priv-secret", {snmp_check.SYS_NAME_OID: text("SW")}) as agent):
+            self.assertGreater(agent.port, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

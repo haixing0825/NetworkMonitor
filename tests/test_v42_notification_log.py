@@ -10,7 +10,7 @@ from typing import Any
 from unittest import mock
 
 from app.core.alert import AlertEngine
-from app.integrations.notifiers import MultiChannelNotifier
+from app.integrations.notifiers import DeliveryOutcome, MultiChannelNotifier
 from app.utils.database import MonitorDatabase
 from tests.test_local_tools_and_data_api import ToolsDataHarness
 from tests.test_v42_platform_events import SETTINGS, _res, _target
@@ -31,7 +31,8 @@ class LogCase(unittest.TestCase):
         notifier = MultiChannelNotifier({"dingtalk_webhook": f"https://oapi.example.com/send?access_token={SECRET}"},
                                         logging.getLogger("test"), log=self.db)
         self.good, self.bad = mock.Mock(), mock.Mock()
-        self.good.send_markdown.return_value, self.bad.send_markdown.return_value = True, False
+        self.good.send_markdown_detailed.return_value = DeliveryOutcome("sent", False)
+        self.bad.send_markdown_detailed.return_value = DeliveryOutcome("failed", True, "发送失败")
         notifier._active_adapters = lambda: [("企业微信", self.good), ("钉钉", self.bad)]  # type: ignore[method-assign]
         return notifier
 
@@ -49,7 +50,7 @@ class NotificationLogTests(LogCase):
 
     def test_a_channel_that_works_again(self) -> None:
         self.notifier.send_markdown("x")
-        self.bad.send_markdown.return_value = True
+        self.bad.send_markdown_detailed.return_value = DeliveryOutcome("sent", False)
         self.notifier.send_markdown("x")
         channel = next(row for row in self.notifier.failure_summary()["channels"] if row["channel"] == "钉钉")
         self.assertFalse(channel["failing"])
@@ -73,7 +74,7 @@ class NotificationLogTests(LogCase):
             ("other", "hello"), ("other", "网哨通知")])
 
     def test_no_secret_is_stored(self) -> None:
-        self.bad.send_markdown.side_effect = RuntimeError(f"POST https://oapi.example.com/send?access_token={SECRET} failed")
+        self.bad.send_markdown_detailed.side_effect = RuntimeError(f"POST https://oapi.example.com/send?access_token={SECRET} failed")
         self.notifier.send_markdown("x")
         self.assertNotIn(SECRET.encode(), b"".join(p.read_bytes() for p in self.path.parent.iterdir()))
         self.assertIn("已隐藏", self.notifier.failure_summary()["last"]["error"])

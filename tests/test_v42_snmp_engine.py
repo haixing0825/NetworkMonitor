@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pysnmp.entity.engine import SnmpEngine
 from pysnmp.smi import compiler, error, view
+from pysnmp.smi.builder import MibBuilder
 from pysnmp.smi.rfc1902 import ObjectIdentity
 
 from app.core import snmp_check
@@ -24,10 +24,12 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(tuple(found.getOid()), (1, 3, 6, 1, 2, 1, 1, 3, 0))
 
     def test_the_rest_is_as_before(self) -> None:
-        def folders(engine: SnmpEngine) -> list[str]:
-            return [source.fullPath() for source in engine.getMibBuilder().getMibSources()]
+        def folders(builder: MibBuilder) -> list[str]:
+            return [source.fullPath() for source in builder.getMibSources()]
         engine = snmp_check.new_engine()
-        self.assertEqual(folders(engine), folders(SnmpEngine()))  # above all not the current folder: these files are run
+        # Compare directly with the default search path. Building another raw engine
+        # loads the hostname-dependent MIB, which fails on non-ASCII computer names.
+        self.assertEqual(folders(engine.getMibBuilder()), folders(MibBuilder()))
         with self.assertRaises(error.MibNotFoundError):
             engine.getMibBuilder().loadModules("NO-SUCH-MIB")
 

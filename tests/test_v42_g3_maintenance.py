@@ -17,7 +17,7 @@ from unittest import mock
 import app.core.monitor as monitor_module
 from app.core.assembly import MonitorCore, build_monitor_core
 from app.core.maintenance import to_utc_text
-from app.integrations.notifiers import MultiChannelNotifier
+from app.integrations.notifiers import DeliveryOutcome, MultiChannelNotifier
 from app.utils.config import ConfigManager
 from app.utils.database import MonitorDatabase
 from tests.test_v42_platform_events import _res, _target
@@ -50,7 +50,7 @@ class NightTests(unittest.TestCase):
             **self.config.load_settings(), "failure_threshold": 3, "cooldown_minutes": 30,
             "maintenance_windows": [window("a", "23:30", "01:00"), window("b", "00:30", "02:00", scope="group", ref="机房")]})
         self.now, self.state = EVENING, "ok"
-        self.channel = mock.Mock(**{"send_markdown.return_value": True})
+        self.channel = mock.Mock(**{"send_markdown_detailed.return_value": DeliveryOutcome("sent", False)})
         night = self
 
         class VirtualTime(datetime):

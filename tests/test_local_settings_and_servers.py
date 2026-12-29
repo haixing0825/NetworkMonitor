@@ -221,7 +221,8 @@ class DualWebServerManagerTests(unittest.TestCase):
         import httpx
 
         try:
-            return httpx.get(url, timeout=3).status_code
+            # These loopback probes need the server's own response, even on a PC with a proxy.
+            return httpx.get(url, timeout=3, trust_env=False).status_code
         except httpx.HTTPError:
             return -1
 
@@ -234,9 +235,10 @@ class DualWebServerManagerTests(unittest.TestCase):
         self.assertTrue(self.mgr.apply_lan_settings({"web_dashboard_enabled": True, "web_dashboard_host": "127.0.0.1",
                                                      "web_dashboard_port": port, "web_dashboard_password": ""})[0])
         url = f"http://127.0.0.1:{port}/api/targets"
-        self.assertEqual(httpx.get(url, headers={"Host": f"evil.example:{port}"}, timeout=3).status_code, 403)
-        for host in (f"127.0.0.1:{port}", f"localhost:{port}", "localhost"):
-            self.assertEqual(httpx.get(url, headers={"Host": host}, timeout=3).status_code, 200, host)
+        with httpx.Client(trust_env=False, timeout=3) as client:
+            self.assertEqual(client.get(url, headers={"Host": f"evil.example:{port}"}).status_code, 403)
+            for host in (f"127.0.0.1:{port}", f"localhost:{port}", "localhost"):
+                self.assertEqual(client.get(url, headers={"Host": host}).status_code, 200, host)
 
     def test_local_server_binds_an_ephemeral_loopback_port_with_matching_auth(self) -> None:
         port = self.mgr.start_local()

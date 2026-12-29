@@ -8,6 +8,7 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
+from app.integrations.delivery import DeliveryOutcome
 from tests._local_session import login
 from tests.test_v42_stale_results import finish
 
@@ -200,7 +201,7 @@ class PlatformHealthApiTests(unittest.TestCase):
     def test_notifier_failure_is_recorded(self) -> None:
         self._login()
         adapter = mock.Mock()
-        adapter.send_markdown.return_value = False
+        adapter.send_markdown_detailed.return_value = DeliveryOutcome("failed", True, "发送失败")
         with mock.patch.object(self.notifier, "_active_adapters", return_value=[("企业微信", adapter)]):
             self.assertFalse(self.notifier.send_markdown("x"))
         self.assertEqual(self.notifier.failure_summary()["count_24h"], 1)
@@ -210,7 +211,7 @@ class PlatformHealthApiTests(unittest.TestCase):
 
     def test_notifier_exception_error_has_no_url(self) -> None:
         adapter = mock.Mock()
-        adapter.send_markdown.side_effect = RuntimeError("POST https://oapi.example.com/send?access_token=SECRET failed")
+        adapter.send_markdown_detailed.side_effect = RuntimeError("POST https://oapi.example.com/send?access_token=SECRET failed")
         with mock.patch.object(self.notifier, "_active_adapters", return_value=[("钉钉", adapter)]):
             self.notifier.send_markdown("x")
         stored = json.dumps(self.notifier.failure_summary()["last"], ensure_ascii=False)
@@ -290,9 +291,9 @@ class PlatformHealthApiTests(unittest.TestCase):
 
     def test_raised_error_with_configured_secret_is_redacted(self) -> None:
         adapter = mock.Mock()
-        adapter.send_markdown.side_effect = RuntimeError("bad token SECRET")
+        adapter.send_markdown_detailed.side_effect = RuntimeError("bad token SECRET")
         self.notifier.update_settings({"dingtalk_secret": "SECRETVALUE", "wechat_webhook": "https://h/x?key=abc"})
-        adapter.send_markdown.side_effect = RuntimeError("signing SECRETVALUE failed")
+        adapter.send_markdown_detailed.side_effect = RuntimeError("signing SECRETVALUE failed")
         with mock.patch.object(self.notifier, "_active_adapters", return_value=[("钉钉", adapter)]):
             self.notifier.send_markdown("x")
         self.assertNotIn("SECRETVALUE", self.notifier.failure_summary()["last"]["error"])
