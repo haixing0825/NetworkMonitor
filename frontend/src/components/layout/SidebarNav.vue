@@ -3,16 +3,23 @@ import { computed } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { Bell, ClipboardCheck, FileBarChart, LayoutDashboard, MonitorPlay, Network, Server, Settings } from "lucide-vue-next";
 import { isReadonlyMode } from "../../api/client";
+import { useLedgerAssets } from "../../composables/ledger";
 import { useMonitorStore } from "../../stores/monitor";
 import { uiStatus } from "../../utils/status";
 
 const store = useMonitorStore();
+const ledger = useLedgerAssets();
 const route = useRoute();
 const router = useRouter();
 const readonly = isReadonlyMode();
 const downCount = computed(() => store.targets.filter((t) => uiStatus(t) === "down").length);
 const alertBadge = computed(() => store.activeAlertCount || downCount.value || null);
 const healthWarningCount = computed(() => store.healthWarningCount);
+const assetBadge = computed(() => {
+  if (readonly) return store.targets.length || null;
+  if (ledger.total.value > 0) return ledger.total.value;
+  return store.targets.length || null;
+});
 
 /**
  * Q10=A: 7 primary items in local workbench:
@@ -29,7 +36,7 @@ const items = computed(() =>
       ]
     : [
         { to: "/overview", label: "概览", icon: LayoutDashboard, badge: downCount.value || null, danger: true },
-        { to: "/targets", label: "设备资产", icon: Server, badge: store.targets.length || null, danger: false },
+        { to: "/targets", label: "设备资产", icon: Server, badge: assetBadge.value, danger: false },
         { to: "/topology", label: "监控拓扑", icon: Network, badge: null, danger: false },
         { to: "/alerts", label: "告警中心", icon: Bell, badge: alertBadge.value, danger: true },
         { to: "/data", label: "运维报告", icon: FileBarChart, badge: null, danger: false },

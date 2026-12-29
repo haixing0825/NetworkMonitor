@@ -5,8 +5,9 @@ import * as echarts from "echarts/core";
 import { GraphChart } from "echarts/charts";
 import { TooltipComponent } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
-import { ExternalLink, KeyRound } from "lucide-vue-next";
+import { ExternalLink, KeyRound, X } from "lucide-vue-next";
 import { api, isReadonlyMode } from "../api/client";
+import { useLedgerAssets } from "../composables/ledger";
 import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
@@ -21,6 +22,7 @@ import NmDialog from "../components/ui/NmDialog.vue";
 echarts.use([GraphChart, TooltipComponent, CanvasRenderer]);
 
 const store = useMonitorStore();
+const ledger = useLedgerAssets();
 const router = inject(routerKey, null);
 const readonly = isReadonlyMode();
 const el = ref<HTMLDivElement | null>(null);
@@ -112,23 +114,34 @@ async function resetLayout(): Promise<void> {
   }
 }
 
-function openNode(node: TopoNode): void {
+function findTargetForNode(node: TopoNode): TargetRow | null {
   const key = targetKeyOf(node);
   const fallbackKey = `${node.name}|${node.address}|${node.check_type}`;
-  const row =
+  return (
     store.targets.find((t) => t.key === key || (Boolean(t.check_id) && t.check_id === key)) ??
-    store.targets.find((t) => t.key === fallbackKey);
+    store.targets.find((t) => t.key === fallbackKey) ??
+    store.targets.find((t) => t.name === node.name && t.address === node.address) ??
+    null
+  );
+}
+
+function selectNode(node: TopoNode, openSheet = false): void {
+  const row = findTargetForNode(node);
   if (!row) return;
   selectedTarget.value = row;
-  detailTarget.value = row;
-  detailOpen.value = true;
+  if (openSheet && !readonly) {
+    detailTarget.value = row;
+    detailOpen.value = true;
+  }
 }
 
 async function launchSelectedNode(row: TargetRow): Promise<void> {
   const s = uiStatus(row);
   await launchExternalClient({
     asset_id: row.asset_id || undefined,
+    check_id: row.check_id || undefined,
     target_key: row.key,
+    address: row.address,
     offline: s === "down" || s === "unknown" || s === "suppressed",
     deviceName: targetDisplayName(row),
   });
@@ -146,7 +159,11 @@ onMounted(() => {
       chart.getZr().on("mouseup", () => scheduleSave());
       chart.on("click", { dataType: "node" }, (p) => {
         const node = graph.value?.nodes.find((n) => n.name === (p as { name: string }).name);
-        if (node) openNode(node);
+        if (node) selectNode(node, false);
+      });
+      chart.on("dblclick", { dataType: "node" }, (p) => {
+        const node = graph.value?.nodes.find((n) => n.name === (p as { name: string }).name);
+        if (node) selectNode(node, true);
       });
       observer = new ResizeObserver(() => chart?.resize());
       observer.observe(el.value);
@@ -154,6 +171,7 @@ onMounted(() => {
       chart = null;
     }
   }
+  if (!readonly) void ledger.loadAll();
   void load();
 });
 // Re-colour on every snapshot refresh (state changes arrive via SSE / polling).
@@ -171,7 +189,7 @@ onBeforeUnmount(() => {
     <div class="page-header">
       <div>
         <h1 class="page-title">网络拓扑</h1>
-        <p class="page-subtitle">按“上游设备”依赖分层展示，连线随状态染色；{{ readonly ? "点击节点查看状态。" : "拖动节点即自动保存布局，点击节点打开详情。" }}</p>
+        <p class="page-subtitle">按“上游设备”依赖分层展示，连线随状态染色；{{ readonly ? "点击节点查看状态。" : "拖动节点即自动保存布局，点击节点显示快捷外部登录条（双击或点「查看详情」打开详情）。" }}</p>
       </div>
       <div v-if="!readonly" class="page-actions">
         <NmButton @click="resetOpen = true">恢复自动布局</NmButton>
@@ -201,6 +219,9 @@ onBeforeUnmount(() => {
           <span>双密码凭据</span>
         </NmButton>
         <NmButton size="sm" variant="quiet" @click="detailTarget = selectedTarget; detailOpen = true">查看详情</NmButton>
+        <button type="button" class="tqb-close" aria-label="收起节点快捷条" @click="selectedTarget = null">
+          <X :size="14" aria-hidden="true" />
+        </button>
       </div>
     </div>
     <div class="table-card canvas-card" :class="{ 'stale-dim': store.isStaleView }">
@@ -238,4 +259,9 @@ onBeforeUnmount(() => {
 }
 .tqb-info { display: inline-flex; align-items: center; gap: 8px; min-width: 0; font-size: 13.5px; }
 .tqb-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tqb-close {
+  width: 24px; height: 24px; border-radius: 6px; border: none; background: transparent;
+  color: var(--ink-secondary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+}
+.tqb-close:hover { background: var(--surface-2); color: var(--ink); }
 </style>

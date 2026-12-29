@@ -65,7 +65,9 @@ async function launchIncidentDevice(i: Incident): Promise<void> {
   const matched = store.targets.find((t) => t.key === i.target_key);
   await launchExternalClient({
     asset_id: matched?.asset_id || undefined,
+    check_id: matched?.check_id || undefined,
     target_key: i.target_key,
+    address: i.address || matched?.address,
     offline: !i.recovered_at,
     deviceName: i.name,
   });
@@ -197,12 +199,12 @@ async function restore(): Promise<void> {
       <div v-if="loading && !report" class="empty-box"><p>正在统计…</p></div>
       <div v-else-if="report && !report.incidents.length" class="empty-box"><h3>近 {{ days }} 天没有故障</h3><p>所有监控目标运行平稳。</p></div>
       <table v-else-if="report" class="nm-table" data-testid="incident-table">
-        <thead><tr><th>设备</th><th>开始</th><th>恢复</th><th>时长</th><th>原因</th><th>复盘结论</th></tr></thead>
+        <thead><tr><th>设备</th><th style="width: 158px">开始</th><th style="width: 158px">恢复</th><th style="width: 92px">时长</th><th>原因</th><th>复盘结论</th></tr></thead>
         <tbody>
           <tr v-for="i in report.incidents" :key="i.incident_key">
             <td class="device"><span :title="i.name">{{ i.name }}</span><div class="num muted-text" :title="i.address">{{ i.address }} · {{ i.check_type }}</div></td>
-            <td class="num">{{ fmt(i.started_at) }}</td>
-            <td class="num">{{ fmt(i.recovered_at) }}</td>
+            <td class="num col-dt">{{ fmt(i.started_at) }}</td>
+            <td class="num col-dt">{{ fmt(i.recovered_at) }}</td>
             <td :class="{ bad: i.duration_minutes == null }">{{ duration(i) }}</td>
             <td class="reason">{{ i.error_msg }}</td>
             <td class="review">
@@ -282,4 +284,5 @@ async function restore(): Promise<void> {
 .export-row-actions { display: inline-flex; align-items: center; gap: 12px; }
 .report-opt { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--ink-secondary); cursor: pointer; white-space: nowrap; }
 .warn-list { margin: 8px 0 0; padding-left: 18px; color: var(--warn-ink, #8A4B00); font-size: 13px; }
+.col-dt { white-space: nowrap; }
 </style>

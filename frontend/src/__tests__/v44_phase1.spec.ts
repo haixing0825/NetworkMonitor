@@ -6,6 +6,8 @@ import { ApiError, extractApiErrorInfo } from "../api/client";
 import { localV44Api, sanitizeLedgerAssetPayload } from "../api/localV44";
 import { resetHostSession } from "../api/sessionHost";
 import { resetCapabilitiesState, setCapabilitiesForTest } from "../composables/capabilities";
+import { resetLedgerState } from "../composables/ledger";
+import { toastState } from "../composables/toast";
 import { resetVaultUiState } from "../composables/vault";
 import QuickSearchModal from "../components/layout/QuickSearchModal.vue";
 import SidebarNav from "../components/layout/SidebarNav.vue";
@@ -21,11 +23,13 @@ import {
   filterIndexedAssets,
   mergeTargetsAndLedger,
 } from "../utils/assetIndex";
+import { launchExternalClient } from "../utils/launcher";
 import { targetDisplayName } from "../utils/status";
 import { targetKeyOf } from "../utils/topology";
 import AlertsView from "../views/AlertsView.vue";
 import DataReportsView from "../views/DataReportsView.vue";
 import HealthView from "../views/HealthView.vue";
+import NocWallView from "../views/NocWallView.vue";
 import OverviewView from "../views/OverviewView.vue";
 import TargetsView from "../views/TargetsView.vue";
 
@@ -81,7 +85,10 @@ beforeEach(() => {
   localStorage.clear();
   resetHostSession();
   resetCapabilitiesState();
+  resetLedgerState();
   resetVaultUiState();
+  toastState.message = "";
+  toastState.visible = false;
 });
 
 afterEach(() => {
@@ -640,10 +647,24 @@ describe("V4.4 Phase 1 — Capabilities honest degradation, offline login, Ctrl+
   });
 
   it("still allows one-click external launch on offline devices and calls /api/local/launcher/open", async () => {
-    const launched: unknown[] = [];
+    const launched: Record<string, unknown>[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.includes("/api/local/capabilities")) return jsonRes(fullCapabilities());
+      if (url.includes("/api/local/ledger/assets")) {
+        return jsonRes({
+          total: 1,
+          items: [
+            {
+              asset_id: "asset-fw",
+              revision: 1,
+              name: "离线防火墙",
+              mgmt_ip: "10.0.0.1",
+              endpoints: [{ endpoint_id: "ep-fw-web", kind: "web", scheme: "https", host: "10.0.0.1", port: 443, is_primary: 1 }],
+            },
+          ],
+        });
+      }
       if (url.includes("/api/local/launcher/open")) {
         launched.push(JSON.parse(String(init?.body ?? "{}")));
         return jsonRes({ mode: "external", message: "已唤起外部浏览器" });
@@ -659,14 +680,35 @@ describe("V4.4 Phase 1 — Capabilities honest degradation, offline login, Ctrl+
     await wrapper.find("[data-test='quick-login-fw|10.0.0.1|http']").trigger("click");
     await flushPromises();
     expect(launched).toHaveLength(1);
-    expect(launched[0]).toMatchObject({ asset_id: "asset-fw", target_key: "fw|10.0.0.1|http" });
+    expect(launched[0]).toEqual({ endpoint_id: "ep-fw-web", asset_id: "asset-fw" });
     wrapper.unmount();
   });
 
   it("opens Ctrl+K quick search in local mode, filters devices, and launches on Enter", async () => {
-    const launched: unknown[] = [];
+    const launched: Record<string, unknown>[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url.includes("/api/local/ledger/assets")) {
+        return jsonRes({
+          total: 2,
+          items: [
+            {
+              asset_id: "a-sw1",
+              revision: 1,
+              name: "核心交换机",
+              mgmt_ip: "10.0.0.2",
+              endpoints: [{ endpoint_id: "ep-sw1", kind: "ssh", scheme: "ssh", host: "10.0.0.2", port: 22, is_primary: 1 }],
+            },
+            {
+              asset_id: "a-fw1",
+              revision: 1,
+              name: "出口防火墙",
+              mgmt_ip: "10.0.0.1",
+              endpoints: [{ endpoint_id: "ep-fw1", kind: "web", scheme: "https", host: "10.0.0.1", port: 8443, is_primary: 1 }],
+            },
+          ],
+        });
+      }
       if (url.includes("/api/local/launcher/open")) {
         launched.push(JSON.parse(String(init?.body ?? "{}")));
         return jsonRes({ mode: "external" });
@@ -691,7 +733,7 @@ describe("V4.4 Phase 1 — Capabilities honest degradation, offline login, Ctrl+
     await flushPromises();
 
     expect(launched).toHaveLength(1);
-    expect(launched[0]).toMatchObject({ asset_id: "a-fw1" });
+    expect(launched[0]).toEqual({ endpoint_id: "ep-fw1", asset_id: "a-fw1" });
     wrapper.unmount();
   });
 
@@ -1049,6 +1091,326 @@ describe("V4.4 Phase 1 Wave 3 — Native LedgerAsset contract, reload_required, 
     await wrapper.find("[data-test=dpapi-switch]").trigger("click");
     await flushPromises();
     expect((body.find("[data-test=dpapi-master-input]").element as HTMLInputElement).value).toBe("");
+    wrapper.unmount();
+  });
+});
+
+describe("V4.4 Phase 1 Wave 4R — QA Defect Fixes (DEF-01 through DEF-10)", () => {
+  it("DEF-01: sends strictly {endpoint_id, asset_id} to /launcher/open (never target_key/protocol), resolves endpoint_id in AlertsView, and falls back to /system/launch-client only when no endpoint exists", async () => {
+    const launcherCalls: Record<string, unknown>[] = [];
+    const legacyCalls: Record<string, unknown>[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/local/capabilities")) return jsonRes(fullCapabilities());
+      if (url.includes("/api/local/ledger/assets/ast-alert-1")) {
+        return jsonRes({
+          asset: {
+            asset_id: "ast-alert-1",
+            revision: 1,
+            name: "核心防火墙",
+            mgmt_ip: "10.0.0.1",
+            endpoints: [{ endpoint_id: "ep-alert-1", kind: "web", scheme: "https", host: "10.0.0.1", port: 8443, is_primary: 1 }],
+          },
+        });
+      }
+      if (url.includes("/api/local/ledger/assets")) {
+        return jsonRes({ total: 0, items: [] });
+      }
+      if (url.includes("/api/local/launcher/open")) {
+        launcherCalls.push(JSON.parse(String(init?.body ?? "{}")));
+        return jsonRes({ mode: "external", message: "已打开" });
+      }
+      if (url.includes("/api/local/system/launch-client")) {
+        legacyCalls.push(JSON.parse(String(init?.body ?? "{}")));
+        return jsonRes({ ok: true, message: "旧接口已打开" });
+      }
+      if (url.includes("/data/incidents")) {
+        return jsonRes({
+          total_incidents: 1,
+          incidents: [
+            {
+              incident_key: "inc-1",
+              target_key: "fw|10.0.0.1|http",
+              asset_id: "ast-alert-1",
+              name: "核心防火墙",
+              address: "10.0.0.1:8443",
+              check_type: "http",
+              started_at: "2026-12-29T10:25:00",
+              recovered_at: null,
+              duration_minutes: null,
+              error_msg: "超时",
+              resolution: "",
+            },
+          ],
+        });
+      }
+      return jsonRes({});
+    });
+
+    // Direct call with extra caller fields must strictly whitelist { endpoint_id, asset_id }
+    await launchExternalClient({
+      endpoint_id: "ep-direct-1",
+      asset_id: "ast-direct-1",
+      target_key: "should|be|stripped",
+      protocol: "HTTPS",
+      deviceName: "测试设备",
+    });
+    expect(launcherCalls).toHaveLength(1);
+    expect(launcherCalls[0]).toEqual({ endpoint_id: "ep-direct-1", asset_id: "ast-direct-1" });
+    expect("target_key" in launcherCalls[0]).toBe(false);
+    expect("protocol" in launcherCalls[0]).toBe(false);
+
+    // AlertsView resolves endpoint_id via /api/local/ledger/assets/{asset_id}
+    const store = useMonitorStore();
+    store.targets = [makeTarget({ key: "fw|10.0.0.1|http", asset_id: "ast-alert-1", name: "核心防火墙", status: "down", error_msg: "ICMP 超时" })];
+    const alertsWrapper = mount(AlertsView);
+    await flushPromises();
+    await alertsWrapper.find("[data-test=alert-launch-btn]").trigger("click");
+    await flushPromises();
+    expect(launcherCalls).toHaveLength(2);
+    expect(launcherCalls[1]).toEqual({ endpoint_id: "ep-alert-1", asset_id: "ast-alert-1" });
+    alertsWrapper.unmount();
+
+    // Target with NO ledger endpoint_id must NOT hit /launcher/open; falls back to /system/launch-client
+    await launchExternalClient({
+      target_key: "legacy-only|10.9.9.9|snmp",
+      address: "10.9.9.9",
+      protocol: "SSH",
+      deviceName: "无台账交换机",
+    });
+    expect(launcherCalls).toHaveLength(2);
+    expect(legacyCalls).toHaveLength(1);
+    expect(legacyCalls[0]).toEqual({ kind: "ssh", target_key: "legacy-only|10.9.9.9|snmp" });
+  });
+
+  it("DEF-02: safely extracts Windows platform when capabilities.platform is an object and enables DPAPI Q2 modal", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/local/capabilities")) {
+        return jsonRes({
+          ...fullCapabilities(),
+          platform: { os: "windows", distro: "windows", arch: "x86_64", session: "windows", shell: "webview2" },
+        });
+      }
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ ticket: "t-win", expires_in: 30, host_url: "http://127.0.0.1:19876", contract_version: 1, reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-win" });
+      if (url.includes("/api/host/vault/status")) {
+        return jsonRes({ state: "unlocked", idle_remaining_seconds: 600, dpapi_enabled: false, backup_exported: true });
+      }
+      if (url.includes("/api/host/vault/sets")) return jsonRes([]);
+      return jsonRes({});
+    });
+
+    const wrapper = mount(CredentialPanel, {
+      props: { open: true, assetId: "ast-win-1", assetName: "核心交换机" },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    await wrapper.find("[data-test=vault-settings-tab-btn]").trigger("click");
+    const dpapiSwitch = wrapper.find("[data-test=dpapi-switch]");
+    expect(dpapiSwitch.exists()).toBe(true);
+    expect(dpapiSwitch.attributes("disabled")).toBeUndefined();
+
+    await dpapiSwitch.trigger("click");
+    await flushPromises();
+    const body = new DOMWrapper(document.body);
+    expect(body.find("[data-test=dpapi-master-input]").exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("DEF-03: Ctrl+K QuickSearchModal loads pure ledger devices (not in monitor targets) and launches with endpoint_id", async () => {
+    const launcherCalls: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/local/ledger/assets")) {
+        return jsonRes({
+          total: 2,
+          items: [
+            {
+              asset_id: "ast-pure-500",
+              revision: 1,
+              name: "合成台账设备-0500",
+              group_name: "核心区",
+              mgmt_ip: "10.50.0.5",
+              endpoints: [{ endpoint_id: "ep-pure-500", kind: "web", scheme: "https", host: "10.50.0.5", port: 8443, is_primary: 1 }],
+            },
+            {
+              asset_id: "ast-excel-fw",
+              revision: 1,
+              name: "边界导入防火墙",
+              group_name: "边界区",
+              mgmt_ip: "10.60.0.1",
+              endpoints: [{ endpoint_id: "ep-excel-fw", kind: "web", scheme: "https", host: "10.60.0.1", port: 443, is_primary: 1 }],
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/local/launcher/open")) {
+        launcherCalls.push(JSON.parse(String(init?.body ?? "{}")));
+        return jsonRes({ mode: "external" });
+      }
+      return jsonRes({});
+    });
+
+    // Monitor store has ZERO targets; both devices exist solely in ledger
+    const store = useMonitorStore();
+    store.targets = [];
+
+    const wrapper = mount(QuickSearchModal, { props: { open: false }, attachTo: document.body });
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
+    await flushPromises();
+
+    const body = new DOMWrapper(document.body);
+    await body.find("[data-test=quick-search-input]").setValue("合成台账设备-0500");
+    await flushPromises();
+    expect(body.find("[data-test=quick-search-modal]").text()).toContain("合成台账设备-0500");
+
+    await body.find("[data-test=quick-search-modal]").trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(launcherCalls).toEqual([{ endpoint_id: "ep-pure-500", asset_id: "ast-pure-500" }]);
+    wrapper.unmount();
+  });
+
+  it("DEF-05 & DEF-10: paginates all ledger pages via next_cursor (>1000 assets), aligns SidebarNav badge, and polishes readonly/NOC UI", async () => {
+    const page1: LedgerAsset[] = Array.from({ length: 1000 }, (_, i) => ({
+      asset_id: `ast-${i + 1}`,
+      revision: 1,
+      name: `合成台账设备-${String(i + 1).padStart(4, "0")}`,
+      mgmt_ip: `10.1.${Math.floor(i / 250)}.${(i % 250) + 1}`,
+      endpoints: [],
+    }));
+    const page2: LedgerAsset[] = Array.from({ length: 10 }, (_, i) => ({
+      asset_id: `ast-${1001 + i}`,
+      revision: 1,
+      name: `合成台账设备-${1001 + i}`,
+      mgmt_ip: `10.2.0.${i + 1}`,
+      endpoints: [],
+    }));
+
+    const fetchedUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/local/capabilities")) return jsonRes(fullCapabilities());
+      if (url.includes("/api/local/ledger/assets")) {
+        fetchedUrls.push(url);
+        if (url.includes("cursor=page-2")) {
+          return jsonRes({ items: page2, next_cursor: null, total: 1010 });
+        }
+        return jsonRes({ items: page1, next_cursor: "page-2", total: 1010 });
+      }
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ detail: { code: "HOST_NOT_RUNNING" } }, 503);
+      }
+      return jsonRes({});
+    });
+
+    const targetsWrapper = mount(TargetsView);
+    await flushPromises();
+
+    expect(fetchedUrls).toHaveLength(2);
+    expect(targetsWrapper.text()).toContain("共 1010 条");
+    await targetsWrapper.find(".targets-search-input").setValue("合成台账设备-1010");
+    await flushPromises();
+    expect(targetsWrapper.text()).toContain("合成台账设备-1010");
+    targetsWrapper.unmount();
+
+    // SidebarNav badge aligns with ledger total (1010) even when store.targets has fewer items
+    const router = createRouter({ history: createMemoryHistory(), routes });
+    await router.push("/targets");
+    await router.isReady();
+    const navWrapper = mount(SidebarNav, { global: { plugins: [router] } });
+    const assetNavItem = navWrapper.findAll(".nav-item").find((b) => b.text().includes("设备资产"))!;
+    expect(assetNavItem.text()).toContain("1010");
+    navWrapper.unmount();
+
+    // DEF-10: NocWallView renders inline radar SVG in brand-icon
+    const nocWrapper = mount(NocWallView, { props: { readonlyMode: true } });
+    expect(nocWrapper.find(".brand-icon svg").exists()).toBe(true);
+    nocWrapper.unmount();
+
+    // DEF-10: TargetsView readonly subtitle omits external login & dual-password wording
+    setMode("readonly");
+    const roTargets = mount(TargetsView);
+    await flushPromises();
+    const subtitle = roTargets.find(".page-subtitle").text();
+    expect(subtitle).not.toContain("一键外部登录");
+    expect(subtitle).not.toContain("双密码凭据");
+    roTargets.unmount();
+  });
+
+  it("DEF-06 & DEF-08: saving a credential slot shows slot name in toast and immediately updates TargetsView dual-password status badge", async () => {
+    const savedSets: Record<string, unknown[]> = {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/local/capabilities")) return jsonRes(fullCapabilities());
+      if (url.includes("/api/local/ledger/assets")) {
+        return jsonRes({
+          total: 1,
+          items: [
+            {
+              asset_id: "ast-cred-1",
+              revision: 1,
+              name: "核心防火墙-凭据同步",
+              mgmt_ip: "10.88.0.1",
+              endpoints: [{ endpoint_id: "ep-cred-1", kind: "web", scheme: "https", host: "10.88.0.1", port: 443, is_primary: 1 }],
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ ticket: "t-sync", expires_in: 30, host_url: "http://127.0.0.1:19876", contract_version: 1, reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-sync" });
+      if (url.includes("/api/host/vault/status")) {
+        return jsonRes({ state: "unlocked", idle_remaining_seconds: 600, dpapi_enabled: false, backup_exported: true });
+      }
+      if (url.includes("/api/host/vault/sets/") && url.includes("/slots/A") && init?.method === "PUT") {
+        const meta = {
+          set_id: "set-ast-cred-1",
+          asset_id: "ast-cred-1",
+          username: "netadmin",
+          active_slot: "A",
+          slot_a: { has_value: true, changed_at: "2026-12-29T12:00:00Z" },
+          slot_b: { has_value: false },
+        };
+        savedSets["ast-cred-1"] = [meta];
+        return jsonRes(meta);
+      }
+      if (url.includes("/api/host/vault/sets")) {
+        return jsonRes(savedSets["ast-cred-1"] ?? []);
+      }
+      return jsonRes({});
+    });
+
+    const wrapper = mount(TargetsView);
+    await flushPromises();
+
+    // Initially shows "未配置"
+    const pill = () => wrapper.find("[data-test=cred-pill-ast-cred-1]");
+    expect(pill().text()).toContain("未配置");
+
+    // Open credential panel for ast-cred-1 and save Slot A
+    await pill().trigger("click");
+    await flushPromises();
+    const addABtn = wrapper.findAll("button").find((b) => b.text().includes("录入密码槽 A"))!;
+    await addABtn.trigger("click");
+    await flushPromises();
+
+    const editor = wrapper.find("[data-test=slot-editor]");
+    const inputs = editor.findAll("input");
+    await inputs[0].setValue("netadmin");
+    await inputs[1].setValue("StrongSlotA#2026");
+    await editor.find("form").trigger("submit");
+    await flushPromises();
+
+    // DEF-08: Toast must contain the exact slot name "槽位 A"
+    expect(toastState.message).toBe("已保存槽位 A 凭据");
+    // DEF-06: Table row dual-password badge immediately updates from "未配置" to "槽位 A 有效"
+    expect(pill().text()).toContain("槽位 A 有效");
     wrapper.unmount();
   });
 });

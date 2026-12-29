@@ -244,6 +244,15 @@ export const sessionHostApi = {
     });
   },
 
+  async listAllCredentialSets(): Promise<CredentialSetMeta[]> {
+    const res = await hostRequest<CredentialSetMeta[] | { items?: CredentialSetMeta[]; sets?: CredentialSetMeta[] }>(
+      "GET",
+      "/api/host/vault/sets",
+    );
+    if (Array.isArray(res)) return res;
+    return res.items ?? res.sets ?? [];
+  },
+
   async listCredentialSets(assetId: string): Promise<CredentialSetMeta[]> {
     const q = new URLSearchParams({ asset_id: assetId }).toString();
     const res = await hostRequest<CredentialSetMeta[] | { items?: CredentialSetMeta[]; sets?: CredentialSetMeta[] }>(

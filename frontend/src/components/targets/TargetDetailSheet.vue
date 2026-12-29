@@ -204,8 +204,11 @@ async function launch(kind: "ssh" | "rdp" | "browser"): Promise<void> {
   const s = uiStatus(row.value);
   await launchExternalClient({
     asset_id: row.value.asset_id || undefined,
+    check_id: row.value.check_id || undefined,
     target_key: row.value.key,
+    address: row.value.address,
     protocol: kind === "browser" ? "HTTPS" : kind.toUpperCase(),
+    legacyKind: kind,
     offline: s === "down" || s === "unknown" || s === "suppressed",
     deviceName: targetDisplayName(row.value),
   });
@@ -216,7 +219,9 @@ async function launchPrimary(): Promise<void> {
   const s = uiStatus(row.value);
   await launchExternalClient({
     asset_id: row.value.asset_id || undefined,
+    check_id: row.value.check_id || undefined,
     target_key: row.value.key,
+    address: row.value.address,
     offline: s === "down" || s === "unknown" || s === "suppressed",
     deviceName: targetDisplayName(row.value),
   });

@@ -6,10 +6,12 @@ import SentinelTopbar from "./components/layout/SentinelTopbar.vue";
 import StateBanner from "./components/layout/StateBanner.vue";
 import QuickSearchModal from "./components/layout/QuickSearchModal.vue";
 import NmToast from "./components/ui/NmToast.vue";
+import { useLedgerAssets } from "./composables/ledger";
 import { useMonitorStore } from "./stores/monitor";
 import { isReadonlyMode } from "./api/client";
 
 const store = useMonitorStore();
+const ledger = useLedgerAssets();
 const route = useRoute();
 const router = useRouter();
 const readonly = isReadonlyMode();
@@ -31,6 +33,7 @@ function onKey(event: KeyboardEvent): void {
 
 onMounted(() => {
   store.start();
+  if (!readonly) void ledger.loadAll();
   window.addEventListener("keydown", onKey);
 });
 onBeforeUnmount(() => {

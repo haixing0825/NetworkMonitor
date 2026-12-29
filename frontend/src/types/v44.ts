@@ -30,10 +30,18 @@ export interface CapabilitiesLimits {
   import_max_rows: number;
 }
 
+export interface CapabilitiesPlatformInfo {
+  os?: string;
+  distro?: string;
+  arch?: string;
+  session?: string;
+  shell?: string;
+}
+
 export interface CapabilitiesResponse {
   contract_version: number;
   app_version: string;
-  platform: string;
+  platform: string | CapabilitiesPlatformInfo;
   features: CapabilitiesFeatures;
   limits: CapabilitiesLimits;
 }
@@ -142,10 +150,8 @@ export interface LedgerAssetsResponse {
 }
 
 export interface LauncherOpenRequest {
+  endpoint_id: string;
   asset_id?: string;
-  endpoint_id?: string;
-  target_key?: string;
-  protocol?: string;
 }
 
 export interface LauncherOpenResponse {

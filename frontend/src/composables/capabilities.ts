@@ -1,7 +1,7 @@
 import { computed, ref } from "vue";
 import { isReadonlyMode } from "../api/client";
 import { localV44Api } from "../api/localV44";
-import type { CapabilitiesResponse, FeatureCapability } from "../types/v44";
+import type { CapabilitiesPlatformInfo, CapabilitiesResponse, FeatureCapability } from "../types/v44";
 
 const REASON_LABELS: Record<string, string> = {
   not_verified: "当前环境尚未验证此能力",
@@ -23,6 +23,12 @@ export function resetCapabilitiesState(): void {
 export function setCapabilitiesForTest(data: CapabilitiesResponse | null): void {
   capabilities.value = data;
   loaded.value = data !== null;
+}
+
+export function extractPlatformOs(platform?: string | CapabilitiesPlatformInfo | null): string {
+  if (!platform) return "";
+  if (typeof platform === "string") return platform;
+  return String(platform.os ?? platform.distro ?? "");
 }
 
 export function formatCapabilityReason(cap?: FeatureCapability | null): string {
@@ -78,7 +84,11 @@ export function useCapabilities() {
     import_max_rows: 5000,
   });
 
-  const platform = computed(() => capabilities.value?.platform ?? "");
+  const platform = computed(() => extractPlatformOs(capabilities.value?.platform));
+  const platformInfo = computed<CapabilitiesPlatformInfo | null>(() => {
+    const raw = capabilities.value?.platform;
+    return raw && typeof raw === "object" ? raw : null;
+  });
 
   return {
     capabilities,
@@ -86,6 +96,7 @@ export function useCapabilities() {
     loading,
     limits,
     platform,
+    platformInfo,
     load,
     feature,
     isSupported,
