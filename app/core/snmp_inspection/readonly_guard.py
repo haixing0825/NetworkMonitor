@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from app.utils.private_files import write_private_file
+from app.utils.private_files import ensure_private_file_permissions, write_private_file
 
 _logger = logging.getLogger("network_monitor.snmp_inspection")
 
@@ -57,6 +57,9 @@ def load_or_create_hmac_key(config_dir: Path) -> bytes:
     with _key_lock:
         try:
             if path.exists():
+                if not ensure_private_file_permissions(path):
+                    _logger.warning("无法收紧或核验 SNMP 本机密钥文件权限，已使用临时密钥，此前的只读确认失效")
+                    return secrets.token_bytes(_KEY_BYTES)
                 key = _decode_key(path.read_bytes())
                 if key is not None:
                     return key

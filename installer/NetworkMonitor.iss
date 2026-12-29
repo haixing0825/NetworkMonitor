@@ -12,9 +12,9 @@
 ;                                                 --app= window if WebView2 is still missing).
 
 #define MyAppName "网哨"
-#define MyAppVersion "4.2.0"
+#define MyAppVersion "4.3.0"
 #define MyAppPublisher "海星 (Haixing)"
-#define MyAppURL "https://github.com/mhx2604696547/NetworkMonitor"
+#define MyAppURL "https://github.com/haixing0825/NetworkMonitor"
 #define MyAppExeName "NetworkMonitor.exe"
 #define WebView2ClientKey "Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
@@ -34,9 +34,9 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\release
 #ifdef BundleWebView2
-OutputBaseFilename=NetworkMonitor-Setup-4.2.0-offline
+OutputBaseFilename=NetworkMonitor-Setup-4.3.0-offline
 #else
-OutputBaseFilename=NetworkMonitor-Setup-4.2.0
+OutputBaseFilename=NetworkMonitor-Setup-4.3.0
 #endif
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -44,7 +44,7 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
-VersionInfoVersion=4.2.0.0
+VersionInfoVersion=4.3.0.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription=Network Monitor Setup
 ; The background daemon keeps running after its window closes: let Setup close it.

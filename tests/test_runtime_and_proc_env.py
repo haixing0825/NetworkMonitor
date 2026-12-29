@@ -2,6 +2,7 @@ import queue
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -63,7 +64,8 @@ class ProcEnvAndRuntimeTests(unittest.TestCase):
             ev_q: queue.Queue[dict] = queue.Queue()
             settings = {**DEFAULT_SETTINGS, "failure_threshold": 1, "desktop_alert_sound_enabled": True}
             targets = [{"name": "CoreSW", "address": "10.0.0.1", "check_type": "ping", "enabled": True, "alert_enabled": True}]
-            monitor = mock.Mock(is_running=True, is_paused=False, paused_at=None, targets=targets)
+            # A plain Mock invents "heartbeats" and starts unrelated storage/watchdog threads.
+            monitor = SimpleNamespace(is_running=True, is_paused=False, paused_at=None, targets=targets)
             tray = mock.Mock()
             with mock.patch("app.core.runtime.play_alert_beep") as beep_mock:
                 rt = MonitorRuntime(
