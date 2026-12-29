@@ -165,7 +165,7 @@ class ClipboardGuard:
         self._backend = backend
         self._lock = threading.Lock()
         self._salt = secrets.token_bytes(32)
-        self._ours: bytes | None = None
+        self._ours: list[bytes] = []
         self._timer: threading.Timer | None = None
         self._turn = 0
 
@@ -176,9 +176,13 @@ class ClipboardGuard:
         """Raises ``ClipboardError``. Returns a warning."""
         with self._lock:
             self._stop_timer()
-            self._ours = self._hash(text)  # first: if the writing fails half way, it is still cleared
-            self._backend.write(text)
-            self._start_timer(CLEAR_AFTER_SECONDS)
+            # If the writing fails, either of the two may be there; both are cleared.
+            self._ours.append(self._hash(text))
+            try:
+                self._backend.write(text)
+                del self._ours[:-1]
+            finally:
+                self._start_timer(CLEAR_AFTER_SECONDS)
             return self._backend.warning
 
     def _start_timer(self, seconds: float) -> None:
@@ -212,8 +216,7 @@ class ClipboardGuard:
                 raise
 
     def _clear(self) -> None:
-        mark = self._ours
-        if mark is None:
+        if not self._ours:
             return
-        self._backend.clear_if(lambda text: hmac.compare_digest(self._hash(text), mark))
-        self._ours = None
+        self._backend.clear_if(lambda text: any(hmac.compare_digest(self._hash(text), mark) for mark in self._ours))
+        self._ours = []

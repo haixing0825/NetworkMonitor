@@ -6,9 +6,10 @@ from __future__ import annotations
 import re
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote
 
 from app.session_host import table_reader
 from app.session_host.errors import HostApiError, import_not_found, invalid
@@ -48,6 +49,12 @@ _BY_PORT = {22: "ssh", 3389: "rdp", 443: "https", 8443: "https"}
 _PORTS = {"http": 80, "https": 443, "ssh": 22, "rdp": 3389}
 _WRITTEN_SECRET = re.compile(r"(?:密码|口令|密钥|pass(?:word|wd)?|pwd|secret|community|团体字?)\s*(?:[:：=]|是|为|\bis\b)", re.IGNORECASE)
 HIDDEN = "（可能含密码，已隐藏）"
+_LONG_ENOUGH = 6  # a shorter password, "admin" for one, is also a part of everyday names
+
+
+def _tells_a_password(text: str, passwords: Iterable[str]) -> bool:
+    """These fields go to the ledger, where everybody at this computer can read them."""
+    return bool(_WRITTEN_SECRET.search(text)) or any(len(password) >= _LONG_ENOUGH and password in text for password in map(str.strip, passwords))
 
 
 def is_secret(header: str) -> bool:
@@ -127,17 +134,20 @@ def _hint(user: str, kind: str) -> str:
 def read_device(number: int, cells: dict[str, str]) -> Device:
     """``cells``: by field."""
     values = {name: text.strip() for name, text in cells.items() if name not in PASSWORDS}
+    passwords = {slot: cells[name] for name, slot in PASSWORDS.items() if cells.get(name, "").strip()}
     errors: list[str] = []
     row: Row = {"row_no": number}
     for name, theirs in TEXTS.items():
         if text := values.get(name, ""):
             if without_login(text) != text or has_login(text) and SCHEME.match(text):
                 errors.append("名称、分组等文字中含有带账号密码的地址，请先删去。")
+            elif _tells_a_password(text, passwords.values()):
+                errors.append("名称、分组等文字中含有密码，请先删去。")
             else:
                 row[theirs] = text
     if values.get("device_type"):
         row["device_type"] = _device_type(values["device_type"])
-    device = Device(row, username=values.get("username", ""), passwords={slot: cells[name] for name, slot in PASSWORDS.items() if cells.get(name, "").strip()})
+    device = Device(row, username=values.get("username", ""), passwords=passwords)
     if len(device.username) > 128 or re.search(r"[\x00-\x1f\x7f]", device.username):
         errors.append("登录账号过长或含有不能使用的字符。")
     if any(len(password) > 1024 or "\x00" in password for password in device.passwords.values()):
@@ -147,7 +157,10 @@ def read_device(number: int, cells: dict[str, str]) -> Device:
             endpoint = _endpoint(values)
         except AddressError as error:
             errors.append(str(error))
-        else:
+            endpoint = None
+        if endpoint is not None and _tells_a_password(endpoint["host"] + unquote(endpoint["path"]), passwords.values()):
+            errors.append("地址或登录路径中含有密码，请先删去。")
+        elif endpoint is not None:
             endpoint["username_hint"] = _hint(device.username, endpoint["kind"])
             row.update(mgmt_ip=endpoint["host"], endpoints=[endpoint])
             device.url, device.scheme, device.port = _url(endpoint), endpoint["scheme"], endpoint["port"]

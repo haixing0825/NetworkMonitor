@@ -549,6 +549,23 @@ class ClipboardTests(HostCase):
             old.args[1](*old.kwargs.get("args", ()))
         self.assertEqual(self.board.text, "pw-one")
 
+    def test_after_a_failed_copy_the_password_before_it_is_still_cleared(self) -> None:
+        """The programs of the desktop can fail before or after they have changed anything."""
+        for left in ("pw-one", "pw-two"):
+            with self.subTest(left=left), mock.patch.object(clipboard.threading, "Timer") as timer:
+                guard = clipboard.ClipboardGuard(self.board)
+                guard.copy("pw-one")
+
+                def fails(_text: str, left: str = left) -> None:
+                    self.board.text = left
+                    raise clipboard.ClipboardError("busy")
+
+                with mock.patch.object(self.board, "write", fails), self.assertRaises(clipboard.ClipboardError):
+                    guard.copy("pw-two")
+                self.assertEqual(timer.call_count, 2)
+                timer.call_args.args[1](*timer.call_args.kwargs["args"])
+                self.assertEqual(self.board.text, "")
+
     def test_clear_now(self) -> None:
         self.copy()
         self.assertEqual(self.ok("POST", "/vault/clipboard/clear", {}), {"cleared": True})

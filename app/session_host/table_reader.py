@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from typing import Any
+from xml.parsers import expat
 
 from app.session_host import backup_file
 from app.session_host.errors import HostApiError
@@ -134,15 +135,48 @@ def _check_archive(raw: bytes) -> bool:
     return formulas
 
 
+class _Beginning:
+    """What stands before the first element, read by the parser that the tables are read with: a search for bytes
+    sees an encoding differently, or not at all."""
+
+    def __init__(self) -> None:
+        self.is_xml = self._over = False
+        self._parser = expat.ParserCreate()
+        self._parser.XmlDeclHandler = self._declared
+        self._parser.StartDoctypeDeclHandler = self._refuse
+        self._parser.StartElementHandler = self._element
+
+    @staticmethod
+    def _refuse(*_what: Any) -> None:
+        raise _xml_not_allowed()
+
+    def _declared(self, _version: str, encoding: str | None, _standalone: int) -> None:
+        if encoding and encoding.strip().lower().encode() not in _PLAIN_ENCODINGS:
+            raise _xml_not_allowed()
+
+    def _element(self, _name: str, _attributes: Any) -> None:
+        self.is_xml = self._over = True
+
+    def read(self, chunk: bytes) -> None:
+        if not self._over:
+            try:
+                self._parser.Parse(chunk)
+            except expat.ExpatError:  # a picture, or XML that nobody can read
+                self._over = True
+
+
 def _check_part(archive: zipfile.ZipFile, part: zipfile.ZipInfo) -> bool:
     """Every part, whatever its name: the archive itself says which one is a sheet."""
-    formulas, end = False, b""
+    formulas, end, beginning = False, b"", _Beginning()
     with archive.open(part) as source:
         while chunk := source.read(1024 * 1024):
             if not end:
                 start, encoding = chunk[:8], _ENCODING.search(chunk[:300])
                 if b"<" in start and b"\0" in start or encoding and encoding[1].strip().lower() not in _PLAIN_ENCODINGS:
                     raise _xml_not_allowed()  # an encoding in which the search below would find nothing
+            beginning.read(chunk)
+            if beginning.is_xml and b"\0" in chunk:  # UTF-16
+                raise _xml_not_allowed()
             text = (end + chunk).lower()
             if b"<!doctype" in text or b"<!entity" in text:
                 raise _xml_not_allowed()

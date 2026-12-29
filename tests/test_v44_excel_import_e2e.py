@@ -84,6 +84,21 @@ class ReaderTests(unittest.TestCase):
             self.refused("XML_NOT_ALLOWED", repacked(xlsx(), lambda name, data, text=text: text + data if name == "xl/workbook.xml" else data))
         self.refused("XML_NOT_ALLOWED", repacked(xlsx(), lambda name, data: b'<?xml version="1.0" encoding="cp037"?>' + data if name == "xl/workbook.xml" else data))
 
+    def test_the_encoding_cannot_be_hidden_from_the_check(self) -> None:
+        entity = '<!DOCTYPE workbook [<!ENTITY a "b">]><workbook/>'
+        for evil in (("\ufeff" + " " * 40 + entity).encode("utf-16-le"), (" " * 40 + entity).encode("utf-16-le"),
+                     b'<?xml version="1.0"' + b" " * 1000 + b'encoding="utf-16"?>' + entity.encode("utf-16-le"),
+                     b'<?xml version="1.0"' + b" " * 1000 + b'encoding="utf-7"?><workbook/>',
+                     "\ufeff<workbook/>".encode("utf-16-le"), "\ufeff<workbook/>".encode("utf-16-be")):
+            with self.subTest(evil=evil[:24]):
+                self.refused("XML_NOT_ALLOWED", repacked(xlsx(), lambda name, data, evil=evil: evil if name == "xl/workbook.xml" else data))
+
+    def test_pictures_are_no_xml(self) -> None:
+        raw = io.BytesIO(xlsx())
+        with zipfile.ZipFile(raw, "a") as archive:
+            archive.writestr("xl/media/image1.png", b"\x89PNG\r\n\x1a\n\0\0\0<" + bytes(range(256)) * 20)
+        self.assertEqual(table_reader.open_table(raw.getvalue(), "a.xlsx").sheets, table_reader.open_table(xlsx(), "a.xlsx").sheets)
+
     def test_a_bomb_is_refused_before_it_is_unpacked(self) -> None:
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -527,6 +542,19 @@ class TwoProcessTests(unittest.TestCase):
 
 
 class MappingTests(unittest.TestCase):
+    def test_a_password_in_a_plain_field_goes_nowhere(self) -> None:
+        plain = {"name": "甲", "address": "192.0.2.1", "password_a": "Pw-Secret-9"}
+        for changed in ({"name": "核心 密码:abc123"}, {"name": "核心 Pw-Secret-9"}, {"group": "Pw-Secret-9"}, {"location": "口令是abc123"}, {"owner": "x Pw-Secret-9"},
+                        {"path": "/login?user=a&pwd=abc123"}, {"address": "https://192.0.2.1/login?x=Pw-Secret-9"}, {"asset_tag": "Pw-Secret-9"}):
+            with self.subTest(changed=changed):
+                device = imports.read_device(2, {**plain, **changed})
+                self.assertTrue(device.row["errors"])
+                for secret in ("abc123", "Pw-Secret-9"):
+                    self.assertNotIn(secret, json.dumps([device.row, device.url], ensure_ascii=False))
+        # Everyday names are no passwords, and short ones are part of many words.
+        for fine in ({"name": "密码机-01"}, {"name": "admin-sw1", "password_a": "admin"}, {"path": "/login?next=home"}):
+            self.assertNotIn("errors", imports.read_device(2, {**plain, **fine}).row, fine)
+
     def test_suggestions(self) -> None:
         for headers, expected in ((["name", "ip", "user", "password", "password2"], ["name", "address", "username", "password_a", "password_b"]),
                                   (["主机名", "IP地址", "用户名", "口令A", "口令B", "机柜", "责任人"], ["name", "address", "username", "password_a", "password_b", "location", "owner"]),
