@@ -18,7 +18,9 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
+from openpyxl.chart import BarChart
+from openpyxl.reader.excel import ExcelReader
 
 from app.core.session_host_client import HostError as DaemonHostError
 from app.core.session_host_client import SessionHostClient
@@ -162,7 +164,7 @@ class ReaderTests(unittest.TestCase):
         self.assertLess(time.monotonic() - begun, 6)
         with mock.patch.object(table_reader, "_table", side_effect=AssertionError("went on")):
             self.refused("TOO_MANY_ROWS", sheet(b"<row/>" * 100_001), status=413)
-        with mock.patch("openpyxl.load_workbook", side_effect=AssertionError("went on")):
+        with mock.patch.object(ExcelReader, "read", side_effect=AssertionError("went on")):
             many = repacked(raw, lambda name, data: b"<sst>" + b"<si/>" * 3_000_000 + b"</sst>" if name == "xl/theme/theme1.xml" else data)
             self.refused("TOO_MANY_CELLS", many, status=413)
 
@@ -172,10 +174,41 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaises(HostApiError) as caught:
             table_reader.open_table(raw, "a.xlsx").first()
         self.assertEqual(caught.exception.code, "TOO_MANY_CELLS")
-        with mock.patch("openpyxl.load_workbook", wraps=load_workbook) as opened:
+        with mock.patch.object(ExcelReader, "read", autospec=True, side_effect=ExcelReader.read) as opened:
             source = table_reader.open_table(xlsx(sheets={**{f"s{n}": [] for n in range(5)}, "设备": [["名称", "地址"], ["x", "y"]]}), "a.xlsx")
             self.assertEqual(source.first()[0], "设备")
         self.assertEqual(opened.call_count, 2)  # for the names of the sheets, and for the tables
+
+    def test_one_part_cannot_be_many_sheets(self) -> None:
+        """Each of the sheets would be gone through again, as often as the file likes."""
+        entry = b'<sheet name="%s" sheetId="%d" r:id="%s"/>'
+        names = b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+
+        def with_sheets(sheets: bytes, extra: bytes = b"") -> bytes:
+            def change(name: str, data: bytes) -> bytes:
+                if name == "xl/workbook.xml":
+                    begin, end = data.index(b"<sheets>"), data.index(b"</sheets>")
+                    return data[:begin] + b"<sheets " + names + b">" + sheets + data[end:]
+                return data.replace(b"</Relationships>", extra + b"</Relationships>") if name == "xl/_rels/workbook.xml.rels" else data
+            return repacked(xlsx(), change)
+
+        self.assertEqual(table_reader.open_table(with_sheets(entry % (b"a", 1, b"rId1")), "a.xlsx").sheets, ["a"])
+        second = b'<Relationship Id="rIdX" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet1.xml"/>'
+        with mock.patch("openpyxl.reader.excel.ReadOnlyWorksheet", side_effect=AssertionError("went on")) as opened:
+            for again, extra in ((b"rId1", b""), (b"rIdX", second)):
+                self.refused("FILE_DAMAGED", with_sheets(entry % (b"a", 1, b"rId1") + entry % (b"b", 2, again), extra))
+            opened.assert_not_called()
+
+    def test_sheets_that_are_charts_are_passed_over(self) -> None:
+        book = Workbook()
+        book.active.append(["名称", "地址"])
+        book.active.append(["x", "y"])
+        book.create_chartsheet("图").add_chart(BarChart())
+        out = io.BytesIO()
+        book.save(out)
+        with mock.patch("openpyxl.reader.excel.find_images", side_effect=AssertionError("read a drawing")):
+            source = table_reader.open_table(out.getvalue(), "a.xlsx")
+            self.assertEqual((len(source.sheets), source.first()[1].rows), (1, [(2, ["x", "y"])]))
 
     def test_without_the_excel_component_it_says_so(self) -> None:
         raw = xlsx()

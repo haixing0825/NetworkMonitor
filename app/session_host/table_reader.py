@@ -149,13 +149,28 @@ class _Book:
 
     def __enter__(self) -> Any:
         try:
-            from openpyxl import load_workbook
+            import openpyxl
         except ImportError:
             raise _refuse(501, "XLSX_NOT_AVAILABLE", "当前安装缺少 Excel 组件，请另存为 CSV 后导入。") from None
+
+        class Reader(openpyxl.reader.excel.ExcelReader):
+            """As ``load_workbook``, but no part is read more often than once for each time the file is opened."""
+
+            def read_worksheets(self) -> None:
+                parts = [found.target for _sheet, found in self.parser.find_sheets()]
+                if len(set(parts)) != len(parts):
+                    raise _damaged()
+                super().read_worksheets()
+
+            def read_chartsheet(self, _sheet: Any, _found: Any) -> None:
+                """There is no table in it, and many of them could name the same drawing."""
+
         try:
-            self._book = load_workbook(io.BytesIO(self._raw), read_only=True, data_only=True, keep_links=False)
+            reader = Reader(io.BytesIO(self._raw), read_only=True, data_only=True, keep_links=False)
+            reader.read()
         except Exception:
             raise _damaged() from None
+        self._book = reader.wb
         return self._book
 
     def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, _trace: Any) -> None:
