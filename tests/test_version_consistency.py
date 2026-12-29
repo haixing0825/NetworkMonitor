@@ -57,7 +57,7 @@ class VersionConsistencyTests(unittest.TestCase):
                     (root / name).write_text(original.replace(line, "", 1), encoding="utf-8")
                     result = subprocess.run([sys.executable, str(root / script), f"v{APP_VERSION}"],
                                             capture_output=True, text=True, encoding="utf-8",
-                                            env={**os.environ, "PYTHONUTF8": "1"}, check=False)
+                                            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}, check=False)
                     (root / name).write_text(original, encoding="utf-8")
                     self.assertEqual(result.returncode, 1, result)
                     self.assertEqual(result.stdout, "")

@@ -68,9 +68,6 @@ def check(tag: str, root: Path) -> tuple[bool, str]:
 
 
 def main(argv: list[str]) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
     if len(argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
