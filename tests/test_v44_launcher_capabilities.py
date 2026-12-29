@@ -83,8 +83,7 @@ class RdpFileTests(unittest.TestCase):
         path = Path(name)
         self.assertEqual((program, path.parent, path.suffix), ("mstsc", self.folder, ".rdp"))
         text = path.read_bytes().decode("ascii")
-        self.assertIn("full address:s:[2001:db8::1]:3390\r\n", text)
-        self.assertIn("username:s:ops\r\n", text)
+        self.assertEqual(text.split(os.linesep), ["full address:s:[2001:db8::1]:3390", "prompt for credentials:i:1", "authentication level:i:2", "username:s:ops", ""])
         self.assertNotIn("password", text.lower())
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)

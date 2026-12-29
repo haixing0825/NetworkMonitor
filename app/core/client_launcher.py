@@ -129,7 +129,7 @@ def write_rdp_file(host: str, port: int | None = None, username: str = "") -> Pa
     lines = [f"full address:s:{format_host_port(host, port or RDP_PORT)}", "prompt for credentials:i:1", "authentication level:i:2"]
     if username:
         lines.append(f"username:s:{username}")
-    path = write_private_file(_rdp_directory() / f"nm-{secrets.token_hex(8)}.rdp", "\r\n".join(lines) + "\r\n")
+    path = write_private_file(_rdp_directory() / f"nm-{secrets.token_hex(8)}.rdp", "\n".join(lines) + "\n")  # text mode: CRLF on Windows
     if not ensure_private_file_permissions(path):
         path.unlink(missing_ok=True)
         raise OSError(0, "无法限制临时文件的权限")
