@@ -591,6 +591,7 @@ class ClipboardTests(HostCase):
         with mock.patch.object(self.board, "write", side_effect=clipboard.ClipboardError("没有剪贴板工具")):
             self.refused(501, "CLIPBOARD_NOT_AVAILABLE", "POST", "/vault/sets/s1/slots/A/copy", {})
 
+    @unittest.skipUnless(os.name == "posix", "Linux xclip/xsel/wl-copy only")
     def test_linux_programs_get_the_text_by_pipe_only(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name in ("xclip",):
@@ -892,12 +893,24 @@ class ProcessTests(unittest.TestCase):
         self.run_dir.mkdir()
         self.client = SessionHostClient(lambda: self.run_dir, timeout=5)
 
+    @staticmethod
+    def _kill_tree(process: subprocess.Popen) -> None:
+        if process.poll() is None:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            else:
+                process.kill()
+        try:
+            process.wait(10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(5)
+
     def spawn(self, *more: str, **options) -> subprocess.Popen:
         process = subprocess.Popen([sys.executable, "-B", "-m", "app.main", "--session-host", "--runtime-dir", str(self.run_dir), "--data-dir", str(self.data), *more],
                                    cwd=REPO, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **options)
         self.addCleanup(process.stderr.close)
-        self.addCleanup(process.wait)
-        self.addCleanup(process.kill)
+        self.addCleanup(self._kill_tree, process)
         return process
 
     def until(self, done, seconds: float = 20.0) -> None:
@@ -917,15 +930,33 @@ class ProcessTests(unittest.TestCase):
 
     def test_it_tells_where_it_is_and_cleans_up(self) -> None:
         (self.run_dir / "runtime.json").write_text('{"wakeup_token": "mine"}')
-        process = self.spawn()
+        if os.name == "nt":
+            process = self.spawn("--handshake-stdin", stdin=subprocess.PIPE)
+            assert process.stdin is not None
+            self.addCleanup(process.stdin.close)
+            process.stdin.write(b"h" * 40 + b"\n")
+            process.stdin.flush()
+        else:
+            process = self.spawn()
         self.until(self.ready)
         info = self.info()
-        self.assertEqual((set(info), info["contract_version"], info["pid"]), ({"contract_version", "port", "secret", "pid"}, 1, process.pid))
+        from app.session_host.server import _alive
+
+        self.assertEqual((set(info), info["contract_version"]), ({"contract_version", "port", "secret", "pid"}, 1))
+        if os.name == "nt":
+            self.assertIsInstance(info["pid"], int)
+            self.assertTrue(_alive(info["pid"]))
+        else:
+            self.assertEqual(info["pid"], process.pid)
         self.assertGreaterEqual(len(info["secret"]), 32)
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE((self.run_dir / DISCOVERY_FILE).stat().st_mode), 0o600)
         self.assertEqual((self.run_dir / "runtime.json").read_text(), '{"wakeup_token": "mine"}')
-        process.send_signal(signal.SIGTERM)
+        if os.name == "nt":
+            assert process.stdin is not None
+            process.stdin.close()
+        else:
+            process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(15), 0)
         self.assertFalse((self.run_dir / DISCOVERY_FILE).exists())
 
@@ -962,15 +993,16 @@ class ProcessTests(unittest.TestCase):
         supervisor.start()
         self.assertTrue(supervisor.wait_ready(20))
         first = self.info()
-        os.kill(first["pid"], signal.SIGKILL)
+        os.kill(first["pid"], getattr(signal, "SIGKILL", signal.SIGTERM))
         self.until(lambda: (self.run_dir / DISCOVERY_FILE).exists() and self.info()["pid"] != first["pid"] and self.ready())
         second = self.info()
         self.assertEqual(second["port"], first["port"])  # an open page may reach this port only
         self.assertNotEqual(second["secret"], first["secret"])
         supervisor.stop()
         self.assertFalse((self.run_dir / DISCOVERY_FILE).exists())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(second["pid"], 0)
+        from app.session_host.server import _alive
+
+        self.assertFalse(_alive(second["pid"]))
 
     def test_a_host_that_cannot_start_harms_nobody(self) -> None:
         logging.getLogger("test-host").setLevel(logging.CRITICAL)

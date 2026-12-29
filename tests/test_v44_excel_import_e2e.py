@@ -4,8 +4,8 @@ import http.client
 import io
 import json
 import logging
+import os
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -509,10 +509,22 @@ class TwoProcessTests(unittest.TestCase):
         (self.root / "web").mkdir()
         (self.root / "web" / "index.html").write_text("<html><head></head></html>", encoding="utf-8")
 
+    @staticmethod
+    def _kill_tree(process: subprocess.Popen) -> None:
+        if process.poll() is None:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            else:
+                process.kill()
+        try:
+            process.wait(10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(5)
+
     def spawn(self, command: list[str], **options) -> subprocess.Popen:
         process = subprocess.Popen([sys.executable, "-B", *command], cwd=REPO, **options)
-        self.addCleanup(process.wait)
-        self.addCleanup(process.kill)
+        self.addCleanup(self._kill_tree, process)
         return process
 
     def start_host(self) -> subprocess.Popen:
@@ -614,8 +626,7 @@ class TwoProcessTests(unittest.TestCase):
                 with self.assertRaises((http.client.HTTPException, ConnectionError)):
                     self.commit(page, found["import_id"], create_monitors=True)
                 self.assertEqual(daemon.wait(20), 77)
-                host.send_signal(signal.SIGKILL)
-                host.wait()
+                self._kill_tree(host)
                 second = self.start_host()
                 daemon, page = self.start_daemon()
                 page.enter()  # asking for a ticket settles what was left
@@ -630,15 +641,13 @@ class TwoProcessTests(unittest.TestCase):
                     self.assertEqual(page.host("POST", f"/vault/sets/{set_id}/slots/B/reveal", {"master_password": MASTER})[1]["password"], "Pw-Secret-2")
                 self.nowhere_on_disk()
                 for process in (daemon, second):
-                    process.kill()
-                    process.wait()
+                    self._kill_tree(process)
 
     def test_a_dead_host_does_not_touch_the_daemon(self) -> None:
         host = self.start_host()
         _daemon, page = self.start_daemon()
         page.enter()
-        host.send_signal(signal.SIGKILL)
-        host.wait()
+        self._kill_tree(host)
         status, answer = page.daemon("POST", "/session-host/ticket", {})
         self.assertEqual((status, answer["code"]), (503, "HOST_NOT_RUNNING"))
         for path in ("/ledger/assets", "/targets", "/capabilities"):
