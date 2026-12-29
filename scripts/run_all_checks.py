@@ -47,7 +47,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_MODULES = (
-    "requests", "pystray", "PIL", "pysnmp", "pyasn1", "paramiko", "cryptography",
+    "requests", "pystray", "PIL", "pysnmp", "pyasn1", "paramiko", "cryptography", "openpyxl",
     "fastapi", "uvicorn", "multipart", "webview",
 )
 # Log lines that are expected in headless/CI environments and not failures.

@@ -40,12 +40,24 @@ web_hidden = [
     "python_multipart",
 ]
 
+# V4.4: Excel export of the ledger, and the session host with its vault, which runs from the same program
+# (--session-host). Its modules are found by file: a build without app/session_host still works.
+v44_hidden = [
+    "openpyxl",
+    "et_xmlfile",
+    "cryptography.hazmat.primitives.kdf.argon2",
+    *(
+        ".".join(path.relative_to(root).with_suffix("").parts).removesuffix(".__init__")
+        for path in sorted((root / "app" / "session_host").rglob("*.py"))
+    ),
+]
+
 a = Analysis(
     [str(root / "app" / "main.py")],
     pathex=[str(root)],
     binaries=[],
     datas=[*snmp_datas, *asset_datas, *web_datas],
-    hiddenimports=[*tray_hidden, *web_hidden, "PIL.Image", "PIL.ImageDraw", "paramiko", "cryptography.fernet"],
+    hiddenimports=[*tray_hidden, *web_hidden, *v44_hidden, "PIL.Image", "PIL.ImageDraw", "paramiko", "cryptography.fernet"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

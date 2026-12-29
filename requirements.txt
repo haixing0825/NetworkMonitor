@@ -4,8 +4,11 @@ Pillow>=10.0.0,<12.0.0
 pysnmp>=6.2.0,<7.0.0
 pyasn1>=0.6.0,<0.7.0
 paramiko>=3.4.0
-# Imported directly by app/core/ssh_credentials.py (Fernet); also a paramiko dependency.
-cryptography>=42.0.0
+# Imported directly by app/core/ssh_credentials.py (Fernet) and by the session host (Argon2id); also a
+# paramiko dependency.
+cryptography>=44.0.2,<52
+# Excel import and export of the asset ledger (V4.4); brings et_xmlfile.
+openpyxl>=3.1.5,<4
 pyinstaller>=6.0.0,<7.0.0
 # Web UI (FastAPI + desktop window); see docs/superpowers/specs/2026-12-04-web-ui-design.md
 fastapi>=0.115.0,<1.0.0

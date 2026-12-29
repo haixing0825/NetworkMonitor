@@ -7,6 +7,10 @@ glibc 2.28.  This scans every ELF file in the onedir output with
 
 Usage:
     python scripts/check_glibc_floor.py dist/NetworkMonitor --max-glibc 2.28
+    python scripts/check_glibc_floor.py dist/NetworkMonitor-portable --max-glibc 2.28
+
+The portable edition is a single file: the libraries packed into it are taken out and
+scanned too, which needs PyInstaller (as in the build environment).
 
 The default floor is 2.28 (Kylin V10 SP1 baseline); confirm it against the
 oldest target with ``ldd --version`` (plan Task 10, step 1).
@@ -17,11 +21,13 @@ import argparse
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 DEFAULT_MAX_GLIBC = "2.28"
 _GLIBC_RE = re.compile(r"GLIBC_(\d+(?:\.\d+)+)")
 _ELF_MAGIC = b"\x7fELF"
+_PACKED_MAGIC = b"MEI\014\013\012\013\016"  # what PyInstaller ends a single file with
 
 
 def parse_max_glibc_from_objdump(output: str) -> tuple[int, ...]:
@@ -42,13 +48,41 @@ def scan_dir(dist_dir: Path) -> dict[Path, tuple[int, ...]]:
     """Map every ELF file under ``dist_dir`` that references glibc to its highest version."""
     found: dict[Path, tuple[int, ...]] = {}
     for path in sorted(p for p in Path(dist_dir).rglob("*") if p.is_file() and not p.is_symlink()):
-        if not _is_elf(path):
-            continue
-        proc = subprocess.run(["objdump", "-T", str(path)], capture_output=True, text=True, check=False)
-        version = parse_max_glibc_from_objdump(proc.stdout)
-        if version:
+        if version := _glibc_of(path):
             found[path] = version
     return found
+
+
+def scan_onefile(path: Path) -> dict[Path, tuple[int, ...]]:
+    """The program itself and every ELF file packed into it. Raises ``RuntimeError`` if that cannot be looked at."""
+    with tempfile.TemporaryDirectory(prefix="nm-glibc-") as folder:
+        inside = Path(folder)
+        found = {path: version} if (version := _glibc_of(path)) else {}
+        if _PACKED_MAGIC not in path.read_bytes()[-64 * 1024:]:
+            raise RuntimeError("不是 PyInstaller 单文件产物")
+        try:
+            from PyInstaller.archive.readers import CArchiveReader
+        except ImportError as error:
+            raise RuntimeError("需要 PyInstaller 才能检查单文件产物") from error
+        archive = CArchiveReader(str(path))
+        for number, name in enumerate(archive.toc):
+            if archive.toc[name][-1] in ("n", "z", "d"):  # links, Python modules, dependencies on other files
+                continue
+            data = archive.extract(name)
+            if isinstance(data, bytes) and data[:4] == _ELF_MAGIC:
+                member = inside / str(number)
+                member.write_bytes(data)
+                if version := _glibc_of(member):
+                    found[path / name] = version
+                member.unlink()
+        return found
+
+
+def _glibc_of(path: Path) -> tuple[int, ...]:
+    if not _is_elf(path):
+        return ()
+    proc = subprocess.run(["objdump", "-T", str(path)], capture_output=True, text=True, check=False)
+    return parse_max_glibc_from_objdump(proc.stdout)
 
 
 def max_glibc_version_in_dir(dist_dir: Path) -> tuple[int, ...]:
@@ -70,11 +104,15 @@ def _say(text: str, stream=None) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fail a Linux build that needs a newer glibc than the targets have.")
-    parser.add_argument("dist_dir", type=Path, help="PyInstaller onedir output, e.g. dist/NetworkMonitor")
+    parser.add_argument("dist_dir", type=Path, help="PyInstaller output: the onedir folder or the portable file")
     parser.add_argument("--max-glibc", default=DEFAULT_MAX_GLIBC, help=f"highest allowed glibc (default {DEFAULT_MAX_GLIBC})")
     args = parser.parse_args(argv)
     limit = tuple(int(part) for part in args.max_glibc.split("."))
-    report = scan_dir(args.dist_dir)
+    try:
+        report = scan_onefile(args.dist_dir) if args.dist_dir.is_file() else scan_dir(args.dist_dir)
+    except RuntimeError as error:
+        _say(f"无法检查 {args.dist_dir}：{error}。", sys.stderr)
+        return 2
     if not report:
         _say(f"未在 {args.dist_dir} 中找到引用 glibc 的 ELF 文件（目录错误或 objdump 不可用）。", sys.stderr)
         return 2

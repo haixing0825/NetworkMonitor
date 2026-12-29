@@ -93,6 +93,8 @@ build() {
 
     echo "[5/5] 校验 glibc 下限（最高 GLIBC_2.28）..."
     python scripts/check_glibc_floor.py --max-glibc 2.28 dist/NetworkMonitor
+    # 便携单文件：检查引导程序及其内部打包的全部动态库
+    python scripts/check_glibc_floor.py --max-glibc 2.28 dist/NetworkMonitor-portable
 }
 
 package() {

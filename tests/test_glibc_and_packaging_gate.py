@@ -69,6 +69,56 @@ class GlibcScanTests(unittest.TestCase):
             self.assertIn(b"GLIBC_2.34", out.buffer.getvalue())
 
 
+class OneFileTests(unittest.TestCase):
+    """The portable edition is one ELF file with all libraries packed behind it (V4.4)."""
+
+    def setUp(self) -> None:
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        try:
+            from PyInstaller.archive.writers import CArchiveWriter
+        except ImportError:
+            self.skipTest("needs PyInstaller")
+        if not sys.platform.startswith("linux") or not shutil.which("objdump"):
+            self.skipTest("needs Linux objdump")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.portable = Path(tmp.name) / "NetworkMonitor-portable"
+        library = next(path for path in map(Path, ("/bin/true", "/usr/bin/true")) if path.exists())
+        text = Path(tmp.name) / "readme"
+        text.write_text("GLIBC_9.99", encoding="utf-8")
+        package = Path(tmp.name) / "package.pkg"
+        CArchiveWriter(str(package), [("lib/true.so", str(library), True, "b"), ("readme.txt", str(text), True, "x")], "libpython3.12.so")
+        self.portable.write_bytes(library.read_bytes() + package.read_bytes())
+
+    def test_libraries_inside_are_looked_at(self) -> None:
+        from scripts.check_glibc_floor import main, scan_onefile
+
+        report = scan_onefile(self.portable)
+        self.assertEqual(sorted(path.name for path in report), ["NetworkMonitor-portable", "true.so"])
+        self.assertEqual(main([str(self.portable), "--max-glibc", "99.0"]), 0)
+        self.assertEqual(main([str(self.portable), "--max-glibc", "2.0"]), 1)
+
+    def test_what_cannot_be_looked_at_does_not_pass(self) -> None:
+        import sys
+        from unittest import mock
+
+        from scripts.check_glibc_floor import main
+
+        with mock.patch.dict(sys.modules, {"PyInstaller.archive.readers": None}):
+            self.assertEqual(main([str(self.portable), "--max-glibc", "99.0"]), 2)
+
+    def test_the_build_checks_both_editions(self) -> None:
+        from pathlib import Path
+
+        script = (Path(__file__).resolve().parents[1] / "scripts" / "build_kylin.sh").read_text(encoding="utf-8")
+        for product in ("dist/NetworkMonitor", "dist/NetworkMonitor-portable"):
+            self.assertIn(f"python scripts/check_glibc_floor.py --max-glibc 2.28 {product}\n", script)
+
+
 class WindowGateServerTests(unittest.TestCase):
     def test_gate_passes_when_a_client_does_the_full_cookie_flow(self) -> None:
         import re as _re

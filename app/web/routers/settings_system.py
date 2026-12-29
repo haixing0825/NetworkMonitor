@@ -7,19 +7,18 @@ import sys
 import threading
 from pathlib import Path
 from typing import Annotated, Any, Optional
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Body, HTTPException, Request
 
-from app.core import client_launcher
+from app.core import client_launcher, login_launcher
 from app.core.desktop_alert import as_bool
-from app.core.target_schema import LOG_LEVEL_LABELS, STARTUP_VIEW_LABELS, extract_host
+from app.core.target_schema import LOG_LEVEL_LABELS, STARTUP_VIEW_LABELS
 from app.core.web_server import exposed_without_password_message, is_loopback_host
 from app.integrations.notifiers import parse_custom_headers, render_custom_payload, test_single_channel
+from app.utils.address import AddressError
 from app.utils.autostart import set_autostart
 from app.utils.config import DEFAULT_SETTINGS, REDACTED_SETTING_KEYS
 from app.utils.database import MonitorDatabase
-from app.utils.netutil import is_safe_host_argument
 from app.utils.shortcut import create_desktop_shortcut
 from app.web.security_shared import SECRET_MASK, mask_settings_secrets, merge_masked_secrets
 
@@ -222,16 +221,10 @@ def build_settings_system_router(runtime: Any, edit_lock: threading.Lock | None 
             address = str(target.get("address") or "").strip()
         if not address:
             raise HTTPException(status_code=400, detail="缺少目标地址。")
-        if kind == "browser":
-            url = address if "://" in address else f"http://{extract_host(address)}"
-            if urlparse(url).scheme not in ("http", "https"):
-                raise HTTPException(status_code=400, detail="只能打开 http/https 地址。")
-            ok, message = client_launcher.open_url(url)
-        else:
-            host = extract_host(address)
-            if not is_safe_host_argument(host):
-                raise HTTPException(status_code=400, detail="主机地址不合法。")
-            ok, message = (client_launcher.launch_ssh if kind == "ssh" else client_launcher.launch_rdp)(host)
+        try:
+            ok, message = login_launcher.open_address(kind, address, client_launcher)
+        except AddressError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
         if not ok:
             raise HTTPException(status_code=400, detail=message)
         return {"ok": True, "message": message}
