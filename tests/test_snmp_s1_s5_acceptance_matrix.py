@@ -15,7 +15,6 @@ import shutil
 import sqlite3
 import tempfile
 import threading
-import time
 import unittest
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
@@ -501,7 +500,6 @@ class DeliveryMatrixTests(AcceptanceBase):
         with self.fake_collect(h, {"SW1": "warning", "SW2": "warning"}):
             plan = self.add_plan(h, refs=["chk1", "chk2"], name="分段重试", report_mode="detailed")
             self.tick(h)
-            run_id = self.run_of(h, plan)["run_id"]
             rows = self.run_of(h, plan)["deliveries"]
             self.assertEqual(len(rows), 2)
             h.notifier.outcomes = [SENT, DeliveryOutcome("failed", True, "连接失败")]
