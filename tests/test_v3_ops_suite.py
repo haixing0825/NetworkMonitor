@@ -115,7 +115,8 @@ class OpsMonthlyReportTests(unittest.TestCase):
             self.assertEqual(data["incidents"][0]["resolution"], "光模块松动已重新插拔")
             html_out = render_html_ops_report(data)
             self.assertIn("核心网管", html_out)
-            self.assertIn("光模块松动已重新插拔", html_out)
+            self.assertNotIn("光模块松动已重新插拔", html_out)  # V4.4: only when asked for
+            self.assertIn("光模块松动已重新插拔", render_html_ops_report(data, include_resolution=True))
 
     def test_ops_report_covers_the_whole_window_beyond_5000_samples(self) -> None:
         # Regression: a 60s-interval target produces ~43k samples in 30 days,

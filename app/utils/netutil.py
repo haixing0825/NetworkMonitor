@@ -22,3 +22,8 @@ def is_safe_host_argument(value: str, *, allow_user: bool = False) -> bool:
     text = str(value or "")
     pattern = _SAFE_HOST_RE if allow_user else _SAFE_PLAIN_HOST_RE
     return bool(pattern.fullmatch(text))
+
+
+def is_safe_username(value: str) -> bool:
+    """A plain account name that is safe as a CLI argument; one that begins with "-" would be an option."""
+    return bool(re.fullmatch(_USER_RE, str(value or "")))

@@ -22,6 +22,7 @@ from app.core.desktop_alert import as_bool
 from app.integrations import delivery
 from app.integrations.delivery import DeliveryOutcome, redact_secrets, scrub_error  # noqa: F401 - also imported from here
 from app.integrations.wechat import WeChatNotifier
+from app.utils.redaction import without_login
 
 # The key of a channel in the settings and interfaces, and its name in the log and on the health page.
 CHANNEL_LABELS = {"wechat": "企业微信", "dingtalk": "钉钉", "feishu": "飞书", "custom": "自定义Webhook"}
@@ -422,6 +423,7 @@ class MultiChannelNotifier:
     def send_markdown_detailed(self, content: str) -> DeliveryOutcome:
         """Send to every enabled channel, as an alert. ``sent``: at least one channel has it; ``failed``:
         certainly none has. For what became of it in each channel use ``send_channel_detailed``."""
+        content = without_login(content)  # the last place before it leaves this computer
         adapters = self._active_adapters()
         if not adapters:
             self.logger.warning("未配置任何已启用的 Webhook 通知渠道，跳过发送")
@@ -448,6 +450,7 @@ class MultiChannelNotifier:
     ) -> DeliveryOutcome:
         """Send to one channel, a key of CHANNEL_LABELS. A report that has to wait is not sent: failed,
         retryable, with the seconds to wait, and it is not in the log, because nothing was tried."""
+        content = without_login(content)
         label = CHANNEL_LABELS.get(channel_key)
         adapter = next((adapter for name, adapter in self._active_adapters() if name == label), None)
         if label is None or adapter is None:

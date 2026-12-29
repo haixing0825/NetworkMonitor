@@ -14,6 +14,7 @@ from typing import Any
 
 from app.core.desktop_alert import as_bool
 from app.core.identity import Triple, moved_keys
+from app.utils.redaction import redact_row, without_login
 from app.core.maintenance import is_target_muted
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.ops_reports import find_down_ancestor
@@ -42,6 +43,13 @@ _TOGETHER_NAME_BYTES = 2800  # in one message; WeCom takes 4096 bytes
 
 def _number(value: Any) -> float:
     return float(value) if isinstance(value, (int, float)) and 0 <= value < 1e9 else 0.0
+
+
+def _shown(target: dict[str, Any], result: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """For the text of a message only: what alerts are told apart by keeps the address as it is."""
+    texts = {name: result.get(name) for name in ("error_msg", "detail") if result.get(name)}
+    return {**target, **redact_row({"name": str(target["name"]), "address": str(target["address"])})}, \
+        {**result, **redact_row(texts, target["address"])}
 
 
 def _names_by_key(value: Any) -> dict[str, str]:
@@ -1013,6 +1021,7 @@ class AlertEngine:
     @staticmethod
     def _failure_message(target: dict[str, Any], result: dict[str, Any], failures: int | None) -> str:
         """``failures`` None: the first notice after maintenance, which did not count them."""
+        target, result = _shown(target, result)
         detail_line = f"> **详情**：{result['detail']}\n" if result.get("detail") else ""
         return (
             "# <font color=\"warning\">网哨告警</font>\n"
@@ -1027,6 +1036,7 @@ class AlertEngine:
 
     @staticmethod
     def _recovery_message(target: dict[str, Any], result: dict[str, Any]) -> str:
+        target, result = _shown(target, result)
         detail_line = f"> **详情**：{result['detail']}\n" if result.get("detail") else ""
         return (
             "# <font color=\"info\">网哨恢复</font>\n"
@@ -1043,21 +1053,22 @@ class AlertEngine:
         listed = "、".join(names[:_PLATFORM_LIST_LIMIT])
         if len(names) > _PLATFORM_LIST_LIMIT:
             listed += f" 等 {len(names) - _PLATFORM_LIST_LIMIT} 项"
+        listed = without_login(listed)
         prefix = "【平台事件】" if action == "open" else "【平台恢复】"
         # Closing an event whose open notification never arrived: say what it was.
         missed = "（此前的平台事件通知未能送达）\n" if action == "close" and not event.open_notified \
             and not event.in_flight else ""
         # Over does not mean everything is fine: some may fail for another reason, or be too few.
         left = event.remaining if action == "close" else ()
-        still = f"> **仍无法采集**：{'、'.join(left[:_PLATFORM_LIST_LIMIT])}" \
+        still = f"> **仍无法采集**：{'、'.join(without_login(left[:_PLATFORM_LIST_LIMIT]))}" \
                 f"{f' 等 {len(left) - _PLATFORM_LIST_LIMIT} 项' if len(left) > _PLATFORM_LIST_LIMIT else ''}\n" \
             if left else ""
         unseen = event.unseen if action == "close" else ()
-        silent = f"> **重启后尚无检测结果**：{'、'.join(unseen[:_PLATFORM_LIST_LIMIT])}" \
+        silent = f"> **重启后尚无检测结果**：{'、'.join(without_login(unseen[:_PLATFORM_LIST_LIMIT]))}" \
                  f"{f' 等 {len(unseen) - _PLATFORM_LIST_LIMIT} 项' if len(unseen) > _PLATFORM_LIST_LIMIT else ''}\n" \
             if unseen else ""
         return (
-            f"{prefix}{event.title}\n"
+            f"{prefix}{without_login(event.title)}\n"
             f"{missed}"
             f"> **受影响检查项**：{listed or '-'}\n"
             f"{still}"
@@ -1067,6 +1078,7 @@ class AlertEngine:
 
     @staticmethod
     def _together_message(names: list[str]) -> str:
+        names = without_login(names)
         return (
             "# <font color=\"warning\">网哨告警</font>\n"
             f"> **说明**：维护已结束，以下 **{len(names)}** 台设备仍未恢复\n"
@@ -1076,6 +1088,7 @@ class AlertEngine:
 
     @staticmethod
     def _correlation_message(names: list[str], check_time: str) -> str:
+        names = without_login(names)
         listed = "、".join(names[:10]) + (f" 等 {len(names)} 台" if len(names) > 10 else "")
         return (
             "# <font color=\"warning\">网哨关联告警（防刷屏合并）</font>\n"
@@ -1087,6 +1100,8 @@ class AlertEngine:
 
     @staticmethod
     def _warning_message(target: dict[str, Any], result: dict[str, Any], warnings: list[str]) -> str:
+        warnings = redact_row({"warnings": warnings}, target["address"])["warnings"]
+        target, result = _shown(target, result)
         joined = "；".join(warnings)
         return (
             "# <font color=\"warning\">网哨资源 / 性能预警</font>\n"

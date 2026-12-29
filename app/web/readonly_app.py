@@ -21,8 +21,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from app.core.snmp_inspection import RULE_PREFIX as SNMP_INSPECTION_RULES
-from app.core.assets import collect_warranty_warnings
 from app.core.ops_reports import build_ops_report_data
+from app.core.public_view import PublicView, no_incidents
 from app.core.topology import build_topology_graph
 from app.core.web_server import _render_dashboard_html, _render_login_html, is_loopback_host
 from app.version import APP_AUTHOR, APP_VERSION
@@ -32,8 +32,7 @@ from app.web.security_shared import (
     PinSessionGuard,
     content_security_policy,
     read_capped_form,
-    sanitize_lan_targets,
-    sanitize_lan_topology,
+    sanitize_target_rows,
     spa_content_security_policy,
 )
 
@@ -177,49 +176,35 @@ def create_readonly_app(
     @app.get("/api/overview", dependencies=[Depends(require_session)])
     def overview() -> dict[str, Any]:
         current = state()
-        targets = list(current.get("targets") or [])
-        settings = dict(current.get("settings") or {})
-        snapshot = current.get("snapshot") or {}
-        counts = snapshot.get("status_counts") or {"total": len(targets), "up": 0, "down": 0, "unknown": len(targets)}
-        known = int(counts.get("up", 0)) + int(counts.get("down", 0))
-        availability = f"{int(counts.get('up', 0)) / known * 100:.1f}%" if known else "--"
-        warn_days = max(0, int(settings.get("warranty_warn_days", 30) or 0))
+        view = PublicView(list(current.get("targets") or []))
         return {
             "version": APP_VERSION,
             "author": APP_AUTHOR,
             "monitoring_running": bool(current.get("monitoring_running", False)),
             "paused": bool(current.get("paused", False)),
             "paused_at": current.get("paused_at"),
-            "generated_at": snapshot.get("generated_at", ""),
-            "status_counts": counts,
-            "availability": availability,
-            "today_inspection": snapshot.get("today_inspection") or {},
-            # 24h aggregates for the wall's heatmap; names are already public on /api/targets.
-            "trends": snapshot.get("trends") or [],
-            "hourly_history": snapshot.get("hourly_history") or {"hours": [], "buckets": []},
-            "warranty_warnings": [
-                {k: v for k, v in item.items() if k != "owner"}
-                for item in collect_warranty_warnings(targets, warn_days=warn_days)
-            ],
+            **view.overview(current.get("snapshot") or {}, dict(current.get("settings") or {})),
         }
 
     @app.get("/api/targets", dependencies=[Depends(require_session)])
     def targets_view() -> list[dict[str, Any]]:
         current = state()
         targets = list(current.get("targets") or [])
-        rows = sanitize_lan_targets(targets, current.get("snapshot"))
+        rows = sanitize_target_rows(targets, current.get("snapshot"))
         maintenance = current.get("maintenance") or {}
         for row in rows:
             row["maintenance"] = maintenance.get(row["key"])
             row["muted"] = row["maintenance"] is not None
-        return annotate_rows(rows, targets, dict(current.get("settings") or {}))
+        # The keys are changed last: maintenance and warnings are found by the inner ones.
+        return PublicView(targets).rows(annotate_rows(rows, targets, dict(current.get("settings") or {})))
 
     @app.get("/api/topology", dependencies=[Depends(require_session)])
     def topology() -> dict[str, Any]:
         current = state()
         settings = dict(current.get("settings") or {})
-        return sanitize_lan_topology(build_topology_graph(
-            list(current.get("targets") or []),
+        targets = list(current.get("targets") or [])
+        return PublicView(targets).topology(build_topology_graph(
+            targets,
             current.get("snapshot"),
             saved_positions=current.get("topology_positions") or {},
             slow_threshold_ms=int(settings.get("slow_warning_threshold_ms", 0) or 0),
@@ -229,12 +214,14 @@ def create_readonly_app(
     def platform_events() -> dict[str, Any]:
         """What the monitor cannot check, by name. The rule keys stay here: they hold addresses. So do the
         events of the SNMP inspection: they are for this computer only, and name its plans."""
-        database = state().get("database")
+        current = state()
+        database = current.get("database")
+        view = PublicView(list(current.get("targets") or []))
 
         def rows(**which: bool) -> list[dict[str, Any]]:
             found = database.list_platform_events(
                 limit=RECENT_PLATFORM_EVENTS, without_prefix=SNMP_INSPECTION_RULES, **which) if database is not None else []
-            return [{name: row[name] for name in ("title", "affected", "opened_at", "closed_at")} for row in found]
+            return view.platform_events(found)
 
         return {"open": rows(open_only=True), "recent": rows(closed_only=True)}
 
@@ -246,8 +233,8 @@ def create_readonly_app(
 
         def produce() -> dict[str, Any]:
             if database is None:
-                return {"days": 7, "total_incidents": 0, "overall_availability": None, "incidents": []}
-            return build_ops_report_data(database, targets, days=7)
+                return no_incidents()
+            return PublicView(targets).incidents(build_ops_report_data(database, targets, days=7))
 
         return incidents_cache.get(produce)
 

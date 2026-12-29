@@ -40,6 +40,7 @@ from app.core.storage_guard import StorageGuard
 from app.core.watchdog import SchedulerWatchdog
 from app.integrations.notifiers import scrub_error
 from app.utils.database import MonitorDatabase
+from app.utils.redaction import redact_text, safe_address, without_login
 
 TRAY_REFRESH_MIN_INTERVAL_SECONDS = 2.0
 SUBSCRIBER_QUEUE_SIZE = 1000
@@ -292,7 +293,7 @@ class MonitorRuntime:
                 self._storage_errors = {**self._storage_errors, key: storage_error}
                 self._last_storage_failure = {
                     "time": datetime.now().isoformat(timespec="seconds"),
-                    "target": str(current.get("name") or ""), "error": scrub_error(storage_error),
+                    "target": redact_text(str(current.get("name") or ""), current.get("address")), "error": scrub_error(storage_error),
                 }
             else:
                 self.storage.saved()
@@ -339,14 +340,14 @@ class MonitorRuntime:
         settings: dict[str, Any],
         was_alerting: bool,
     ) -> None:
-        name = str(target.get("name") or "未知目标")
-        address = str(target.get("address") or "")
+        real = str(target.get("address") or "")
+        name, address = redact_text(str(target.get("name") or "未知目标"), real), safe_address(real)
         flash_enabled = as_bool(settings.get("desktop_alert_flash_enabled", True))
         if transition == "alert":
             if as_bool(settings.get("desktop_alert_sound_enabled", True)):
                 play_alert_beep(self.logger)
             if flash_enabled:
-                detail = str(result.get("error_msg") or "连接失败")
+                detail = redact_text(str(result.get("error_msg") or "连接失败"), real)
                 self._notify_tray("网络断开告警", f"{name} {address}\n{detail}".strip())
             self.logger.warning("本机声光告警：%s（%s）", name, address)
         elif transition == "recovery" and was_alerting:
@@ -361,7 +362,7 @@ class MonitorRuntime:
     def _notify_tray(self, title: str, message: str) -> None:
         notify = getattr(self.tray, "notify", None)
         if callable(notify):
-            notify(title, message)
+            notify(without_login(title), without_login(message))
 
     def _handle_inspection(self, event_type: str, event: dict[str, Any]) -> None:
         state: dict[str, Any] = {"status": event_type.removeprefix("inspection_")}

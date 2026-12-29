@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from app.core.maintenance import absorb_muted_until
+from app.utils.address import strip_login
 from app.utils.fs_retry import replace_with_retry
+from app.utils.redaction import redact_text
 
 
 CONFIG_VERSION = 3
@@ -393,6 +395,40 @@ class ConfigManager:
             pass
 
 
+def _without_logins(
+    targets: list[dict[str, Any]], settings: dict[str, Any], layout: dict[str, dict[str, float]] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, dict[str, float]] | None]:
+    """Addresses without their logins, but still addresses: the bundle can be taken in again. What refers to
+    a target by its name or key (parent, map, maintenance, open questions) follows."""
+    def key(target: dict[str, Any]) -> str:
+        return f"{target.get('name', '')}|{target.get('address', '')}|{target.get('check_type', '')}"
+
+    def cleaned(row: dict[str, Any]) -> dict[str, Any]:
+        address = str(row.get("address") or "")
+        return {**redact_text(row, address), "address": strip_login(address)}
+
+    safe, names, keys = [], {}, {}
+    for target in targets:
+        shown = cleaned(target)
+        if isinstance(target.get("unclaimed"), list):
+            shown["unclaimed"] = [cleaned(mark) if isinstance(mark, dict) else mark for mark in target["unclaimed"]]
+        base, number = shown.get("name", ""), 2
+        while shown.get("name") != target.get("name") and shown["name"] in names.values():
+            shown["name"], number = f"{base} {number}", number + 1
+        names[str(target.get("name", ""))] = shown.get("name", "")
+        keys[key(target)] = key(shown)
+        safe.append(shown)
+    for shown, target in zip(safe, targets, strict=True):
+        if target.get("parent") in names:
+            shown["parent"] = names[target["parent"]]
+    windows = settings.get("maintenance_windows")
+    if isinstance(windows, list):
+        settings = {**settings, "maintenance_windows": [
+            {**redact_text(window), "ref": keys.get(str(window.get("ref")), redact_text(window.get("ref")))} if isinstance(window, dict) else window
+            for window in windows]}
+    return safe, settings, {names.get(name, name): place for name, place in layout.items()} if layout else layout
+
+
 def export_config_bundle(
     destination: Path,
     targets: list[dict[str, Any]],
@@ -405,6 +441,7 @@ def export_config_bundle(
     safe_targets = deepcopy(targets)
     safe_settings = deepcopy(settings)
     if redact_secrets:
+        safe_targets, safe_settings, topology_layout = _without_logins(safe_targets, safe_settings, topology_layout)
         for key in REDACTED_SETTING_KEYS:
             if key in safe_settings:
                 safe_settings[key] = ""
@@ -412,7 +449,7 @@ def export_config_bundle(
             if isinstance(window, dict):
                 window["note"] = ""  # free text: may name people
         for item in safe_targets:
-            for key in REDACTED_TARGET_KEYS:
+            for key in (*REDACTED_TARGET_KEYS, "notes"):  # notes are free text as well
                 if key in item:
                     item[key] = ""
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as zf:

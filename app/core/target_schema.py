@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlparse
 
 from app.core.desktop_alert import as_bool
+from app.utils.address import AddressError, bare_host, check_new_address
 
 DEVICE_ROLE_LABELS = {"switch": "交换机", "server": "服务器", "other": "其他"}
 DEVICE_ROLE_VALUES = {label: value for value, label in DEVICE_ROLE_LABELS.items()}
@@ -17,20 +17,8 @@ DEFAULT_GROUP = "默认"
 
 
 def extract_host(address: str) -> str:
-    """Extract a bare hostname or IP from a URL, host:port, or [IPv6]:port."""
-    text = str(address or "").strip()
-    if not text:
-        return ""
-    if "://" in text:
-        parsed = urlparse(text)
-        return parsed.hostname or text
-    if text.startswith("[") and "]" in text:
-        return text[1 : text.index("]")]
-    if text.count(":") == 1:
-        host, port = text.rsplit(":", 1)
-        if port.isdigit():
-            return host.strip()
-    return text
+    """The bare hostname or IP of a URL, host:port, or [IPv6]:port; what cannot be read is returned as it is."""
+    return bare_host(address)
 
 
 def normalize_target(raw: dict[str, Any]) -> dict[str, Any]:
@@ -126,12 +114,18 @@ def parse_batch_targets(
             entries = expand_ip_range(address)
 
         if check_type not in SUPPORTED_CHECK_TYPES:
-            errors.append(f"第 {line_no} 行：不支持的检测类型 '{check_type}'")
+            # A comma in a password ends up here: then the "type" is a part of it.
+            errors.append(f"第 {line_no} 行：不支持的检测类型" + (f" '{check_type}'" if "@" not in raw_line else ""))
             continue
 
         for entry_name, entry_addr in entries:
             if not entry_name or not entry_addr:
                 errors.append(f"第 {line_no} 行：名称或地址为空")
+                continue
+            try:
+                check_new_address(entry_addr)
+            except AddressError as error:
+                errors.append(f"第 {line_no} 行：{error}")
                 continue
             line = (entry_name, entry_addr, check_type) if same_names else entry_name
             if line in seen:
@@ -171,12 +165,15 @@ def validate_target(
     *,
     existing_names: set[str] | frozenset[str] = frozenset(),
     require_name: bool = True,
+    unchanged_address: str | None = None,
 ) -> dict[str, Any]:
     """Validate a target draft from the web UI and return it normalized.
 
     Applies the rules of the desktop target dialog, plus a host check so an
     address can never be read as a command-line option by ping/snmp tools.
-    Raises ``ValueError`` with a user-facing Chinese message.
+    ``unchanged_address``: of a target that is there already; as long as it stays, an old
+    address with a login can be saved. Raises ``ValueError`` with a user-facing Chinese
+    message that does not repeat the address.
     """
     from app.core.assets import validate_warranty_date
     from app.utils.netutil import is_safe_host_argument
@@ -193,6 +190,8 @@ def validate_target(
         raise ValueError("目标地址不能为空。")
     if value["check_type"] not in SUPPORTED_CHECK_TYPES:
         raise ValueError(f"不支持的检测类型：{value['check_type']}")
+    if value["address"] != str(unchanged_address or "").strip():
+        check_new_address(value["address"])
     if not is_safe_host_argument(extract_host(value["address"])):
         raise ValueError("目标地址只能包含字母、数字、点、横线、下划线和冒号，且不能以横线开头。")
     value["interval"] = _as_int(value.get("interval", 60), "检测间隔")

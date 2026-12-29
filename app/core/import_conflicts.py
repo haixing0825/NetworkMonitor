@@ -8,9 +8,10 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
 
 from app.core.identity import IDS, LEDGER_FIELDS, Triple, new_id, triple_of, valid_id, without_ids
+from app.utils.address import bare_host
+from app.utils.redaction import redact_row
 
 Target = dict[str, Any]
 KINDS = {
@@ -36,18 +37,11 @@ class Conflict:
         actions = [*([UPDATE] if present and self.kind != "other_protocol" else []), SAME_ASSET, SEPARATE, UNCLAIMED,
                    *([SKIP] if skip else [])]
         return {"kind": self.kind, "label": KINDS[self.kind], "key": "|".join(triple_of(self.other)), "actions": actions,
-                **{name: str(self.other.get(name, "")) for name in ("name", "address", "check_type")}}
+                **redact_row({name: str(self.other.get(name, "")) for name in ("name", "address", "check_type")})}
 
 
 def host_of(target: Target) -> str:
-    address = str(target.get("address", "")).strip().lower()
-    if "://" in address:
-        try:
-            return urlsplit(address).hostname or address
-        except ValueError:
-            return address
-    host, _colon, port = address.partition(":")
-    return host if port.isdigit() else address
+    return bare_host(str(target.get("address", "")).strip().lower())
 
 
 def _kind(new: Target, other: Target) -> str | None:
@@ -134,7 +128,7 @@ def claimed(target: Target) -> Target:
 
 
 def unclaimed_view(target: Target) -> list[dict[str, str]]:
-    return [{"label": KINDS[item["kind"]], **{name: value for name, value in item.items() if name != "asset_id"}}
+    return [{"label": KINDS[item["kind"]], **redact_row({name: value for name, value in item.items() if name != "asset_id"})}
             for item in marks_of(target)]
 
 

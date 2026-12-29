@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 import requests
 
 from app.core.result_kinds import DNS_FAIL, INTERNAL, OK, REFUSED, TIMEOUT, make_result
+from app.utils.address import has_login
+from app.utils.redaction import redact_text
 
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
@@ -166,7 +168,7 @@ def check(
     try:
         requests.Request("GET", url).prepare()
     except (requests.exceptions.RequestException, ValueError) as error:
-        return make_result(INTERNAL, error_msg=str(error))
+        return make_result(INTERNAL, error_msg="网址格式无效，无法解析主机或端口" if has_login(address) else str(error))
     check_tls = _as_bool(verify_tls)
     try:
         start = time.perf_counter()
@@ -203,8 +205,9 @@ def check(
         return result
     except (requests.RequestException, ValueError) as error:
         # ValueError covers urllib3 LocationParseError from a server's broken redirect.
+        message = str(redact_text(str(error), address))
         if _is_dns_failure(error):
-            return make_result(DNS_FAIL, error_msg=str(error))
+            return make_result(DNS_FAIL, error_msg=message)
         if isinstance(error, requests.Timeout):
-            return make_result(TIMEOUT, error_msg=str(error))
-        return make_result(REFUSED, error_msg=str(error))
+            return make_result(TIMEOUT, error_msg=message)
+        return make_result(REFUSED, error_msg=message)

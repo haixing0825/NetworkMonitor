@@ -24,6 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 
 from app.core.assets import collect_warranty_warnings
 from app.core.topology import build_topology_graph
+from app.utils.redaction import redact_shown
 from app.version import APP_VERSION
 from app.web.local_auth import LocalAuthManager
 from app.web.readonly_app import (
@@ -225,6 +226,8 @@ def create_local_app(
         counts = dashboard.get("status_counts") or {}
         known = int(counts.get("up", 0)) + int(counts.get("down", 0))
         overview = {k: v for k, v in dashboard.items() if k != "targets"}
+        for part in ("exceptions", "trends"):
+            overview[part] = [redact_shown(row) for row in overview.get(part) or []]
         overview["availability"] = round(int(counts.get("up", 0)) / known * 100, 1) if known else None
         warn_days = max(0, int(settings.get("warranty_warn_days", 30) or 0))
         return {

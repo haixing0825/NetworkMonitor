@@ -8,6 +8,7 @@ from typing import Any
 
 from app.core.availability import Shares, mean_summary, percent_text
 from app.utils.database import MonitorDatabase
+from app.utils.redaction import redact_text, safe_address
 from app.version import APP_AUTHOR, APP_COPYRIGHT, APP_NAME, APP_VERSION
 
 BASELINE_STATE_KEY = "maintenance_baseline_json"
@@ -219,9 +220,15 @@ _SHARE_COLUMNS = (
 )
 
 
-def render_html_ops_report(data: dict[str, Any]) -> str:
-    """Render a self-contained printable HTML operations report."""
+def render_html_ops_report(data: dict[str, Any], *, include_resolution: bool = False) -> str:
+    """Render a self-contained printable HTML operations report.
+
+    It is made to be passed on: no logins, and the users' own conclusions only with ``include_resolution``."""
     esc = html.escape
+
+    def about(row: dict[str, Any], field: str) -> str:
+        return esc(str(redact_text(str(row.get(field) or ""), row.get("address"))))
+
     means = data.get("overall") or {"availability": data.get("overall_availability")}
     overall = percent_text(means.get("availability"))
     others = "｜".join(f"{label} {percent_text(means.get(name))}" for name, label in _SHARE_COLUMNS[1:])
@@ -231,7 +238,7 @@ def render_html_ops_report(data: dict[str, Any]) -> str:
         shares = "".join(f"<td>{percent_text(t.get(name))}</td>" for name, _label in _SHARE_COLUMNS)
         lat_str = "--" if t["avg_latency"] is None else f"{t['avg_latency']:.1f} ms"
         target_row_list.append(
-            f"<tr><td>{esc(t['name'])}{'' if t.get('enabled', True) else '（已停用）'}</td><td>{esc(t['group'])}</td><td>{esc(t['address'])}</td>"
+            f"<tr><td>{about(t, 'name')}{'' if t.get('enabled', True) else '（已停用）'}</td><td>{about(t, 'group')}</td><td>{esc(safe_address(t['address']))}</td>"
             f"<td>{esc(t['check_type'])}</td>{shares}<td>{lat_str}</td><td>{t['outages']}</td></tr>"
         )
     target_rows = "\n".join(target_row_list)
@@ -241,13 +248,13 @@ def render_html_ops_report(data: dict[str, Any]) -> str:
         dur_str = "进行中" if i["duration_minutes"] is None else f"{i['duration_minutes']} 分钟"
         rec_str = (i["recovered_at"] or "未恢复").replace("T", " ")
         incident_row_list.append(
-            f"<tr><td>{esc(i['name'])}</td><td>{esc(i['started_at'].replace('T', ' '))}</td>"
+            f"<tr><td>{about(i, 'name')}</td><td>{esc(i['started_at'].replace('T', ' '))}</td>"
             f"<td>{esc(rec_str)}</td><td>{dur_str}</td>"
-            f"<td>{esc(i['error_msg'])}</td><td>{esc(i.get('resolution') or '-')}</td></tr>"
+            f"<td>{about(i, 'error_msg')}</td>" + (f"<td>{about(i, 'resolution') or '-'}</td>" if include_resolution else "") + "</tr>"
         )
     incident_rows = (
         "\n".join(incident_row_list)
-        or '<tr><td colspan="6" style="text-align:center;color:#16854B;">统计周期内无故障事件记录</td></tr>'
+        or f'<tr><td colspan="{6 if include_resolution else 5}" style="text-align:center;color:#16854B;">统计周期内无故障事件记录</td></tr>'
     )
 
     return f"""<!DOCTYPE html>
@@ -287,9 +294,9 @@ def render_html_ops_report(data: dict[str, Any]) -> str:
     <thead><tr><th>名称</th><th>分组</th><th>地址</th><th>类型</th>{share_heads}<th>平均延迟</th><th>故障次数</th></tr></thead>
     <tbody>{target_rows}</tbody>
   </table>
-  <h2>故障事件复盘清单</h2>
+  <h2>{'故障事件复盘清单' if include_resolution else '故障事件清单'}</h2>
   <table>
-    <thead><tr><th>目标</th><th>开始时间</th><th>恢复时间</th><th>持续时长</th><th>错误信息</th><th>处理结论 / 备注</th></tr></thead>
+    <thead><tr><th>目标</th><th>开始时间</th><th>恢复时间</th><th>持续时长</th><th>错误信息</th>{'<th>处理结论 / 备注</th>' if include_resolution else ''}</tr></thead>
     <tbody>{incident_rows}</tbody>
   </table>
   <div style="margin-top:24px;padding-top:12px;border-top:1px solid #E2E8F0;color:#64748B;font-size:12px;display:flex;justify-content:space-between;">

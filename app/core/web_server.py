@@ -15,8 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from app.core.assets import collect_warranty_warnings
 from app.core.ops_reports import build_ops_report_data
+from app.core.public_view import PublicView, no_incidents
 from app.core.topology import build_topology_graph
 from app.version import APP_AUTHOR, APP_COPYRIGHT, APP_NAME, APP_VERSION
 
@@ -33,11 +33,12 @@ _MAX_LOGIN_BODY_BYTES = 4096
 _STATE_CACHE_SECONDS = 3.0
 _INCIDENTS_CACHE_SECONDS = 60.0
 
-# Only non-sensitive display fields are ever exposed by the read-only Web API.
+# Only non-sensitive display fields are ever exposed by the read-only Web API. Keys and logins are taken
+# out after that: see app.core.public_view, which has the final word.
 _SAFE_TARGET_FIELDS = (
     "key", "name", "address", "check_type", "device_role", "group", "parent",
     "status", "stale", "latency", "error_msg", "check_time", "detail", "metrics",
-    "error_kind", "error_kind_label", "asset_tag", "location", "owner", "warranty_until",
+    "error_kind", "error_kind_label", "asset_tag", "location", "warranty_until",
 )
 
 
@@ -76,7 +77,6 @@ def sanitize_target_rows(
             "error_kind_label": str(snap.get("error_kind_label") or ""),
             "asset_tag": str(target.get("asset_tag") or ""),
             "location": str(target.get("location") or ""),
-            "owner": str(target.get("owner") or ""),
             "warranty_until": str(target.get("warranty_until") or ""),
         }
         cleaned.append({k: merged[k] for k in _SAFE_TARGET_FIELDS if k in merged})
@@ -309,7 +309,7 @@ def _render_dashboard_html(*, auth_enabled: bool, script_nonce: str = "") -> str
     <div class="panel" style="overflow:auto;">
       <h2><span>近 7 天故障事件归档</span><span class="sub" id="inc-summary"></span></h2>
       <table>
-        <thead><tr><th>目标</th><th>开始时间</th><th>恢复时间</th><th>持续时长</th><th>错误信息</th><th>处理结论</th></tr></thead>
+        <thead><tr><th>目标</th><th>开始时间</th><th>恢复时间</th><th>持续时长</th><th>错误信息</th></tr></thead>
         <tbody id="inc-body"></tbody>
       </table>
     </div>
@@ -408,7 +408,7 @@ function renderTargets() {{
   const rows = STATE.targets.filter(t => {{
     if (st && t.status !== st) return false;
     if (!q) return true;
-    const hay = [t.name, t.group, t.address, t.location, t.asset_tag, t.owner, t.detail, t.error_msg].join(' ').toLowerCase();
+    const hay = [t.name, t.group, t.address, t.location, t.asset_tag, t.detail, t.error_msg].join(' ').toLowerCase();
     return hay.includes(q);
   }});
   document.getElementById('t-body').innerHTML = rows.map(t => {{
@@ -438,9 +438,8 @@ function renderIncidents() {{
         <td>${{esc((i.recovered_at||'未恢复').replace('T',' '))}}</td>
         <td>${{i.duration_minutes == null ? '进行中' : i.duration_minutes + ' 分钟'}}</td>
         <td style="color:var(--bad);">${{esc(i.error_msg||'-')}}</td>
-        <td>${{esc(i.resolution||'-')}}</td>
       </tr>`).join('')
-    : '<tr><td colspan="6" style="text-align:center;color:var(--ok);">统计周期内无故障事件记录</td></tr>';
+    : '<tr><td colspan="5" style="text-align:center;color:var(--ok);">统计周期内无故障事件记录</td></tr>';
 }}
 
 function renderTopology(autoFit) {{
@@ -598,9 +597,9 @@ class ReadOnlyWebDashboardServer:
             if self._incidents_cache is not None and now - self._incidents_cache[0] < _INCIDENTS_CACHE_SECONDS:
                 return self._incidents_cache[1]
             if database is not None:
-                report = build_ops_report_data(database, targets, days=7)
+                report = PublicView(targets).incidents(build_ops_report_data(database, targets, days=7))
             else:
-                report = {"days": 7, "total_incidents": 0, "overall_availability": None, "incidents": []}
+                report = no_incidents()
             self._incidents_cache = (now, report)
             return report
 
@@ -772,26 +771,16 @@ class ReadOnlyWebDashboardServer:
                 running = bool(state.get("monitoring_running", False))
 
                 if path == "/api/overview":
-                    counts = (snapshot or {}).get("status_counts") or {
-                        "total": len(targets), "up": 0, "down": 0, "unknown": len(targets),
-                    }
-                    known = int(counts.get("up", 0)) + int(counts.get("down", 0))
-                    avail = f"{int(counts.get('up', 0)) / known * 100:.1f}%" if known else "--"
-                    warn_days = max(0, int(settings.get("warranty_warn_days", 30) or 0))
                     self._send_json({
                         "version": APP_VERSION,
                         "author": APP_AUTHOR,
                         "monitoring_running": running,
-                        "generated_at": (snapshot or {}).get("generated_at", ""),
-                        "status_counts": counts,
-                        "availability": avail,
-                        "today_inspection": (snapshot or {}).get("today_inspection") or {},
-                        "warranty_warnings": collect_warranty_warnings(targets, warn_days=warn_days),
+                        **PublicView(targets).overview(snapshot or {}, settings),
                     })
                     return
 
                 if path == "/api/targets":
-                    self._send_json(sanitize_target_rows(targets, snapshot))
+                    self._send_json(PublicView(targets).rows(sanitize_target_rows(targets, snapshot)))
                     return
 
                 if path == "/api/topology":
@@ -801,7 +790,7 @@ class ReadOnlyWebDashboardServer:
                         saved_positions=positions,
                         slow_threshold_ms=int(settings.get("slow_warning_threshold_ms", 0) or 0),
                     )
-                    self._send_json(graph)
+                    self._send_json(PublicView(targets).topology(graph))
                     return
 
                 if path == "/api/incidents":

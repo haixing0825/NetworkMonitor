@@ -6,6 +6,7 @@ from collections import defaultdict, deque
 from typing import Any
 
 from app.core.ops_reports import find_down_ancestor
+from app.utils.redaction import redact_text, safe_address
 
 _UPLINK_NOTE_RE = re.compile(r"上联口[:：]\s*([^\n；;]+)")
 
@@ -133,10 +134,13 @@ def build_topology_graph(
 
         pos = saved.get(name) or auto_pos.get(name) or {"x": 200.0, "y": 100.0}
         node_state_map[name] = visual_state
+        address = str(target.get("address") or "")
         nodes.append(
             {
                 "name": name,
-                "address": str(target.get("address") or ""),
+                "key": f"{name}|{address}|{target.get('check_type', '')}",
+                "name_display": redact_text(name, address),  # ``name`` is what positions and lines go by
+                "address": safe_address(address),
                 "check_type": str(target.get("check_type") or "ping").lower(),
                 "device_role": str(target.get("device_role") or "other"),
                 "group": str(target.get("group") or "默认"),
@@ -145,8 +149,8 @@ def build_topology_graph(
                 "y": float(pos["y"]),
                 "state": visual_state,
                 "latency": latency,
-                "error_msg": str(snap.get("error_msg") or ""),
-                "detail": str(snap.get("detail") or ""),
+                "error_msg": redact_text(str(snap.get("error_msg") or ""), address),
+                "detail": redact_text(str(snap.get("detail") or ""), address),
                 "down_ancestor": down_ancestor or "",
                 "asset_tag": str(target.get("asset_tag") or ""),
                 "location": str(target.get("location") or ""),
@@ -174,7 +178,7 @@ def build_topology_graph(
                 "source": parent,
                 "target": name,
                 "state": edge_state,
-                "label": _extract_uplink_label(str(target.get("notes") or "")),
+                "label": redact_text(_extract_uplink_label(str(target.get("notes") or "")), target.get("address")),
             }
         )
 

@@ -7,6 +7,7 @@ from typing import Any
 
 from app.core.availability import Shares, combined, describe
 from app.core.assets import collect_warranty_warnings
+from app.utils.redaction import redact_text, safe_address
 
 _MAX_EXCEPTIONS = 20
 _WECOM_LIMIT = 4000
@@ -26,7 +27,7 @@ def _collect_resource_and_cert_notices(targets: list[dict[str, Any]], settings: 
         detail = str(item.get("detail") or "")
         if not detail:
             continue
-        name = str(item.get("name") or item.get("target_name") or "-")
+        name = redact_text(str(item.get("name") or item.get("target_name") or "-"), item.get("address"))
         flags: list[str] = []
         cert_m = re.search(r"证书剩\s*(-?\d+)\s*天", detail)
         if tls_lim > 0 and cert_m and int(cert_m.group(1)) <= tls_lim:
@@ -125,7 +126,8 @@ def build_daily_report(
             name = exc.get("name", exc.get("target_name", ""))
             addr = exc.get("address", exc.get("target_addr", ""))
             ctype = str(exc.get("check_type", "")).upper()
-            error = exc.get("error_msg", "") or ""
+            error = redact_text(exc.get("error_msg", "") or "", addr)
+            name, addr = redact_text(name, addr), safe_address(addr)
             first = first_failures.get(key, "")
             first_label = ""
             if first:

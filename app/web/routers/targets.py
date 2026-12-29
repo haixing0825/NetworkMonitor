@@ -24,7 +24,9 @@ from app.core.import_conflicts import (
 )
 from app.core.target_probe import extract_snmp_sys_name, probe_target_once
 from app.core.target_schema import normalize_target, parse_batch_targets, validate_target
+from app.utils.address import LOGIN_REFUSED, has_login
 from app.utils.database import MonitorDatabase, downsample_history, extract_status_transitions
+from app.utils.redaction import redact_shown, redact_text, safe_address
 from app.web.derived_state import annotate_rows
 from app.web.routers.maintenance import moved_windows, stored_windows, with_windows
 from app.web.security_shared import mask_target_secrets, restore_target_secrets
@@ -49,6 +51,13 @@ def target_key(target: dict[str, Any]) -> str:
 
 def _draft_fields(body: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in body.items() if k in TARGET_FIELDS}
+
+
+def with_real_address(draft: dict[str, Any], original: dict[str, Any] | None) -> dict[str, Any]:
+    """The page only knows ``***@`` for the login of an old address; sent back as it was, it means no change."""
+    if original and str(draft.get("address") or "").strip() == safe_address(original.get("address")):
+        return {**draft, "address": original.get("address")}
+    return draft
 
 
 def _bad_request(error: Exception) -> HTTPException:
@@ -86,7 +95,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
     def with_asset(shown: dict[str, Any], targets: list[dict[str, Any]]) -> dict[str, Any]:
         """The other checks of the same device."""
         shown["asset_checks"] = [
-            {"key": target_key(t), "name": t["name"], "address": t["address"], "check_type": t["check_type"]}
+            {"key": target_key(t), "name": t["name"], "address": safe_address(t["address"]), "check_type": t["check_type"]}
             for t in targets if t.get("asset_id") and t.get("asset_id") == shown.get("asset_id") and target_key(t) != shown["key"]]
         return shown
 
@@ -94,6 +103,8 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         enabled = bool(target.get("enabled", True))
         out = mask_target_secrets(target)
         out["key"] = target_key(target)
+        out["name_display"] = redact_text(str(target.get("name") or ""), target.get("address"))
+        out["credential_url"] = has_login(str(target.get("address") or ""))
         out["unclaimed"] = unclaimed_view(target)
         out["baseline"] = bool(target.get("baseline", False))
         out["maintenance"] = maintenance = runtime.maintenance_of(target)
@@ -107,7 +118,7 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             out[field] = str(live.get(field) or "")
         out.setdefault("down_ancestor", None)
         out.setdefault("warnings", [])
-        return out
+        return redact_shown(out)
 
     def rows_with_live(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
         snapshot = runtime.database.get_dashboard_snapshot(targets)
@@ -134,9 +145,9 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         source_key = str(body.get("source_key") or "")
         if source_key:
             original = next((t for t in current_targets() if target_key(t) == source_key), None)
-        draft = restore_target_secrets(_draft_fields(body), original)
+        draft = with_real_address(restore_target_secrets(_draft_fields(body), original), original)
         try:
-            probe = validate_target(draft, require_name=False)
+            probe = validate_target(draft, require_name=False, unchanged_address=original["address"] if original else None)
         except ValueError as error:
             raise _bad_request(error) from None
         settings = runtime.get_state_snapshot()["settings"]
@@ -182,7 +193,9 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         decisions = body.get("decisions") if isinstance(body.get("decisions"), dict) else {}
         with edit_lock:
             targets = current_targets()
-            done = merge(parsed, targets, decisions, lambda target, names: validate_target(target, existing_names=names))
+            addresses = {t["check_id"]: t["address"] for t in targets if t.get("check_id")}
+            done = merge(parsed, targets, decisions, lambda target, names: validate_target(
+                target, existing_names=names, unchanged_address=addresses.get(target.get("check_id"))))
             settings = runtime.get_state_snapshot()["settings"]
             for old, new in zip(targets, done.targets, strict=False):  # new ones are at the end
                 settings = moved_windows(settings, target_key(old), target_key(new)) or settings
@@ -225,6 +238,8 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
         with edit_lock:
             targets = current_targets()
             original = targets[find(targets, key)]
+            if has_login(str(original.get("address") or "")):
+                raise HTTPException(status_code=400, detail=LOGIN_REFUSED)
             names = {str(t.get("name", "")) for t in targets}
             base = f"{original.get('name', '')} - 副本"
             name, counter = base, 2
@@ -363,8 +378,8 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
                 **shares.summary(),
                 "avg_latency": round(sum(latencies) / len(latencies), 1) if latencies else None,
             },
-            "history": downsample_history(records),
-            "transitions": extract_status_transitions(records)[:40],
+            "history": [redact_shown(record, target.get("address")) for record in downsample_history(records)],
+            "transitions": [redact_shown(change, target.get("address")) for change in extract_status_transitions(records)[:40]],
             "critical_ports": snmp_check.parse_critical_ports(target.get("snmp_critical_ports", "")),
             "warranty_days_left": warranty_days_left(target.get("warranty_until")),
             "snmp": snmp,
@@ -378,9 +393,9 @@ def build_targets_router(runtime: Any, edit_lock: threading.Lock | None = None) 
             original = targets[index]
             others = {str(t.get("name", "")) for pos, t in enumerate(targets) if pos != index}
             draft = _draft_fields(body)
-            merged = restore_target_secrets({**original, **draft}, original)
+            merged = with_real_address(restore_target_secrets({**original, **draft}, original), original)
             try:
-                updated = validate_target(merged, existing_names=others)
+                updated = validate_target(merged, existing_names=others, unchanged_address=original.get("address"))
             except ValueError as error:
                 raise _bad_request(error) from None
             changed = [updated if pos == index else t for pos, t in enumerate(targets)]

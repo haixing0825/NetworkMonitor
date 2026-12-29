@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from app.utils.csv_cells import safe_row
+from app.utils.redaction import redact_text, safe_address
 
 ASSET_FIELDS = ("asset_tag", "location", "owner", "warranty_until")
 
@@ -70,8 +71,8 @@ def collect_warranty_warnings(
             label = f"剩余 {days} 天（{raw_date}）"
         warnings.append(
             {
-                "name": str(target.get("name") or "-"),
-                "address": str(target.get("address") or ""),
+                "name": redact_text(str(target.get("name") or "-"), target.get("address")),
+                "address": safe_address(target.get("address")),
                 "asset_tag": str(target.get("asset_tag") or ""),
                 "location": str(target.get("location") or ""),
                 "owner": str(target.get("owner") or ""),
@@ -94,7 +95,11 @@ def export_asset_ledger_csv(
 ) -> int:
     """Export all managed targets and their asset ledger metadata to UTF-8 BOM CSV.
 
-    ``assets``: every device there is or was; those that were replaced come last."""
+    ``assets``: every device there is or was; those that were replaced come last. Logins in addresses are
+    not written, wherever they stand."""
+    def shown(cells: list[Any], address: Any) -> list[Any]:
+        return safe_row([safe_address(address) if cell == address else redact_text(cell, address) for cell in cells])
+
     ref = today or date.today()
     status_by_key: dict[str, str] = {}
     if isinstance(snapshot, dict):
@@ -134,11 +139,12 @@ def export_asset_ledger_csv(
                 status_text = _STATUS_LABELS.get(status_by_key.get(key, "unknown"), "未知")
             days = warranty_days_left(target.get("warranty_until"), today=ref)
             days_text = "" if days is None else (f"已过保{abs(days)}天" if days < 0 else f"{days}天")
-            writer.writerow(safe_row(
+            address = str(target.get("address") or "")
+            writer.writerow(shown(
                 [
                     str(target.get("name") or ""),
                     str(target.get("group") or "默认"),
-                    str(target.get("address") or ""),
+                    address,
                     str(target.get("check_type") or "").upper(),
                     _DEVICE_ROLE_LABELS.get(str(target.get("device_role") or "other"), "其他"),
                     status_text,
@@ -153,11 +159,11 @@ def export_asset_ledger_csv(
                     str(target.get("check_id") or ""),
                     "",
                     "",
-                ]
+                ], address,
             ))
         for asset in assets or []:
             if asset["replaced_by"]:
-                writer.writerow(safe_row([
+                writer.writerow(shown([
                     asset["name"], "", asset["address"], "", "", "已更换", "", asset["asset_tag"], asset["location"], asset["owner"],
-                    asset["warranty_until"], "", "", asset["asset_id"], "", asset["retired_at"], asset["replaced_by"]]))
+                    asset["warranty_until"], "", "", asset["asset_id"], "", asset["retired_at"], asset["replaced_by"]], asset["address"]))
     return len(targets)

@@ -19,13 +19,11 @@ from typing import Any
 from app.utils import identity_store
 from app.utils.csv_cells import safe_row
 from app.utils.fs_retry import fsync_directory, fsync_file
+from app.utils.redaction import without_login
 
 EXPORT_PREFIX = "rollback-export-"
 README = "说明.txt"
 MAX_SHEET_ROWS = 1_048_575  # what a spreadsheet can show below the header
-_LOGIN = re.compile(r"://[^/?#\s]*@")  # up to the last @: a password may have some
-# Web checks put http:// before an address without it; it also stands in keys (name|address|type) and names.
-_BARE_LOGIN = re.compile(r"(^|[|(\s])[^/?#\s|(]*:[^/?#\s|]*@")
 # Supplement redact_secrets for pasted headers, passwords and quoted or spaced assignments.
 _SNMP_CREDENTIAL = re.compile(
     r"(?<![a-z0-9])(?:"
@@ -188,24 +186,6 @@ def _write(path: Path, columns: tuple[tuple[str, str], ...], rows: Iterable[tupl
                                       for value, by_user in zip(row, written, strict=True)]))
             count += 1
     return count
-
-
-def without_login(value: Any, *, written: bool = False) -> Any:
-    """An address may be http://name:password@host, and many texts hold one. ``written`` by the user:
-    only what is surely an address is changed."""
-    if isinstance(value, dict):
-        return {without_login(key): without_login(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [without_login(item) for item in value]
-    if not isinstance(value, str) or "@" not in value:
-        return value
-    if value[0] in "{[":
-        try:
-            return json.dumps(without_login(json.loads(value)), ensure_ascii=False)
-        except (ValueError, RecursionError):  # just a text that looks like it
-            pass
-    value = _LOGIN.sub("://***@", value)
-    return value if written else _BARE_LOGIN.sub(r"\1***@", value)
 
 
 def _noting(rows: Iterable[tuple[Any, ...]], at: int, period: list[str]) -> Iterator[tuple[Any, ...]]:

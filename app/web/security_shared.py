@@ -51,28 +51,6 @@ def spa_content_security_policy(script_nonce: str) -> str:
     )
 
 
-# Who to call about a device is internal; the LAN view is shared by everyone
-# who knows one PIN, so it never carries contact details.
-_LAN_HIDDEN_FIELDS = ("owner",)
-
-
-def sanitize_lan_targets(targets: list[dict[str, Any]], snapshot: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Whitelisted target rows for the LAN view: no secrets, no contact details."""
-    return [
-        {k: v for k, v in row.items() if k not in _LAN_HIDDEN_FIELDS}
-        for row in sanitize_target_rows(targets, snapshot)
-    ]
-
-
-def sanitize_lan_topology(graph: dict[str, Any]) -> dict[str, Any]:
-    """Topology graph for the LAN view, nodes stripped of contact details."""
-    nodes = [
-        {k: v for k, v in node.items() if k not in _LAN_HIDDEN_FIELDS}
-        for node in graph.get("nodes", [])
-    ]
-    return {**graph, "nodes": nodes}
-
-
 async def read_capped_form(request: "Request", limit: int) -> dict[str, str] | None:
     """Parse a small ``application/x-www-form-urlencoded`` body.
 

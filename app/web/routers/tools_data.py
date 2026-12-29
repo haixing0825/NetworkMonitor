@@ -18,7 +18,7 @@ import uuid
 from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any, Callable, Iterator, Optional
+from typing import Annotated, Any, Callable, Iterable, Iterator, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
@@ -68,9 +68,11 @@ from app.utils.config import (
     import_config_bundle,
     migrate_targets_list,
 )
+from app.utils.address import AddressError, check_new_address, has_login
 from app.utils.csv_cells import safe_row
 from app.utils.database import MonitorDatabase
 from app.utils.netutil import is_safe_host_argument
+from app.utils.redaction import redact_row, redact_shown, redact_text, safe_address, without_login
 from app.web.routers.maintenance import stored_windows
 from app.web.diag_stream import DiagCapacityError, LiveDiagManager
 from app.web.routers.settings_system import validate_settings
@@ -93,13 +95,22 @@ def _attachment(filename: str) -> dict[str, str]:
     return {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
 
 
-def _csv_stream(headers: list[str], rows: list[tuple[Any, ...]]) -> Iterator[bytes]:
+def _csv_stream(headers: list[str], rows: list[tuple[Any, ...]], *, address_at: int | None = None) -> Iterator[bytes]:
+    """Without the logins that addresses may hold. ``address_at``: the column with the address of a row,
+    whose login is then taken out of the other columns as well."""
+    def shown(row: Iterable[Any]) -> list[Any]:
+        cells = list(row)
+        address = cells[address_at] if address_at is not None else None
+        if address and has_login(str(address)):
+            cells = [safe_address(cell) if cell == address else redact_text(cell, address) for cell in cells]
+        return safe_row([without_login(cell) if isinstance(cell, str) and "@" in cell else cell for cell in cells])
+
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     buffer.write("﻿")
     writer.writerow(headers)
     for start in range(0, max(len(rows), 1), 2000):
-        writer.writerows(map(safe_row, rows[start:start + 2000]))
+        writer.writerows(map(shown, rows[start:start + 2000]))
         yield buffer.getvalue().encode("utf-8")
         buffer.seek(0)
         buffer.truncate()
@@ -156,14 +167,40 @@ def _secrets_cleared_by(
     for target in new_targets:
         old = current_by_key.get(MonitorDatabase.target_key(target))
         if old is not None and any(filled(old.get(k)) and not filled(target.get(k)) for k in REDACTED_TARGET_KEYS):
-            targets_lost.append(str(target.get("name") or target.get("address") or ""))
+            targets_lost.append(redact_text(str(target.get("name") or target.get("address") or ""), target.get("address")))
+    notes_lost = [target for target in new_targets if filled((current_by_key.get(MonitorDatabase.target_key(target)) or {}).get("notes"))
+                  and not filled(target.get("notes"))]
     warnings = []
     if settings_lost:
         warnings.append(f"配置包中没有{'、'.join(settings_lost)}（可能是脱敏导出），恢复后当前填写的这些密钥会被清空。")
     if targets_lost:
         shown = "、".join(targets_lost[:5]) + (f" 等 {len(targets_lost)} 个" if len(targets_lost) > 5 else "")
         warnings.append(f"配置包中 {shown} 监控目标的 SNMP 团体名或 v3 密钥为空（可能是脱敏导出），恢复后会被清空。")
+    if notes_lost:
+        warnings.append(f"配置包中有 {len(notes_lost)} 个监控目标没有运维备注（可能是脱敏导出），恢复后当前的备注会被清空。")
     return warnings
+
+
+def _without_bad_addresses(
+    new: list[dict[str, Any]], current: list[dict[str, Any]], decisions: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[int], list[str]]:
+    """A bundle may hold addresses that are not taken in any more: each is left out and named, the rest
+    goes on. Those that are monitored now, under the same name, stay as they are.
+
+    Returns the targets, the decisions for them, where each one was in the bundle, and the warnings."""
+    present = {MonitorDatabase.target_key(target) for target in current}
+    kept, places, warnings = [], [], []
+    for index, target in enumerate(new):
+        try:
+            if MonitorDatabase.target_key(target) not in present:
+                check_new_address(str(target.get("address") or ""))
+        except AddressError as error:
+            name = redact_text(str(target.get("name") or f"第 {index + 1} 个目标"), target.get("address"))
+            warnings.append(f"「{name}」未导入：{error}")
+            continue
+        kept.append(target)
+        places.append(index)
+    return kept, {str(at): decisions[str(index)] for at, index in enumerate(places) if str(index) in decisions}, places, warnings
 
 
 def _bad(message: str) -> HTTPException:
@@ -451,7 +488,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
             for _name, address in expand_ip_range(token.strip()) if token.strip() else []:
                 if address not in seen:
                     if not is_safe_host_argument(address):
-                        raise _bad(f"地址不合法：{address}")
+                        raise _bad("有地址不合法，请检查输入的网段。" if "@" in address else f"地址不合法：{address}")
                     seen.add(address)
                     addresses.append(address)
                     if len(addresses) > MAX_DISCOVERY_ADDRESSES:
@@ -600,7 +637,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
                 last = bisect_right(starts.get(key, ()), record[6]) - 1
                 yield (*record, check or "", "是" if last >= 0 and record[6] < spans[key][last][1] else "")
 
-        return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
+        return StreamingResponse(_csv_stream(headers, list(rows()), address_at=1), media_type="text/csv; charset=utf-8",
                                  headers=_attachment("monitor_report.csv"))
 
     @router.get("/data/export-today-inspection.csv")
@@ -610,7 +647,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         if not run_id:
             raise HTTPException(status_code=404, detail="今天尚未生成网页巡检记录。")
         headers = ["名称", "地址", "检测类型", "状态", "延迟(ms)", "错误信息", "检测时间", "详情", "检测次数"]
-        return StreamingResponse(_csv_stream(headers, database.inspection_export_rows(str(run_id))),
+        return StreamingResponse(_csv_stream(headers, database.inspection_export_rows(str(run_id)), address_at=1),
                                  media_type="text/csv; charset=utf-8", headers=_attachment("today_web_inspection.csv"))
 
     @router.get("/data/export-assets.csv")
@@ -633,7 +670,8 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
 
     @router.get("/data/incidents")
     def incidents(days: int = Query(30)) -> dict[str, Any]:
-        return report_data(days)
+        data = report_data(days)
+        return {**data, **{part: [redact_shown(row) for row in data.get(part) or []] for part in ("targets", "incidents")}}
 
     @router.get("/data/export-availability.csv")
     def export_availability(days: int = Query(30)) -> StreamingResponse:
@@ -656,7 +694,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
 
         headers = ["名称", "地址", "类型", "分组", "统计起点", "覆盖率(%)", "未知占比(%)", "维护占比(%)",
                    "已观测可用率(%)", "扣除维护后可用率(%)", "检查项标识"]
-        return StreamingResponse(_csv_stream(headers, list(rows())), media_type="text/csv; charset=utf-8",
+        return StreamingResponse(_csv_stream(headers, list(rows()), address_at=1), media_type="text/csv; charset=utf-8",
                                  headers=_attachment(f"network_monitor_availability_{days}d_{now.strftime('%Y%m%d')}.csv"))
 
     @router.put("/data/incidents/{incident_key:path}/review")
@@ -668,9 +706,10 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         return {"incident_key": incident_key, "conclusion": conclusion.strip()}
 
     @router.get("/data/ops-report.html")
-    def ops_report(days: int = Query(30)) -> HTMLResponse:
+    def ops_report(days: int = Query(30), include_resolution: bool = Query(False)) -> HTMLResponse:
+        """``include_resolution``: with the conclusions of the incident reviews, which are for internal use."""
         room_for()
-        page = render_html_ops_report(report_data(days))
+        page = render_html_ops_report(report_data(days), include_resolution=include_resolution)
         name = f"network_ops_report_{days}d_{datetime.now().strftime('%Y%m%d')}.html"
         return HTMLResponse(page, headers=_attachment(name))
 
@@ -714,9 +753,9 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         if not isinstance(decisions, dict):
             raise _bad("对冲突的选择格式无效，请重新预检。")
 
-        def match(new: list[dict[str, Any]], current: list[dict[str, Any]]) -> Matched:
+        def match(new: list[dict[str, Any]], current: list[dict[str, Any]], chosen: dict[str, Any]) -> Matched:
             try:
-                return match_configuration(new, current, decisions)
+                return match_configuration(new, current, chosen)
             except ValueError as error:
                 raise _bad(str(error)) from None
 
@@ -736,7 +775,7 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         try:
             new_targets, new_settings = await asyncio.to_thread(parse)
         except Exception as error:  # zipfile.BadZipFile, JSON errors, ValueError
-            raise _bad(f"无法读取配置包：{error}") from None
+            raise _bad(f"无法读取配置包：{without_login(str(error))}") from None
         warnings: list[str] = []
         host = str(new_settings.get("web_dashboard_host") or "127.0.0.1")
         if new_settings.get("web_dashboard_enabled") and not str(new_settings.get("web_dashboard_password") or "").strip() \
@@ -753,10 +792,11 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
             new_settings = validate_settings(new_settings)
         except ValueError as error:
             raise _bad(f"配置包中的系统设置无效：{error}") from None
-        normalized = [normalize_target(t) for t in migrate_targets_list(new_targets)]
+        in_bundle = [normalize_target(t) for t in migrate_targets_list(new_targets)]
         snapshot = runtime.get_state_snapshot()
         current = snapshot["targets"]
-        matched = await asyncio.to_thread(match, normalized, current)
+        normalized, chosen, places, left_out = _without_bad_addresses(in_bundle, current, decisions)
+        matched = await asyncio.to_thread(match, normalized, current, chosen)
         warnings += _secrets_cleared_by(snapshot["settings"], snapshot["targets"], new_settings, normalized)
         lost = [window for window in stored_windows(snapshot["settings"]) if window not in usable]
         if lost:
@@ -764,12 +804,14 @@ def build_tools_data_router(runtime: Any, diag: LiveDiagManager, edit_lock: thre
         if not dry_run:
             with edit_lock:
                 current = runtime.get_state_snapshot()["targets"]
-                matched = match(normalized, current)
+                normalized, chosen, places, left_out = _without_bad_addresses(in_bundle, current, decisions)
+                matched = match(normalized, current, chosen)
                 runtime.save_targets_and_settings(matched.targets, new_settings)
         warnings += [f"「{name}」与「{first}」是同一台设备，资产信息以「{first}」为准" for name, first in matched.overruled]
+        warnings += left_out
         present = {id(target) for target in current}
         conflicts = [
-            {"index": index, **{name: normalized[index][name] for name in ("name", "address", "check_type")},
+            {"index": places[index], **redact_row({name: normalized[index][name] for name in ("name", "address", "check_type")}),
              "conflicts": [found.view(present=id(found.other) in present) for found in own]}
             for index, own in enumerate(matched.conflicts) if own]
         return {"targets": len(normalized), "applied": not dry_run, "warnings": warnings, "conflicts": conflicts,

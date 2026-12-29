@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.ssh_credentials import decrypt_credential_for_session
+from app.utils.redaction import redact_text, safe_address
 
 _logger = logging.getLogger("network_monitor")
 
@@ -642,7 +643,7 @@ def summarize_backup_results(results: list[dict[str, Any]]) -> dict[str, Any]:
     learned = [r for r in results if r.get("new_host_key")]
     alert = ""
     if changed_keys:
-        lines = "\n".join(f"> {r.get('name', '')} ({r.get('address', '')})" for r in changed_keys[:20])
+        lines = "\n".join(f"> {redact_text(r.get('name', ''), r.get('address'))} ({safe_address(r.get('address'))})" for r in changed_keys[:20])
         alert = (
             "### <font color=\"warning\">交换机 SSH 主机密钥校验失败</font>\n"
             f"> 以下 {len(changed_keys)} 台设备的 SSH 主机密钥与已信任的不一致，定时配置备份已拒绝连接（未发送密码）。\n"

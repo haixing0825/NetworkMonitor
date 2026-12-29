@@ -11,6 +11,8 @@ from fastapi import APIRouter, Query
 
 from app.core.result_kinds import KIND_LABELS
 from app.integrations.notifiers import MESSAGE_KINDS
+from app.utils.address import has_login
+from app.utils.redaction import redact_text, without_login
 from app.utils.upgrade_guard import default_restore, is_config_only
 
 RECENT_EVENT_LIMIT = 20
@@ -49,10 +51,17 @@ def _collection(runtime: Any, targets: list[dict[str, Any]]) -> dict[str, Any]:
             by_kind[kind] += 1
         if row.get("status") == "unknown" and len(unknown) < UNKNOWN_CHECK_LIMIT:
             unknown.append({
-                "name": row["name"], "check_type": row["check_type"], "error_kind": kind,
+                "name": redact_text(row["name"], row["address"]), "check_type": row["check_type"], "error_kind": kind,
                 "label": row.get("error_kind_label", ""), "hint": row.get("error_kind_hint", ""),
             })
     return {"by_kind": by_kind, "stale": stale, "unknown_checks": unknown}
+
+
+def _credential_urls(targets: list[dict[str, Any]]) -> dict[str, Any]:
+    """Old targets whose address holds a login, by name: the user moves these to the vault one by one."""
+    names = [redact_text(str(target.get("name") or ""), target.get("address")) for target in targets
+             if has_login(str(target.get("address") or ""))]
+    return {"count": len(names), "names": names}
 
 
 def build_platform_health_router(runtime: Any) -> APIRouter:
@@ -62,7 +71,8 @@ def build_platform_health_router(runtime: Any) -> APIRouter:
     def platform_health() -> dict[str, Any]:
         targets = runtime.get_state_snapshot()["targets"]
         open_events = [
-            {"rule_key": e.rule_key, "title": e.title, "affected": list(e.affected), "open_notified": e.open_notified}
+            {"rule_key": without_login(e.rule_key), "title": without_login(e.title), "affected": without_login(list(e.affected)),
+             "open_notified": e.open_notified}
             for e in runtime.alert_engine.platform_events.open_events()
         ]
         inspections = getattr(runtime, "snmp_inspections", None)
@@ -74,9 +84,10 @@ def build_platform_health_router(runtime: Any) -> APIRouter:
             "latest_backup": _latest_backup(runtime),
             "notifications": runtime.notifier.failure_summary(),
             "collection": _collection(runtime, targets),
+            "credential_url_warnings": _credential_urls(targets),
             "platform_events": {
                 "open": [*runtime.storage.open_events(), *(inspections.open_events() if inspections is not None else ()), *open_events],
-                "recent": runtime.database.list_platform_events(closed_only=True, limit=RECENT_EVENT_LIMIT),
+                "recent": without_login(runtime.database.list_platform_events(closed_only=True, limit=RECENT_EVENT_LIMIT)),
             },
         }
 
