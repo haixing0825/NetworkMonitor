@@ -6,7 +6,7 @@ import { isReadonlyMode } from "../../api/client";
 import { useMonitorStore } from "../../stores/monitor";
 import { buildAssetSearchIndex, filterIndexedAssets, loginActionLabel, mergeTargetsAndLedger } from "../../utils/assetIndex";
 import { launchExternalClient } from "../../utils/launcher";
-import { uiStatus } from "../../utils/status";
+import { targetDisplayName, uiStatus } from "../../utils/status";
 import DeviceTypeIcon from "../targets/DeviceTypeIcon.vue";
 
 const open = defineModel<boolean>("open", { default: false });
@@ -54,7 +54,7 @@ async function launchSelected(idx = activeIdx.value): Promise<void> {
     target_key: asset.target.key,
     protocol: asset.protocol,
     offline: st === "down" || st === "unknown" || st === "suppressed",
-    deviceName: asset.target.name,
+    deviceName: targetDisplayName(asset.target),
   });
 }
 
@@ -147,7 +147,7 @@ onBeforeUnmount(() => {
             <DeviceTypeIcon :kind="asset.deviceType" variant="icon" />
             <div class="qs-item-main">
               <div class="qs-item-top">
-                <strong class="cell-ellipsis">{{ asset.target.name }}</strong>
+                <strong class="cell-ellipsis">{{ targetDisplayName(asset.target) }}</strong>
                 <span class="proto-chip">{{ asset.protocol }}</span>
                 <span v-if="asset.target.group" class="muted-text cell-ellipsis">{{ asset.target.group }}</span>
               </div>

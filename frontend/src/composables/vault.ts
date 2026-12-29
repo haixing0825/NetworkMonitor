@@ -1,6 +1,6 @@
 import { ref } from "vue";
 import { isReadonlyMode } from "../api/client";
-import { HostNotRunningError, sessionHostApi } from "../api/sessionHost";
+import { HostNotRunningError, HostReloadRequiredError, sessionHostApi } from "../api/sessionHost";
 import type { VaultState } from "../types/v44";
 
 /**
@@ -14,6 +14,7 @@ const idleRemainingSeconds = ref<number | null>(null);
 const dpapiEnabled = ref(false);
 const backupExported = ref(true);
 const hostError = ref("");
+const reloadRequired = ref(false);
 const refreshing = ref(false);
 
 const clipboardSecondsLeft = ref(0);
@@ -54,6 +55,7 @@ export function resetVaultUiState(): void {
   dpapiEnabled.value = false;
   backupExported.value = true;
   hostError.value = "";
+  reloadRequired.value = false;
   refreshing.value = false;
   clipboardSecondsLeft.value = 0;
   clipboardWarning.value = "";
@@ -73,14 +75,21 @@ export function useVault() {
       dpapiEnabled.value = Boolean(res.dpapi_enabled);
       backupExported.value = res.backup_exported !== false;
       hostError.value = "";
+      reloadRequired.value = false;
       startIdleTimer();
       return state.value;
     } catch (err) {
-      if (err instanceof HostNotRunningError) {
+      if (err instanceof HostReloadRequiredError) {
         state.value = "unavailable";
+        reloadRequired.value = true;
+        hostError.value = err.message;
+      } else if (err instanceof HostNotRunningError) {
+        state.value = "unavailable";
+        reloadRequired.value = false;
         hostError.value = err.message;
       } else {
         state.value = "unavailable";
+        reloadRequired.value = false;
         hostError.value = err instanceof Error ? err.message : String(err);
       }
       stopIdleTimer();
@@ -90,12 +99,21 @@ export function useVault() {
     }
   }
 
+  function markReloadRequired(message?: string): void {
+    state.value = "unavailable";
+    reloadRequired.value = true;
+    hostError.value =
+      message || "会话宿主刚就绪或端口已更新，当前页面安全策略（CSP）尚未放行新端口，请刷新页面后重试";
+    stopIdleTimer();
+  }
+
   function applyStatus(res: { state: VaultState; idle_remaining_seconds?: number | null; dpapi_enabled?: boolean; backup_exported?: boolean }): void {
     state.value = res.state;
     idleRemainingSeconds.value = res.idle_remaining_seconds ?? null;
     if (res.dpapi_enabled !== undefined) dpapiEnabled.value = Boolean(res.dpapi_enabled);
     if (res.backup_exported !== undefined) backupExported.value = Boolean(res.backup_exported);
     hostError.value = "";
+    reloadRequired.value = false;
     startIdleTimer();
   }
 
@@ -135,10 +153,12 @@ export function useVault() {
     dpapiEnabled,
     backupExported,
     hostError,
+    reloadRequired,
     refreshing,
     clipboardSecondsLeft,
     clipboardWarning,
     refreshStatus,
+    markReloadRequired,
     applyStatus,
     lockNow,
     startClipboardCountdown,

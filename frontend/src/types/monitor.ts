@@ -41,6 +41,8 @@ export interface NotificationRow {
 export interface TargetRow {
   key: string;
   name: string;
+  /** Sanitized display name for legacy targets whose name carries credentials; edit/API still uses `key`. */
+  name_display?: string;
   address: string;
   check_type: string;
   group?: string;

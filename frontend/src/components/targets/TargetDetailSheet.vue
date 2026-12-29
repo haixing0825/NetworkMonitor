@@ -6,7 +6,7 @@ import { useMonitorStore } from "../../stores/monitor";
 import type { TargetRow } from "../../types/monitor";
 import { extractHost } from "../../utils/host";
 import { launchExternalClient } from "../../utils/launcher";
-import { CHECK_TYPE_LABELS, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../../utils/status";
+import { CHECK_TYPE_LABELS, faultReason, formatCheckTime, formatLatency, groupLabel, targetDisplayName, uiStatus } from "../../utils/status";
 import { percentText, SHARE_LABELS, type Shares } from "../../utils/availability";
 import { maintenanceText, muteResult } from "../../utils/maintenance";
 import MetricTrendChart, { type TrendPoint } from "../charts/MetricTrendChart.vue";
@@ -207,7 +207,7 @@ async function launch(kind: "ssh" | "rdp" | "browser"): Promise<void> {
     target_key: row.value.key,
     protocol: kind === "browser" ? "HTTPS" : kind.toUpperCase(),
     offline: s === "down" || s === "unknown" || s === "suppressed",
-    deviceName: row.value.name,
+    deviceName: targetDisplayName(row.value),
   });
 }
 
@@ -218,7 +218,7 @@ async function launchPrimary(): Promise<void> {
     asset_id: row.value.asset_id || undefined,
     target_key: row.value.key,
     offline: s === "down" || s === "unknown" || s === "suppressed",
-    deviceName: row.value.name,
+    deviceName: targetDisplayName(row.value),
   });
 }
 
@@ -256,10 +256,10 @@ defineExpose({ startDiag: (kind: "ping" | "traceroute") => terminal.value?.start
 </script>
 
 <template>
-  <NmSheet v-model:open="open" :title="row?.name ?? ''" :width="600">
+  <NmSheet v-model:open="open" :title="targetDisplayName(row)" :width="600">
     <template #title>
       <NmStatusBadge v-if="row" :status="status" icon-only />
-      <span>{{ row?.name }}</span>
+      <span>{{ targetDisplayName(row) }}</span>
     </template>
     <template #meta>
       <span class="num">{{ row?.address }}</span>

@@ -23,7 +23,7 @@ import {
 import { unknownHint, unknownText } from "../utils/kinds";
 import { launchExternalClient } from "../utils/launcher";
 import { maintenanceText, muteResult } from "../utils/maintenance";
-import { CHECK_TYPE_LABELS, faultReason, formatCheckTime, formatLatency, groupLabel, uiStatus } from "../utils/status";
+import { CHECK_TYPE_LABELS, faultReason, formatCheckTime, formatLatency, groupLabel, targetDisplayName, uiStatus } from "../utils/status";
 import BatchImportSheet from "../components/targets/BatchImportSheet.vue";
 import ClaimSheet from "../components/targets/ClaimSheet.vue";
 import DeviceTypeIcon from "../components/targets/DeviceTypeIcon.vue";
@@ -195,10 +195,10 @@ function openCredentialsFor(row?: UnifiedAssetRow | null, panel: "credentials" |
   credInitialPanel.value = panel;
   if (row) {
     credAssetId.value = row.assetId;
-    credAssetName.value = row.target.name;
+    credAssetName.value = targetDisplayName(row.target);
   } else if (!credAssetId.value && unifiedRows.value.length) {
     credAssetId.value = unifiedRows.value[0].assetId;
-    credAssetName.value = unifiedRows.value[0].target.name;
+    credAssetName.value = targetDisplayName(unifiedRows.value[0].target);
   }
   credOpen.value = true;
 }
@@ -368,7 +368,7 @@ async function toggleFrequent(asset: UnifiedAssetRow): Promise<void> {
         frequent: nextVal,
       });
       ledgerMatch.revision = updated.revision;
-      ledgerMatch.frequent = updated.frequent;
+      ledgerMatch.frequent = Boolean(updated.frequent);
     } catch {
       // Keep local pin active if ledger PATCH is unavailable.
     }
@@ -385,7 +385,7 @@ async function quickLaunch(asset: UnifiedAssetRow): Promise<void> {
     target_key: asset.target.key,
     protocol: asset.protocol,
     offline,
-    deviceName: asset.target.name,
+    deviceName: targetDisplayName(asset.target),
   });
 }
 
@@ -406,7 +406,7 @@ async function launchLegacy(row: TargetRow, kind: "ssh" | "rdp" | "browser"): Pr
     target_key: row.key,
     protocol: kind === "browser" ? "HTTPS" : kind.toUpperCase(),
     offline: s === "down" || s === "unknown" || s === "suppressed",
-    deviceName: row.name,
+    deviceName: targetDisplayName(row),
   });
 }
 
@@ -468,7 +468,7 @@ async function confirmDelete(): Promise<void> {
     await store.fetchSnapshotOnce();
     await loadLedgerAssets();
     if (detailTarget.value?.key === row.key) detailOpen.value = false;
-    showToast(`已删除「${row.name}」`);
+    showToast(`已删除「${targetDisplayName(row)}」`);
     deleteOpen.value = false;
   } catch (error) {
     toastError(error, "删除失败");
@@ -583,7 +583,7 @@ onMounted(() => {
             <div class="freq-info">
               <div class="freq-name-row">
                 <i class="freq-dot" :class="`dot-${uiStatus(asset.target)}`" aria-hidden="true" />
-                <strong class="cell-ellipsis" :title="asset.target.name">{{ asset.target.name }}</strong>
+                <strong class="cell-ellipsis" :title="targetDisplayName(asset.target)">{{ targetDisplayName(asset.target) }}</strong>
               </div>
               <span class="num muted-text cell-ellipsis">{{ asset.managementAddress }}</span>
             </div>
@@ -684,7 +684,7 @@ onMounted(() => {
                       type="button"
                       class="star-btn"
                       :class="{ pinned: asset.frequent }"
-                      :aria-label="asset.frequent ? `取消收藏 ${asset.target.name}` : `收藏 ${asset.target.name} 到常用设备`"
+                      :aria-label="asset.frequent ? `取消收藏 ${targetDisplayName(asset.target)}` : `收藏 ${targetDisplayName(asset.target)} 到常用设备`"
                       :aria-pressed="asset.frequent"
                       @click="toggleFrequent(asset)"
                     >
@@ -696,7 +696,7 @@ onMounted(() => {
                       <DeviceTypeIcon :kind="asset.deviceType" variant="icon" />
                       <div class="name-stack">
                         <div class="name-line">
-                          <div class="cell-ellipsis name" :title="asset.target.name">{{ asset.target.name }}</div>
+                          <div class="cell-ellipsis name" :title="targetDisplayName(asset.target)">{{ targetDisplayName(asset.target) }}</div>
                           <span v-if="asset.target.unclaimed?.length" class="claim-tag" title="可能与已有设备重复，等待确认">待认领</span>
                         </div>
                         <div
@@ -761,7 +761,7 @@ onMounted(() => {
                       <button
                         type="button"
                         class="row-more-btn"
-                        :aria-label="`${asset.target.name} 的更多操作`"
+                        :aria-label="`${targetDisplayName(asset.target)} 的更多操作`"
                         @click="openRowMenu(asset, $event)"
                       >
                         ⋯
@@ -806,7 +806,7 @@ onMounted(() => {
                   </td>
                   <td>
                     <div class="name-cell">
-                      <span class="cell-ellipsis name" :title="asset.target.name">{{ asset.target.name }}</span>
+                      <span class="cell-ellipsis name" :title="targetDisplayName(asset.target)">{{ targetDisplayName(asset.target) }}</span>
                       <span v-if="!readonly && asset.target.unclaimed?.length" class="claim-tag" title="可能与已有设备重复，等待确认">待认领</span>
                     </div>
                   </td>
@@ -910,6 +910,7 @@ onMounted(() => {
       <ExcelImportWizard
         v-model:open="excelImportOpen"
         @imported="loadLedgerAssets"
+        @open-vault="openCredentialsFor(null, 'credentials')"
         @open-vault-restore="openCredentialsFor(null, 'restore')"
         @switch-text-import="textImportOpen = true"
       />
@@ -919,7 +920,7 @@ onMounted(() => {
       <NmDialog
         v-model:open="deleteOpen"
         title="删除设备"
-        :description="`确定删除「${deleteTarget?.name}」？其历史记录会保留在数据库中。`"
+        :description="`确定删除「${targetDisplayName(deleteTarget)}」？其历史记录会保留在数据库中。`"
         confirm-text="删除"
         danger
         :busy="busy"

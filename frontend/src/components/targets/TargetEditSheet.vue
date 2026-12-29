@@ -5,7 +5,7 @@ import { showToast, toastError } from "../../composables/toast";
 import { useMonitorStore } from "../../stores/monitor";
 import type { TargetRow } from "../../types/monitor";
 import { kindHint, kindLabel } from "../../utils/kinds";
-import { formatLatency } from "../../utils/status";
+import { formatLatency, targetDisplayName } from "../../utils/status";
 import NmButton from "../ui/NmButton.vue";
 import NmSegmented from "../ui/NmSegmented.vue";
 import NmSheet from "../ui/NmSheet.vue";
@@ -112,7 +112,7 @@ async function save(): Promise<void> {
 </script>
 
 <template>
-  <NmSheet v-model:open="open" :title="editing ? `编辑目标 · ${target?.name}` : '添加监控目标'" :width="600"
+  <NmSheet v-model:open="open" :title="editing ? `编辑目标 · ${targetDisplayName(target)}` : '添加监控目标'" :width="600"
            description="保存前可先测试连接；密码类字段显示为 •••••••• 时表示保持原值不变。">
     <form id="target-edit-form" class="form" @submit.prevent="save">
       <fieldset>

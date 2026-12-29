@@ -7,7 +7,7 @@ import { toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import { launchExternalClient } from "../utils/launcher";
-import { faultReason, formatCheckTime, uiStatus } from "../utils/status";
+import { faultReason, formatCheckTime, targetDisplayName, uiStatus } from "../utils/status";
 import NmButton from "../components/ui/NmButton.vue";
 import NmSegmented from "../components/ui/NmSegmented.vue";
 import NmStatusBadge from "../components/ui/NmStatusBadge.vue";
@@ -82,7 +82,7 @@ async function launchTarget(row: TargetRow): Promise<void> {
     asset_id: row.asset_id || undefined,
     target_key: row.key,
     offline: s === "down" || s === "unknown" || s === "suppressed",
-    deviceName: row.name,
+    deviceName: targetDisplayName(row),
   });
 }
 
@@ -138,7 +138,7 @@ async function launchIncident(i: Incident): Promise<void> {
           <tbody>
             <tr v-for="row in activeFaults" :key="row.key" :class="{ 'row-down': uiStatus(row) === 'down' }" @click="openTarget(row.key)">
               <td><NmStatusBadge :status="uiStatus(row)" /></td>
-              <td><span class="cell-ellipsis name" :title="row.name">{{ row.name }}</span></td>
+              <td><span class="cell-ellipsis name" :title="targetDisplayName(row)">{{ targetDisplayName(row) }}</span></td>
               <td><span class="cell-ellipsis num" :title="row.address">{{ row.address }}</span></td>
               <td><span class="cell-ellipsis reason" :title="faultReason(row)">{{ faultReason(row) || "-" }}</span></td>
               <td class="col-time num muted-text">{{ formatCheckTime(row.check_time) }}</td>

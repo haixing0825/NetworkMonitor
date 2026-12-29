@@ -2,7 +2,7 @@ import type { TargetRow } from "../types/monitor";
 import type { AssetCredentialSummary, AssetEndpoint, LedgerAsset } from "../types/v44";
 import type { DeviceTypeKind } from "../components/targets/DeviceTypeIcon.vue";
 import { extractHost } from "./host";
-import { categoryOf, compareRows, uiStatus } from "./status";
+import { categoryOf, compareRows, targetDisplayName, uiStatus } from "./status";
 
 export interface UnifiedAssetRow {
   /** Stable identifier: TargetRow.key when backed by a target, else asset_id. */
@@ -11,6 +11,10 @@ export interface UnifiedAssetRow {
   assetId: string;
   revision: number;
   frequent: boolean;
+  archived: boolean;
+  syncConflict: Record<string, unknown> | boolean | null;
+  mgmtIp: string;
+  groupName: string;
   deviceType: DeviceTypeKind;
   deviceTypeLabel: string;
   managementAddress: string;
@@ -60,11 +64,37 @@ export function stripUrlCredentials(raw: string): string {
   return s;
 }
 
+/** Derive uppercase display protocol from native `scheme` / `kind` or legacy `protocol`. */
+export function endpointProtocol(ep: AssetEndpoint): string {
+  const raw = String(ep.scheme || ep.protocol || (ep.kind === "web" ? "https" : ep.kind) || "https").trim();
+  return raw ? raw.toUpperCase() : "HTTPS";
+}
+
+/** Compute `scheme://host:port/path` display address (with credentials stripped) from native endpoint fields. */
+export function computeEndpointDisplayAddress(ep: AssetEndpoint): string {
+  if (ep.display_address && String(ep.display_address).trim()) {
+    return String(ep.display_address).trim();
+  }
+  if (ep.url && String(ep.url).trim()) {
+    return String(ep.url).trim().replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@]+@/, "$1");
+  }
+  const scheme = String(ep.scheme || ep.protocol || (ep.kind === "web" ? "https" : ep.kind) || "https")
+    .trim()
+    .toLowerCase();
+  const host = stripUrlCredentials(ep.host || "");
+  if (!host) return "";
+  const portNum = ep.port !== undefined && ep.port !== null && ep.port !== ("" as unknown) ? Number(ep.port) : NaN;
+  const portPart = Number.isFinite(portNum) && portNum > 0 ? `:${Math.trunc(portNum)}` : "";
+  const rawPath = String(ep.path || "").trim();
+  const pathPart = rawPath && rawPath !== "/" ? (rawPath.startsWith("/") ? rawPath : `/${rawPath}`) : "";
+  return `${scheme}://${host}${portPart}${pathPart}`;
+}
+
 export function inferDeviceType(target: TargetRow, ledger?: LedgerAsset | null): DeviceTypeKind {
   const explicit = String(ledger?.device_type || "").toLowerCase();
-  if (explicit in DEVICE_TYPE_LABELS) return explicit as DeviceTypeKind;
+  if (explicit && explicit !== "other" && explicit in DEVICE_TYPE_LABELS) return explicit as DeviceTypeKind;
 
-  const text = `${target.name} ${ledger?.name ?? ""} ${ledger?.vendor ?? ""} ${ledger?.model ?? ""}`.toLowerCase();
+  const text = `${targetDisplayName(target)} ${target.name} ${ledger?.name ?? ""} ${ledger?.vendor ?? ""} ${ledger?.model ?? ""}`.toLowerCase();
   if (/防火墙|firewall|fw|ngfw|山石|hillstone|天融信|深信服/.test(text)) return "firewall";
   if (/审计|堡垒|行为管理|waf|ids|ips|漏扫|态势|安全/.test(text)) return "audit";
   if (/无线|ac|ap|wlan|wifi/.test(text)) return "wireless";
@@ -79,19 +109,26 @@ export function normalizeManagementEntry(
   target: TargetRow,
   ledger?: LedgerAsset | null,
 ): { managementAddress: string; protocol: string; endpointId: string; endpoints: AssetEndpoint[] } {
-  const endpoints = ledger?.endpoints ?? [];
-  const primary = endpoints.find((e) => e.is_primary) ?? endpoints[0];
+  const rawEndpoints = ledger?.endpoints ?? [];
+  const endpoints: AssetEndpoint[] = [...rawEndpoints]
+    .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+    .map((ep) => ({
+      ...ep,
+      is_primary: Boolean(ep.is_primary),
+      allow_http_autofill: ep.allow_http_autofill === undefined ? undefined : Boolean(ep.allow_http_autofill),
+      display_address: computeEndpointDisplayAddress(ep),
+    }));
+  const primary = endpoints.find((e) => Boolean(e.is_primary)) ?? endpoints[0];
   if (primary) {
-    const proto = String(primary.protocol || "HTTPS").toUpperCase();
-    const display = primary.display_address
-      ? stripUrlCredentials(primary.display_address)
-      : primary.url
-        ? stripUrlCredentials(primary.url)
-        : `${primary.host}${primary.port ? `:${primary.port}` : ""}${primary.path && primary.path !== "/" ? primary.path : ""}`;
+    const proto = endpointProtocol(primary);
+    const fullDisplay = primary.display_address || computeEndpointDisplayAddress(primary);
+    const display = fullDisplay
+      ? stripUrlCredentials(fullDisplay)
+      : `${primary.host}${primary.port ? `:${primary.port}` : ""}${primary.path && primary.path !== "/" ? primary.path : ""}`;
     return {
-      managementAddress: display || stripUrlCredentials(target.address),
+      managementAddress: display || stripUrlCredentials(ledger?.mgmt_ip || target.address),
       protocol: proto,
-      endpointId: primary.endpoint_id,
+      endpointId: String(primary.endpoint_id ?? ""),
       endpoints,
     };
   }
@@ -107,7 +144,7 @@ export function normalizeManagementEntry(
     };
   }
 
-  const rawAddr = String(target.address || "");
+  const rawAddr = String(ledger?.mgmt_ip || target.address || "");
   if (rawAddr.includes("://")) {
     try {
       const u = new URL(rawAddr);
@@ -156,9 +193,11 @@ export function mergeTargetsAndLedger(
   localFrequentIds: ReadonlySet<string>,
 ): UnifiedAssetRow[] {
   const byAssetId = new Map<string, LedgerAsset>();
+  const byMonitorCheckId = new Map<string, LedgerAsset>();
   const byTargetKey = new Map<string, LedgerAsset>();
   for (const a of ledgerAssets) {
     if (a.asset_id) byAssetId.set(a.asset_id, a);
+    if (a.monitor_check_id) byMonitorCheckId.set(a.monitor_check_id, a);
     for (const k of a.target_keys ?? []) byTargetKey.set(k, a);
   }
 
@@ -166,17 +205,26 @@ export function mergeTargetsAndLedger(
   const matchedAssetIds = new Set<string>();
 
   for (const t of targets) {
-    const ledger = (t.asset_id ? byAssetId.get(t.asset_id) : undefined) ?? byTargetKey.get(t.key) ?? null;
+    const ledger =
+      (t.asset_id ? byAssetId.get(t.asset_id) : undefined) ??
+      (t.check_id ? byMonitorCheckId.get(t.check_id) : undefined) ??
+      byTargetKey.get(t.key) ??
+      null;
     if (ledger?.asset_id) matchedAssetIds.add(ledger.asset_id);
     const assetId = ledger?.asset_id || t.asset_id || t.key;
     const deviceType = inferDeviceType(t, ledger);
     const entry = normalizeManagementEntry(t, ledger);
+    const groupName = String(ledger?.group_name ?? ledger?.group ?? t.group ?? "");
     unified.push({
       rowKey: t.key,
       target: t,
       assetId,
       revision: ledger?.revision ?? 0,
       frequent: Boolean(ledger?.frequent) || localFrequentIds.has(assetId) || localFrequentIds.has(t.key),
+      archived: Boolean(ledger?.archived),
+      syncConflict: ledger?.sync_conflict ?? null,
+      mgmtIp: String(ledger?.mgmt_ip ?? ""),
+      groupName,
       deviceType,
       deviceTypeLabel: DEVICE_TYPE_LABELS[deviceType],
       managementAddress: entry.managementAddress,
@@ -191,16 +239,21 @@ export function mergeTargetsAndLedger(
 
   // Also include pure ledger assets not yet mapped to a monitoring target.
   for (const a of ledgerAssets) {
-    if (!a.asset_id || matchedAssetIds.has(a.asset_id)) continue;
+    if (!a.asset_id || matchedAssetIds.has(a.asset_id) || Boolean(a.archived)) continue;
+    const primaryEp = a.endpoints?.find((e) => Boolean(e.is_primary)) ?? a.endpoints?.[0];
+    const groupName = String(a.group_name ?? a.group ?? "默认");
     const syntheticTarget: TargetRow = {
       key: `ledger|${a.asset_id}`,
       name: a.name,
-      address: a.primary_address || a.management_url || "",
-      check_type: "ping",
-      group: a.group || "默认",
+      address: a.mgmt_ip || a.primary_address || a.management_url || (primaryEp ? computeEndpointDisplayAddress(primaryEp) : ""),
+      check_type: primaryEp?.kind === "web" ? "http" : "ping",
+      group: groupName,
       location: a.location || "",
       owner: a.owner || "",
+      asset_tag: a.asset_tag || "",
+      warranty_until: a.warranty_until || "",
       asset_id: a.asset_id,
+      check_id: a.monitor_check_id || undefined,
       status: "unknown",
       notes: a.notes || "",
     };
@@ -212,6 +265,10 @@ export function mergeTargetsAndLedger(
       assetId: a.asset_id,
       revision: a.revision ?? 0,
       frequent: Boolean(a.frequent) || localFrequentIds.has(a.asset_id),
+      archived: Boolean(a.archived),
+      syncConflict: a.sync_conflict ?? null,
+      mgmtIp: String(a.mgmt_ip ?? ""),
+      groupName,
       deviceType,
       deviceTypeLabel: DEVICE_TYPE_LABELS[deviceType],
       managementAddress: entry.managementAddress,
@@ -235,14 +292,17 @@ export function buildAssetSearchIndex(rows: UnifiedAssetRow[]): IndexedAssetRow[
     const t = item.target;
     const s = uiStatus(t);
     const searchText = [
+      targetDisplayName(t),
       t.name,
       t.address,
+      item.mgmtIp,
       item.managementAddress,
       item.protocol,
       item.deviceTypeLabel,
       item.deviceType,
       item.vendor,
       item.model,
+      item.groupName,
       t.group,
       t.location,
       t.asset_tag,
@@ -260,7 +320,7 @@ export function buildAssetSearchIndex(rows: UnifiedAssetRow[]): IndexedAssetRow[
       searchText,
       isBad: s === "down" || s === "suppressed" || s === "warn",
       category: categoryOf(t),
-      group: String(t.group || ""),
+      group: String(item.groupName || t.group || ""),
       hasUnclaimed: Boolean(t.unclaimed?.length),
     };
   }

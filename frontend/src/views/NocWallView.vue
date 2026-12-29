@@ -6,7 +6,7 @@ import { toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import { unknownHint, unknownText } from "../utils/kinds";
-import { compareRows, faultReason, formatCheckTime, formatClock, formatLatency, uiStatus } from "../utils/status";
+import { compareRows, faultReason, formatCheckTime, formatClock, formatLatency, targetDisplayName, uiStatus } from "../utils/status";
 import { upShare } from "../utils/availability";
 import { maintenanceText } from "../utils/maintenance";
 
@@ -49,7 +49,7 @@ watch(pages, (n) => { if (page.value >= n) page.value = 0; });
 
 const rootFaults = computed(() => sorted.value.filter((t) => uiStatus(t) === "down"));
 function downstream(name: string): string[] {
-  return store.targets.filter((t) => t.down_ancestor === name).map((t) => t.name);
+  return store.targets.filter((t) => t.down_ancestor === name).map((t) => targetDisplayName(t));
 }
 
 function metric(row: TargetRow, field: "cpu" | "mem"): number | null {
@@ -184,7 +184,7 @@ defineExpose({ toggleFullscreen });
                    :tabindex="readonlyMode ? undefined : 0" @click="open(row)" @keydown.enter="open(row)">
             <div class="card-head">
               <i :class="`s-${uiStatus(row)}`" aria-hidden="true" />
-              <strong class="cell-ellipsis" :title="row.name">{{ row.name }}</strong>
+              <strong class="cell-ellipsis" :title="targetDisplayName(row)">{{ targetDisplayName(row) }}</strong>
               <span class="lat num">{{ formatLatency(row.latency) }}</span>
             </div>
             <div class="addr num cell-ellipsis">{{ row.address }}</div>
@@ -215,7 +215,7 @@ defineExpose({ toggleFullscreen });
           <p v-if="!rootFaults.length" class="muted calm"><i class="s-up" aria-hidden="true" />当前没有活动故障</p>
           <ul class="incidents">
             <li v-for="row in rootFaults" :key="row.key">
-              <div class="inc-head"><strong class="down">■ {{ row.name }}</strong><span class="num muted">{{ formatCheckTime(row.check_time) }}</span></div>
+              <div class="inc-head"><strong class="down">■ {{ targetDisplayName(row) }}</strong><span class="num muted">{{ formatCheckTime(row.check_time) }}</span></div>
               <div class="muted">{{ faultReason(row) }}</div>
               <div v-if="downstream(row.name).length" class="sup-line">⛓ 已抑制下游 {{ downstream(row.name).length }} 台：{{ downstream(row.name).slice(0, 4).join("、") }}{{ downstream(row.name).length > 4 ? " 等" : "" }}</div>
             </li>

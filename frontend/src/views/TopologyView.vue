@@ -11,7 +11,7 @@ import { showToast, toastError } from "../composables/toast";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import { launchExternalClient } from "../utils/launcher";
-import { uiStatus } from "../utils/status";
+import { targetDisplayName, uiStatus } from "../utils/status";
 import { buildGraphSeries, targetKeyOf, topologyTooltip, type TooltipParams, type TopoGraph, type TopoNode } from "../utils/topology";
 import LldpDiscoverySheet from "../components/topology/LldpDiscoverySheet.vue";
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
@@ -114,7 +114,10 @@ async function resetLayout(): Promise<void> {
 
 function openNode(node: TopoNode): void {
   const key = targetKeyOf(node);
-  const row = store.targets.find((t) => t.key === key);
+  const fallbackKey = `${node.name}|${node.address}|${node.check_type}`;
+  const row =
+    store.targets.find((t) => t.key === key || (Boolean(t.check_id) && t.check_id === key)) ??
+    store.targets.find((t) => t.key === fallbackKey);
   if (!row) return;
   selectedTarget.value = row;
   detailTarget.value = row;
@@ -127,7 +130,7 @@ async function launchSelectedNode(row: TargetRow): Promise<void> {
     asset_id: row.asset_id || undefined,
     target_key: row.key,
     offline: s === "down" || s === "unknown" || s === "suppressed",
-    deviceName: row.name,
+    deviceName: targetDisplayName(row),
   });
 }
 
@@ -185,7 +188,7 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="!readonly && selectedTarget" class="topo-quick-bar" data-test="topo-node-launch-bar">
       <div class="tqb-info">
-        <strong>{{ selectedTarget.name }}</strong>
+        <strong>{{ targetDisplayName(selectedTarget) }}</strong>
         <span class="num muted-text">{{ selectedTarget.address }}</span>
       </div>
       <div class="tqb-actions">

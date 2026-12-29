@@ -38,17 +38,42 @@ export interface CapabilitiesResponse {
   limits: CapabilitiesLimits;
 }
 
+export type LedgerDeviceType = "switch" | "server" | "other";
+export type LedgerConflictAction = "use_ledger" | "use_monitor";
+export type EndpointKind = "web" | "ssh" | "rdp";
+export type EndpointScheme = "http" | "https" | "ssh" | "rdp";
+
 export interface AssetEndpoint {
-  endpoint_id: string;
-  protocol: string;
+  endpoint_id?: string;
+  label?: string | null;
+  kind?: EndpointKind | string;
+  scheme?: EndpointScheme | string;
   host: string;
   port?: number | null;
   path?: string | null;
+  username_hint?: string | null;
+  is_primary?: boolean | 0 | 1;
+  allow_http_autofill?: boolean | 0 | 1;
+  sort_order?: number;
+  /** Compatibility fields (computed or legacy mocks). */
+  protocol?: string;
   url?: string | null;
   display_address?: string | null;
-  label?: string | null;
-  is_primary?: boolean;
   credential_set_id?: string | null;
+}
+
+export interface LedgerEndpointPayload {
+  endpoint_id?: string;
+  label?: string;
+  kind?: EndpointKind | string;
+  scheme?: EndpointScheme | string;
+  host?: string;
+  port?: number | null;
+  path?: string;
+  username_hint?: string;
+  is_primary?: boolean;
+  allow_http_autofill?: boolean;
+  url?: string;
 }
 
 export interface AssetCredentialSummary {
@@ -65,27 +90,55 @@ export interface LedgerAsset {
   asset_id: string;
   revision: number;
   name: string;
-  device_type?: string | null;
-  device_role?: string | null;
-  group?: string | null;
+  group_name?: string | null;
+  device_type?: LedgerDeviceType | string | null;
+  mgmt_ip?: string | null;
+  asset_tag?: string | null;
   location?: string | null;
   owner?: string | null;
+  warranty_until?: string | null;
+  notes?: string | null;
+  frequent?: boolean | 0 | 1;
+  archived?: boolean | 0 | 1;
+  monitor_check_id?: string | null;
+  sync_conflict?: Record<string, unknown> | boolean | null;
+  endpoints?: AssetEndpoint[];
+  /** Compatibility optional fields. */
+  group?: string | null;
+  device_role?: string | null;
   vendor?: string | null;
   model?: string | null;
-  asset_tag?: string | null;
-  notes?: string | null;
-  frequent?: boolean;
   primary_address?: string | null;
   management_url?: string | null;
-  endpoints?: AssetEndpoint[];
   target_keys?: string[];
   credential_summary?: AssetCredentialSummary | null;
+}
+
+export interface LedgerAssetWritePayload {
+  name?: string;
+  group_name?: string;
+  device_type?: LedgerDeviceType | string;
+  mgmt_ip?: string;
+  asset_tag?: string;
+  location?: string;
+  owner?: string;
+  warranty_until?: string;
+  notes?: string;
+  frequent?: boolean;
+  endpoints?: LedgerEndpointPayload[];
+  /** Legacy alias mapped to `group_name` during sanitization. */
+  group?: string;
+}
+
+export interface LedgerAssetPatchPayload extends LedgerAssetWritePayload {
+  revision: number;
+  conflict_action?: LedgerConflictAction;
 }
 
 export interface LedgerAssetsResponse {
   items: LedgerAsset[];
   next_cursor?: string | null;
-  total?: number;
+  total: number;
 }
 
 export interface LauncherOpenRequest {
@@ -103,9 +156,12 @@ export interface LauncherOpenResponse {
 }
 
 export interface SessionHostTicket {
-  host_url: string;
   ticket: string;
-  expires_at: string;
+  expires_in?: number;
+  host_url: string;
+  contract_version?: number;
+  reload_required?: boolean;
+  expires_at?: string;
 }
 
 export type VaultState = "uninitialized" | "locked" | "unlocked";
@@ -202,35 +258,81 @@ export interface HostImportUploadResponse {
   total_rows?: number;
 }
 
+export interface ImportPrecheckMatch {
+  asset_id: string;
+  name: string;
+  revision: number;
+}
+
+export type ImportPrecheckLevel =
+  | "same_endpoint"
+  | "same_asset_tag"
+  | "same_mgmt_ip"
+  | "same_name"
+  | "none";
+
 export interface ImportPrecheckRow {
-  row_index: number;
-  action: "create" | "update" | "skip" | "error";
-  name?: string;
-  address?: string;
-  normalized_url?: string;
-  reason?: string;
-  password_differs?: boolean;
-  existing_asset_id?: string | null;
-  conflict_fields?: string[];
+  row_no: number;
+  name: string;
+  mgmt_ip?: string | null;
+  status: "new" | "conflict" | "error";
+  level: ImportPrecheckLevel | string;
+  matches: ImportPrecheckMatch[];
+  duplicate_of_row?: number | null;
+  suggested_action: "create" | "update" | "skip";
+  decision_required: boolean;
+  credential_slots?: string[];
+  errors?: string[];
+  /** Optional display helpers if provided by host/backend. */
+  address?: string | null;
+  normalized_url?: string | null;
 }
 
 export interface ImportPrecheckResponse {
   import_id: string;
-  summary: {
-    create: number;
-    update: number;
-    skip: number;
+  filename?: string;
+  total: number;
+  precheck_digest: string;
+  counts: {
+    new: number;
+    conflict: number;
     error: number;
   };
+  pending_operations?: number;
   rows: ImportPrecheckRow[];
+}
+
+export interface ImportCommitDecision {
+  row_no: number;
+  action: "create" | "update" | "skip";
+  asset_id?: string;
+}
+
+export interface ImportCommitRequest {
+  idempotency_key: string;
+  precheck_digest: string;
+  decisions: ImportCommitDecision[];
+  create_monitors: boolean;
+}
+
+export interface ImportCommitResultItem {
+  row_no?: number;
+  action?: string;
+  status?: string;
+  asset_id?: string;
+  name?: string;
+  error?: string;
   errors?: string[];
 }
 
 export interface ImportCommitResponse {
-  import_id: string;
+  batch_id: string;
   created: number;
   updated: number;
   skipped: number;
-  failed: number;
-  errors?: string[];
+  errors: number | string[];
+  monitors_created?: number;
+  not_monitored_rows?: number[];
+  credentials?: "active" | "pending" | "none" | string;
+  items?: ImportCommitResultItem[];
 }

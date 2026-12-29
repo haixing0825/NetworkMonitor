@@ -11,9 +11,16 @@ export function uiStatus(row: TargetRow): UiStatus {
 
 const RANK: Record<UiStatus, number> = { down: 0, suppressed: 1, warn: 2, unknown: 3, up: 4, disabled: 5 };
 
+/** Prefer backend-sanitized `name_display` when showing legacy credentialed targets; edits still use `key`. */
+export function targetDisplayName(target?: { name?: string; name_display?: string } | null): string {
+  if (!target) return "";
+  const display = typeof target.name_display === "string" ? target.name_display.trim() : "";
+  return display || String(target.name ?? "");
+}
+
 /** Exceptions float to the top: root-cause faults, then suppressed, warnings, unknown, normal. */
 export function compareRows(a: TargetRow, b: TargetRow): number {
-  return RANK[uiStatus(a)] - RANK[uiStatus(b)] || String(a.name).localeCompare(String(b.name), "zh-CN");
+  return RANK[uiStatus(a)] - RANK[uiStatus(b)] || targetDisplayName(a).localeCompare(targetDisplayName(b), "zh-CN");
 }
 
 export function faultReason(row: TargetRow): string {

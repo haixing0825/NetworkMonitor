@@ -1,4 +1,4 @@
-import { ApiError, isReadonlyMode } from "./client";
+import { ApiError, extractApiErrorInfo, isReadonlyMode } from "./client";
 import { localV44Api } from "./localV44";
 import type {
   ClipboardCopyResponse,
@@ -18,6 +18,16 @@ export class HostNotRunningError extends Error {
   constructor(message = "保险箱与会话宿主服务未启动（监控与资产台账浏览不受影响）") {
     super(message);
     this.name = "HostNotRunningError";
+  }
+}
+
+export class HostReloadRequiredError extends Error {
+  readonly code = "HOST_RELOAD_REQUIRED";
+  constructor(
+    message = "会话宿主刚就绪或端口已更新，当前页面安全策略（CSP）尚未放行新端口，请刷新页面后重试",
+  ) {
+    super(message);
+    this.name = "HostReloadRequiredError";
   }
 }
 
@@ -46,6 +56,7 @@ export function resetHostSession(): void {
 function isHostNotRunningPayload(err: unknown): boolean {
   if (err instanceof HostNotRunningError) return true;
   if (err instanceof ApiError) {
+    if (err.code === "HOST_NOT_RUNNING") return true;
     if (err.status === 503 || err.status === 502) return true;
     const raw = JSON.stringify(err.body ?? "") + " " + err.message;
     if (raw.includes("HOST_NOT_RUNNING")) return true;
@@ -53,19 +64,15 @@ function isHostNotRunningPayload(err: unknown): boolean {
   return false;
 }
 
-function parseErrorMessage(status: number, body: unknown): string {
-  if (body && typeof body === "object") {
-    const rec = body as Record<string, unknown>;
-    if (typeof rec.message === "string" && rec.message) return rec.message;
-    if (typeof rec.detail === "string" && rec.detail) return rec.detail;
-    if (rec.detail && typeof rec.detail === "object" && "message" in (rec.detail as Record<string, unknown>)) {
-      return String((rec.detail as Record<string, unknown>).message);
-    }
-  }
+function hostStatusFallback(status: number): string {
   if (status === 401) return "会话宿主令牌已失效，请重试";
   if (status === 403) return "操作被安全策略拒绝";
   if (status === 423) return "保险箱已锁定，请先解锁";
   return `会话宿主请求失败（HTTP ${status}）`;
+}
+
+function parseHostError(status: number, body: unknown): { code: string; message: string } {
+  return extractApiErrorInfo(status, body, hostStatusFallback);
 }
 
 function parseRetryAfter(response: Response, body: unknown): number {
@@ -90,6 +97,9 @@ async function ensureHostSession(forceRefresh = false): Promise<HostSessionState
   inflightExchange = (async () => {
     try {
       const ticketRes = await localV44Api.issueSessionHostTicket();
+      if (ticketRes.reload_required) {
+        throw new HostReloadRequiredError();
+      }
       const base = ticketRes.host_url.replace(/\/+$/, "");
       let exchangeRes: Response;
       try {
@@ -111,7 +121,8 @@ async function ensureHostSession(forceRefresh = false): Promise<HostSessionState
         : await exchangeRes.text();
       if (!exchangeRes.ok) {
         if (exchangeRes.status === 503) throw new HostNotRunningError();
-        throw new ApiError(exchangeRes.status, parseErrorMessage(exchangeRes.status, payload), payload);
+        const errInfo = parseHostError(exchangeRes.status, payload);
+        throw new ApiError(exchangeRes.status, errInfo.message, payload, errInfo.code);
       }
 
       const rec = (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>;
@@ -120,6 +131,7 @@ async function ensureHostSession(forceRefresh = false): Promise<HostSessionState
       activeSession = { hostUrl: base, token };
       return activeSession;
     } catch (err) {
+      if (err instanceof HostReloadRequiredError) throw err;
       if (isHostNotRunningPayload(err)) throw new HostNotRunningError();
       throw err;
     } finally {
@@ -159,6 +171,14 @@ async function hostRequest<T>(method: string, path: string, options: HostRequest
     });
   } catch {
     activeSession = null;
+    try {
+      const ticketRes = await localV44Api.issueSessionHostTicket();
+      if (ticketRes.reload_required) {
+        throw new HostReloadRequiredError();
+      }
+    } catch (ticketErr) {
+      if (ticketErr instanceof HostReloadRequiredError) throw ticketErr;
+    }
     throw new HostNotRunningError();
   }
 
@@ -179,11 +199,13 @@ async function hostRequest<T>(method: string, path: string, options: HostRequest
 
   if (response.status === 429) {
     const secs = parseRetryAfter(response, payload);
-    throw new VaultRateLimitError(secs, parseErrorMessage(429, payload));
+    const errInfo = parseHostError(429, payload);
+    throw new VaultRateLimitError(secs, errInfo.message);
   }
 
   if (!response.ok) {
-    throw new ApiError(response.status, parseErrorMessage(response.status, payload), payload);
+    const errInfo = parseHostError(response.status, payload);
+    throw new ApiError(response.status, errInfo.message, payload, errInfo.code);
   }
 
   return payload as T;
@@ -216,7 +238,7 @@ export const sessionHostApi = {
     });
   },
 
-  patchVaultSettings(settings: { dpapi_enabled?: boolean }): Promise<VaultStatusResponse> {
+  patchVaultSettings(settings: { dpapi_enabled?: boolean; master_password?: string }): Promise<VaultStatusResponse> {
     return hostRequest<VaultStatusResponse>("PATCH", "/api/host/vault/settings", {
       body: settings,
     });
@@ -314,9 +336,16 @@ export const sessionHostApi = {
     return Array.isArray(res) ? res : (res.items ?? []);
   },
 
-  exportVaultBackup(backupPassword: string): Promise<Blob> {
+  deleteCredentialSet(setId: string): Promise<{ deleted?: boolean }> {
+    return hostRequest<{ deleted?: boolean }>(
+      "DELETE",
+      `/api/host/vault/sets/${encodeURIComponent(setId)}`,
+    );
+  },
+
+  exportVaultBackup(masterPassword: string, backupPassword: string): Promise<Blob> {
     return hostRequest<Blob>("POST", "/api/host/vault/backup", {
-      body: { backup_password: backupPassword },
+      body: { master_password: masterPassword, backup_password: backupPassword },
       responseType: "blob",
     });
   },

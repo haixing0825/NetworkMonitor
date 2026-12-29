@@ -8,7 +8,7 @@ import { useInspection } from "../composables/inspection";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
 import type { ExpiringCredentialItem } from "../types/v44";
-import { faultReason, formatCheckTime, formatLatency, uiStatus } from "../utils/status";
+import { faultReason, formatCheckTime, formatLatency, targetDisplayName, uiStatus } from "../utils/status";
 import { countPercent, upShare } from "../utils/availability";
 import LanPlatformEvents from "../components/health/LanPlatformEvents.vue";
 import NmButton from "../components/ui/NmButton.vue";
@@ -146,7 +146,7 @@ function focusRow(row: TargetRow): void {
         <div class="cards">
           <button v-for="row in rootFaults" :key="row.key" type="button" class="fault-card" @click="focusRow(row)">
             <div class="fc-top">
-              <strong class="fc-name"><i class="sq" aria-hidden="true" />{{ row.name }}<span class="num">（{{ row.address }}）</span></strong>
+              <strong class="fc-name"><i class="sq" aria-hidden="true" />{{ targetDisplayName(row) }}<span class="num">（{{ row.address }}）</span></strong>
               <span class="num fc-time">{{ formatCheckTime(row.check_time) }}</span>
             </div>
             <div class="fc-reason">
@@ -163,7 +163,7 @@ function focusRow(row: TargetRow): void {
         <div class="cards">
           <button v-for="row in warnRows" :key="row.key" type="button" class="warn-card" @click="focusRow(row)">
             <div class="wc-title"><i class="tri" aria-hidden="true" />{{ (row.warnings ?? [])[0] }}</div>
-            <div class="muted-text">{{ row.name }}（{{ row.address }}）<template v-if="(row.warnings ?? []).length > 1"> · 另有 {{ (row.warnings ?? []).length - 1 }} 项</template></div>
+            <div class="muted-text">{{ targetDisplayName(row) }}（{{ row.address }}）<template v-if="(row.warnings ?? []).length > 1"> · 另有 {{ (row.warnings ?? []).length - 1 }} 项</template></div>
           </button>
           <div v-for="w in warranty" :key="`${w.name}-${w.address}`" class="asset-card">
             <div class="ac-title">资产维保{{ w.days_left < 0 ? "已过期" : "临期" }}（{{ w.label }}）</div>

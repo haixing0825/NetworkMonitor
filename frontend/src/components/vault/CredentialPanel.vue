@@ -18,12 +18,13 @@ import {
   X,
 } from "lucide-vue-next";
 import { isReadonlyMode } from "../../api/client";
-import { HostNotRunningError, sessionHostApi, VaultRateLimitError } from "../../api/sessionHost";
+import { HostNotRunningError, HostReloadRequiredError, sessionHostApi, VaultRateLimitError } from "../../api/sessionHost";
 import { useCapabilities } from "../../composables/capabilities";
 import { showToast, toastError } from "../../composables/toast";
 import { useVault } from "../../composables/vault";
 import type { CredentialHistoryEntry, CredentialSetMeta, VaultRestoreInspectResponse } from "../../types/v44";
 import NmButton from "../ui/NmButton.vue";
+import NmDialog from "../ui/NmDialog.vue";
 import NmSwitch from "../ui/NmSwitch.vue";
 
 const props = withDefaults(
@@ -57,9 +58,17 @@ const retryCountdown = ref(0);
 let retryTimer: ReturnType<typeof setInterval> | null = null;
 
 const activeSubpanel = ref<"none" | "settings" | "backup" | "restore" | "change-pwd">("none");
+// Q1: ephemeral local master password confirmation for .nmvault backup export (NEVER in Pinia).
+const backupMasterPwd = ref("");
 const backupPwd = ref("");
 const backupPwdConfirm = ref("");
 const backupBusy = ref(false);
+
+// Q2: ephemeral local master password confirmation dialog for enabling Windows DPAPI (NEVER in Pinia).
+const dpapiConfirmOpen = ref(false);
+const dpapiMasterPwd = ref("");
+const dpapiBusy = ref(false);
+const dpapiError = ref("");
 
 const restoreFile = ref<File | null>(null);
 const restorePwd = ref("");
@@ -139,6 +148,43 @@ function clearRevealedPlaintext(): void {
   revealError.value = "";
 }
 
+function clearEphemeralPasswords(): void {
+  clearRevealedPlaintext();
+  backupMasterPwd.value = "";
+  backupPwd.value = "";
+  backupPwdConfirm.value = "";
+  dpapiMasterPwd.value = "";
+  dpapiError.value = "";
+  oldMasterPwd.value = "";
+  newMasterPwd.value = "";
+  newMasterPwdConfirm.value = "";
+  unlockPwd.value = "";
+  initPwd.value = "";
+  initPwdConfirm.value = "";
+  restorePwd.value = "";
+  editPassword.value = "";
+  rotationNewPassword.value = "";
+}
+
+function reloadPage(): void {
+  if (typeof window !== "undefined") {
+    window.location.reload();
+  }
+}
+
+function handleHostError(err: unknown, fallbackToast: string): boolean {
+  if (err instanceof HostReloadRequiredError) {
+    vault.markReloadRequired(err.message);
+    return true;
+  }
+  if (err instanceof HostNotRunningError) {
+    void vault.refreshStatus();
+    return true;
+  }
+  toastError(err, fallbackToast);
+  return false;
+}
+
 function stopRetryTimer(): void {
   if (retryTimer) {
     clearInterval(retryTimer);
@@ -191,7 +237,9 @@ async function loadSets(): Promise<void> {
       activeSetId.value = list[0].set_id;
     }
   } catch (err) {
-    if (err instanceof HostNotRunningError) {
+    if (err instanceof HostReloadRequiredError) {
+      vault.markReloadRequired(err.message);
+    } else if (err instanceof HostNotRunningError) {
       await vault.refreshStatus();
     } else {
       toastError(err, "读取凭据元信息失败");
@@ -242,7 +290,9 @@ async function submitUnlock(): Promise<void> {
     showToast("保险箱已解锁");
     await loadSets();
   } catch (err) {
-    if (err instanceof VaultRateLimitError) {
+    if (err instanceof HostReloadRequiredError) {
+      vault.markReloadRequired(err.message);
+    } else if (err instanceof VaultRateLimitError) {
       startRetryTimer(err.retryAfterSeconds);
       unlockError.value = err.message;
     } else {
@@ -266,12 +316,49 @@ async function lockVaultNow(): Promise<void> {
 }
 
 async function toggleDpapi(enabled: boolean): Promise<void> {
+  if (enabled) {
+    // Q2: Enabling Windows DPAPI requires re-confirming current master_password in a modal.
+    dpapiMasterPwd.value = "";
+    dpapiError.value = "";
+    dpapiConfirmOpen.value = true;
+    return;
+  }
+  // Disabling DPAPI does NOT require master_password.
   try {
-    const res = await sessionHostApi.patchVaultSettings({ dpapi_enabled: enabled });
+    const res = await sessionHostApi.patchVaultSettings({ dpapi_enabled: false });
     vault.applyStatus(res);
-    showToast(enabled ? "已开启 Windows DPAPI 快捷解锁" : "已关闭 Windows DPAPI 快捷解锁");
+    showToast("已关闭 Windows DPAPI 快捷解锁");
   } catch (err) {
-    toastError(err, "更新保险箱设置失败");
+    handleHostError(err, "更新保险箱设置失败");
+  }
+}
+
+async function confirmEnableDpapi(): Promise<void> {
+  if (!dpapiMasterPwd.value) {
+    dpapiError.value = "请输入当前保险箱主密码";
+    return;
+  }
+  const masterPwd = dpapiMasterPwd.value;
+  dpapiBusy.value = true;
+  dpapiError.value = "";
+  try {
+    const res = await sessionHostApi.patchVaultSettings({
+      dpapi_enabled: true,
+      master_password: masterPwd,
+    });
+    vault.applyStatus(res);
+    dpapiConfirmOpen.value = false;
+    showToast("已开启 Windows DPAPI 快捷解锁");
+  } catch (err) {
+    if (err instanceof HostReloadRequiredError) {
+      dpapiConfirmOpen.value = false;
+      vault.markReloadRequired(err.message);
+    } else {
+      dpapiError.value = err instanceof Error ? err.message : "主密码校验失败，未能开启 DPAPI";
+    }
+  } finally {
+    dpapiMasterPwd.value = "";
+    dpapiBusy.value = false;
   }
 }
 
@@ -293,13 +380,17 @@ async function submitChangeMasterPassword(): Promise<void> {
     activeSubpanel.value = "none";
     showToast("主密码已更新，建议重新导出 .nmvault 备份");
   } catch (err) {
-    toastError(err, "修改主密码失败");
+    handleHostError(err, "修改主密码失败");
   } finally {
     changePwdBusy.value = false;
   }
 }
 
 async function submitExportBackup(): Promise<void> {
+  if (!backupMasterPwd.value) {
+    showToast("请输入当前主密码以确认导出备份", "error");
+    return;
+  }
   if (backupPwd.value.length < 8) {
     showToast("请设置至少 8 位的独立备份口令", "error");
     return;
@@ -308,9 +399,11 @@ async function submitExportBackup(): Promise<void> {
     showToast("两次输入的独立备份口令不一致", "error");
     return;
   }
+  const masterPwd = backupMasterPwd.value;
+  const bkpPwd = backupPwd.value;
   backupBusy.value = true;
   try {
-    const blob = await sessionHostApi.exportVaultBackup(backupPwd.value);
+    const blob = await sessionHostApi.exportVaultBackup(masterPwd, bkpPwd);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -323,8 +416,10 @@ async function submitExportBackup(): Promise<void> {
     activeSubpanel.value = "none";
     showToast("已导出 .nmvault 加密备份文件");
   } catch (err) {
-    toastError(err, "导出备份失败");
+    handleHostError(err, "导出备份失败");
   } finally {
+    // Q1: Always wipe local master_password immediately after submission.
+    backupMasterPwd.value = "";
     backupBusy.value = false;
   }
 }
@@ -560,12 +655,41 @@ function formatShortTime(ts?: string | null): string {
   return ts.replace("T", " ").slice(0, 16);
 }
 
+watch(activeSubpanel, (panel) => {
+  if (panel !== "backup") {
+    backupMasterPwd.value = "";
+    backupPwd.value = "";
+    backupPwdConfirm.value = "";
+  }
+  if (panel !== "change-pwd") {
+    oldMasterPwd.value = "";
+    newMasterPwd.value = "";
+    newMasterPwdConfirm.value = "";
+  }
+});
+
+watch(postInitBackupGuide, (visible) => {
+  if (!visible) {
+    backupMasterPwd.value = "";
+    backupPwd.value = "";
+    backupPwdConfirm.value = "";
+  }
+});
+
+watch(dpapiConfirmOpen, (isOpen) => {
+  if (!isOpen) {
+    dpapiMasterPwd.value = "";
+    dpapiError.value = "";
+  }
+});
+
 watch(open, (isOpen) => {
   if (!isOpen) {
-    clearRevealedPlaintext();
+    clearEphemeralPasswords();
     revealTarget.value = null;
     editingSlot.value = null;
     rotationOpen.value = false;
+    dpapiConfirmOpen.value = false;
     return;
   }
   if (props.initialPanel === "restore") {
@@ -602,7 +726,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  clearRevealedPlaintext();
+  clearEphemeralPasswords();
   stopRetryTimer();
   if (typeof document !== "undefined") {
     document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -654,6 +778,21 @@ onBeforeUnmount(() => {
           <p>{{ caps.degradedMessage("vault") }}</p>
         </div>
       </div>
+    </div>
+
+    <!-- Session Host CSP reload required -->
+    <div v-else-if="vault.reloadRequired.value" class="cd-body">
+      <div class="cd-notice warn" data-test="host-reload-required">
+        <ShieldAlert :size="16" aria-hidden="true" />
+        <div>
+          <strong>需要刷新页面以同步会话宿主安全策略</strong>
+          <p>{{ vault.hostError.value || "会话宿主在页面加载后才就绪或切换了端口，当前页面 CSP 尚未放行新端口，请刷新页面后重试。" }}</p>
+        </div>
+      </div>
+      <NmButton variant="primary" data-test="reload-page-btn" @click="reloadPage">
+        <RefreshCw :size="14" aria-hidden="true" />
+        <span>立即刷新页面</span>
+      </NmButton>
     </div>
 
     <!-- Session Host not running -->
@@ -748,15 +887,25 @@ onBeforeUnmount(() => {
         <p class="muted-text">请使用<strong>独立备份口令</strong>导出加密备份文件，妥善保存在离线 U 盘或安全位置。</p>
         <div class="cd-form">
           <label class="cd-field">
+            <span>当前主密码（二次确认）</span>
+            <input v-model="backupMasterPwd" type="password" autocomplete="current-password" placeholder="请输入当前保险箱主密码以确认导出" data-test="backup-master-input" />
+          </label>
+          <label class="cd-field">
             <span>独立备份口令（至少 8 位）</span>
-            <input v-model="backupPwd" type="password" autocomplete="new-password" placeholder="与主密码独立，用于解密备份文件" />
+            <input v-model="backupPwd" type="password" autocomplete="new-password" placeholder="与主密码独立，用于解密备份文件" data-test="backup-pwd-input" />
           </label>
           <label class="cd-field">
             <span>确认备份口令</span>
-            <input v-model="backupPwdConfirm" type="password" autocomplete="new-password" placeholder="请再次输入备份口令" />
+            <input v-model="backupPwdConfirm" type="password" autocomplete="new-password" placeholder="请再次输入备份口令" data-test="backup-pwd-confirm-input" />
           </label>
           <div class="cd-row-btns">
-            <NmButton variant="primary" :loading="backupBusy" :disabled="backupPwd.length < 8 || backupPwd !== backupPwdConfirm" @click="submitExportBackup">
+            <NmButton
+              variant="primary"
+              :loading="backupBusy"
+              :disabled="!backupMasterPwd || backupPwd.length < 8 || backupPwd !== backupPwdConfirm"
+              data-test="backup-export-submit"
+              @click="submitExportBackup"
+            >
               <Download :size="14" aria-hidden="true" />
               <span>立即导出 .nmvault</span>
             </NmButton>
@@ -773,8 +922,8 @@ onBeforeUnmount(() => {
           <span v-if="idleCountdownText" class="num muted-text">· {{ idleCountdownText }}</span>
         </span>
         <div class="cd-status-actions">
-          <button type="button" class="cd-mini-btn" @click="activeSubpanel = activeSubpanel === 'backup' ? 'none' : 'backup'">备份/恢复</button>
-          <button type="button" class="cd-mini-btn" @click="activeSubpanel = activeSubpanel === 'settings' ? 'none' : 'settings'">安全</button>
+          <button type="button" class="cd-mini-btn" data-test="vault-backup-tab-btn" @click="activeSubpanel = activeSubpanel === 'backup' ? 'none' : 'backup'">备份/恢复</button>
+          <button type="button" class="cd-mini-btn" data-test="vault-settings-tab-btn" @click="activeSubpanel = activeSubpanel === 'settings' ? 'none' : 'settings'">安全</button>
           <button type="button" class="cd-mini-btn danger" data-test="vault-lock-btn" @click="lockVaultNow">立即锁定</button>
         </div>
       </div>
@@ -787,7 +936,7 @@ onBeforeUnmount(() => {
             <div class="cd-switch-label">Windows DPAPI 本机免密解锁</div>
             <div class="muted-text">{{ isWindows ? "默认关闭；开启后当前 Windows 账户登录时可免输主密码" : "仅 Windows 平台可用" }}</div>
           </div>
-          <NmSwitch :model-value="vault.dpapiEnabled.value" label="Windows DPAPI 开关" :disabled="!isWindows" @update:model-value="toggleDpapi" />
+          <NmSwitch :model-value="vault.dpapiEnabled.value" label="Windows DPAPI 开关" :disabled="!isWindows" data-test="dpapi-switch" @update:model-value="toggleDpapi" />
         </label>
         <div class="cd-divider" />
         <button type="button" class="cd-link-btn" @click="activeSubpanel = 'change-pwd'">修改保险箱主密码 →</button>
@@ -808,14 +957,33 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Backup / Restore subpanel -->
-      <section v-if="activeSubpanel === 'backup'" class="cd-card">
+      <section v-if="activeSubpanel === 'backup'" class="cd-card" data-test="vault-backup-panel">
         <h3 class="cd-card-title">导出 .nmvault 加密备份</h3>
-        <p class="muted-text">使用独立备份口令加密，可跨机迁移或应急恢复。</p>
+        <p class="muted-text">需输入当前主密码二次确认，并使用独立备份口令加密；可跨机迁移或应急恢复。</p>
         <div class="cd-form">
-          <label class="cd-field"><span>独立备份口令（≥8 位）</span><input v-model="backupPwd" type="password" /></label>
-          <label class="cd-field"><span>确认备份口令</span><input v-model="backupPwdConfirm" type="password" /></label>
+          <label class="cd-field">
+            <span>当前主密码（二次确认）</span>
+            <input v-model="backupMasterPwd" type="password" autocomplete="current-password" placeholder="输入当前保险箱主密码" data-test="backup-master-input" />
+          </label>
+          <label class="cd-field">
+            <span>独立备份口令（≥8 位）</span>
+            <input v-model="backupPwd" type="password" autocomplete="new-password" placeholder="用于解密 .nmvault 文件" data-test="backup-pwd-input" />
+          </label>
+          <label class="cd-field">
+            <span>确认备份口令</span>
+            <input v-model="backupPwdConfirm" type="password" autocomplete="new-password" placeholder="请再次输入备份口令" data-test="backup-pwd-confirm-input" />
+          </label>
           <div class="cd-row-btns">
-            <NmButton size="sm" variant="primary" :loading="backupBusy" :disabled="backupPwd.length < 8 || backupPwd !== backupPwdConfirm" @click="submitExportBackup">导出 .nmvault</NmButton>
+            <NmButton
+              size="sm"
+              variant="primary"
+              :loading="backupBusy"
+              :disabled="!backupMasterPwd || backupPwd.length < 8 || backupPwd !== backupPwdConfirm"
+              data-test="backup-export-submit"
+              @click="submitExportBackup"
+            >
+              导出 .nmvault
+            </NmButton>
             <NmButton size="sm" variant="quiet" @click="activeSubpanel = 'restore'">切换到恢复备份</NmButton>
           </div>
         </div>
@@ -1009,6 +1177,32 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </section>
+
+    <!-- Q2: Master password confirmation dialog when enabling Windows DPAPI -->
+    <NmDialog
+      v-model:open="dpapiConfirmOpen"
+      title="确认开启 Windows DPAPI 快捷解锁"
+      description="开启后当前 Windows 账户可在本机快捷解锁保险箱，请输入当前主密码以确认授权。"
+      confirm-text="确认开启"
+      :busy="dpapiBusy"
+      :confirm-disabled="!dpapiMasterPwd"
+      @confirm="confirmEnableDpapi"
+    >
+      <form class="cd-form" data-test="dpapi-confirm-form" @submit.prevent="confirmEnableDpapi">
+        <label class="cd-field">
+          <span>当前保险箱主密码</span>
+          <input
+            v-model="dpapiMasterPwd"
+            type="password"
+            autocomplete="current-password"
+            required
+            placeholder="请输入当前主密码"
+            data-test="dpapi-master-input"
+          />
+        </label>
+        <p v-if="dpapiError" class="cd-err" role="alert" data-test="dpapi-confirm-error">{{ dpapiError }}</p>
+      </form>
+    </NmDialog>
   </aside>
 </template>
 
