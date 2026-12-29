@@ -80,7 +80,9 @@ async function launchTarget(row: TargetRow): Promise<void> {
   const s = uiStatus(row);
   await launchExternalClient({
     asset_id: row.asset_id || undefined,
+    check_id: row.check_id || undefined,
     target_key: row.key,
+    address: row.address,
     offline: s === "down" || s === "unknown" || s === "suppressed",
     deviceName: targetDisplayName(row),
   });
@@ -92,7 +94,9 @@ async function launchIncident(i: Incident): Promise<void> {
   await launchExternalClient({
     asset_id: i.asset_id || matched?.asset_id || undefined,
     endpoint_id: i.endpoint_id || undefined,
+    check_id: matched?.check_id || undefined,
     target_key: i.target_key,
+    address: i.address || matched?.address,
     offline,
     deviceName: i.name,
   });
@@ -167,8 +171,8 @@ async function launchIncident(i: Incident): Promise<void> {
           <thead>
             <tr>
               <th style="width: 200px">设备</th>
-              <th style="width: 132px">开始时间</th>
-              <th style="width: 132px">恢复时间</th>
+              <th style="width: 164px; min-width: 164px">开始时间</th>
+              <th style="width: 164px; min-width: 164px">恢复时间</th>
               <th style="width: 96px">持续时长</th>
               <th>故障原因</th>
               <th v-if="!readonly" style="width: 120px">操作</th>
@@ -180,8 +184,8 @@ async function launchIncident(i: Incident): Promise<void> {
                 <span class="cell-ellipsis name" :title="item.name">{{ item.name }}</span>
                 <span class="cell-ellipsis num muted-text" :title="item.address">{{ item.address }}</span>
               </td>
-              <td class="num">{{ fmt(item.started_at) }}</td>
-              <td class="num">{{ fmt(item.recovered_at) }}</td>
+              <td class="num col-dt">{{ fmt(item.started_at) }}</td>
+              <td class="num col-dt">{{ fmt(item.recovered_at) }}</td>
               <td :class="{ bad: item.duration_minutes == null }">{{ durationText(item) }}</td>
               <td><span class="cell-ellipsis muted-text" :title="item.error_msg">{{ item.error_msg || "-" }}</span></td>
               <td v-if="!readonly" class="action-cell">
@@ -208,4 +212,5 @@ async function launchIncident(i: Incident): Promise<void> {
 .reason { color: var(--danger); }
 .bad { color: var(--danger); font-weight: 600; }
 .action-cell { display: flex; align-items: center; gap: 4px; }
+.col-dt { white-space: nowrap; min-width: 164px; overflow: visible !important; text-overflow: clip !important; }
 </style>

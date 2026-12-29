@@ -7,11 +7,11 @@ import { localV44Api } from "../api/localV44";
 import { snmpInspectionsApi } from "../api/snmpInspections";
 import { useCapabilities } from "../composables/capabilities";
 import { useInspection } from "../composables/inspection";
+import { upsertCachedLedgerAsset, useLedgerAssets } from "../composables/ledger";
 import { showToast, toastError } from "../composables/toast";
 import { useVault } from "../composables/vault";
 import { useMonitorStore } from "../stores/monitor";
 import type { SnmpReadonlyStatus, TargetRow } from "../types/monitor";
-import type { LedgerAsset } from "../types/v44";
 import {
   buildAssetSearchIndex,
   DEVICE_TYPE_LABELS,
@@ -44,6 +44,7 @@ const store = useMonitorStore();
 const readonly = isReadonlyMode();
 const vault = useVault();
 const caps = useCapabilities();
+const ledger = useLedgerAssets();
 const route = inject(routeLocationKey, null);
 const router = inject(routerKey, null);
 const inspection = useInspection();
@@ -68,8 +69,8 @@ watch(viewMode, (v) => { if (!readonly) localStorage.setItem(VIEW_MODE_KEY, v); 
 watch(() => route?.query.filter, (v) => { if (v) filter.value = String(v); });
 watch(() => route?.query.search, (v) => { if (v) search.value = String(v); });
 
-// --- Ledger assets + local frequent fallback --------------------------------
-const ledgerAssets = ref<LedgerAsset[]>([]);
+// --- Ledger assets (shared paginated store) + local frequent fallback -------
+const ledgerAssets = ledger.assets;
 const localFrequentIds = ref<Set<string>>(loadLocalFrequent());
 
 function loadLocalFrequent(): Set<string> {
@@ -92,13 +93,26 @@ function saveLocalFrequent(next: Set<string>): void {
   }
 }
 
-async function loadLedgerAssets(): Promise<void> {
+async function loadLedgerAssets(force = true): Promise<void> {
   if (readonly) return;
-  try {
-    const res = await localV44Api.listLedgerAssets({ limit: 1000 });
-    ledgerAssets.value = res.items ?? [];
-  } catch {
-    // Non-fatal: older mock environments may only populate store.targets.
+  await ledger.loadAll({ force });
+  if (vault.state.value === "unlocked") {
+    void ledger.syncVaultSummaries(pagedRows.value.map((r) => r.assetId));
+  }
+}
+
+async function onImported(): Promise<void> {
+  ledger.invalidateVaultSummaries();
+  await ledger.loadAll({ force: true });
+  if (vault.state.value === "unlocked") {
+    await ledger.syncVaultSummaries(pagedRows.value.map((r) => r.assetId), { force: true });
+  }
+}
+
+async function onCredentialsUpdated(): Promise<void> {
+  await ledger.loadAll({ force: true });
+  if (vault.state.value === "unlocked") {
+    void ledger.syncVaultSummaries(pagedRows.value.map((r) => r.assetId));
   }
 }
 
@@ -360,15 +374,14 @@ async function toggleFrequent(asset: UnifiedAssetRow): Promise<void> {
   else nextSet.delete(asset.assetId);
   saveLocalFrequent(nextSet);
 
-  const ledgerMatch = ledgerAssets.value.find((a) => a.asset_id === asset.assetId);
+  const ledgerMatch = ledger.rawAssets.value.find((a) => a.asset_id === asset.assetId);
   if (ledgerMatch) {
     try {
       const updated = await localV44Api.patchLedgerAsset(asset.assetId, {
         revision: ledgerMatch.revision,
         frequent: nextVal,
       });
-      ledgerMatch.revision = updated.revision;
-      ledgerMatch.frequent = Boolean(updated.frequent);
+      upsertCachedLedgerAsset({ ...ledgerMatch, ...updated, frequent: Boolean(updated.frequent) });
     } catch {
       // Keep local pin active if ledger PATCH is unavailable.
     }
@@ -382,7 +395,9 @@ async function quickLaunch(asset: UnifiedAssetRow): Promise<void> {
   await launchExternalClient({
     asset_id: asset.assetId,
     endpoint_id: asset.endpointId || undefined,
-    target_key: asset.target.key,
+    check_id: asset.target.check_id || undefined,
+    target_key: asset.rowKey.startsWith("ledger|") ? undefined : asset.target.key,
+    address: asset.managementAddress || asset.target.address,
     protocol: asset.protocol,
     offline,
     deviceName: targetDisplayName(asset.target),
@@ -403,8 +418,11 @@ async function launchLegacy(row: TargetRow, kind: "ssh" | "rdp" | "browser"): Pr
   const s = uiStatus(row);
   await launchExternalClient({
     asset_id: row.asset_id || undefined,
+    check_id: row.check_id || undefined,
     target_key: row.key,
+    address: row.address,
     protocol: kind === "browser" ? "HTTPS" : kind.toUpperCase(),
+    legacyKind: kind,
     offline: s === "down" || s === "unknown" || s === "suppressed",
     deviceName: targetDisplayName(row),
   });
@@ -495,34 +513,57 @@ function rowClass(asset: UnifiedAssetRow): Record<string, boolean> {
   };
 }
 
-function credentialBadge(asset: UnifiedAssetRow): { text: string; cls: string } {
+function credentialBadge(asset: UnifiedAssetRow): { text: string; cls: string; title: string } {
   const c = asset.credentialSummary;
   if (!c || (!c.has_credential && !c.slot_a_has_value && !c.slot_b_has_value)) {
-    return { text: "未配置", cls: "cred-empty" };
+    return { text: "未配置", cls: "cred-empty", title: "点击打开右侧双密码保险箱录入凭据" };
   }
-  if (c.expiry_status === "expired") return { text: "密码已过期", cls: "cred-danger" };
-  if (c.expiry_status === "expiring") return { text: "密码临期", cls: "cred-warn" };
-  if (c.active_slot === "A") return { text: c.slot_b_has_value ? "A有效 · 双槽" : "A槽有效", cls: "cred-ok" };
-  if (c.active_slot === "B") return { text: c.slot_a_has_value ? "B有效 · 双槽" : "B槽有效", cls: "cred-ok" };
-  return { text: "已存 · 槽位待确认", cls: "cred-muted" };
+  if (c.expiry_status === "expired") return { text: "密码已过期", cls: "cred-danger", title: "存在已过期的凭据槽位，点击查看" };
+  if (c.expiry_status === "expiring") return { text: "密码临期", cls: "cred-warn", title: "存在即将到期的凭据槽位，点击查看" };
+  const both = Boolean(c.slot_a_has_value && c.slot_b_has_value);
+  if (both) {
+    const suffix = c.active_slot === "A" ? "（槽位 A 有效）" : c.active_slot === "B" ? "（槽位 B 有效）" : "";
+    return { text: "已配置双槽", cls: "cred-ok", title: `已配置双槽凭据${suffix}` };
+  }
+  if (c.active_slot === "A") return { text: "槽位 A 有效", cls: "cred-ok", title: "当前有效密码：槽位 A" };
+  if (c.active_slot === "B") return { text: "槽位 B 有效", cls: "cred-ok", title: "当前有效密码：槽位 B" };
+  if (c.slot_a_has_value) return { text: "槽位 A 有效", cls: "cred-ok", title: "已录入槽位 A 凭据" };
+  if (c.slot_b_has_value) return { text: "槽位 B 有效", cls: "cred-ok", title: "已录入槽位 B 凭据" };
+  return { text: "已配置", cls: "cred-muted", title: "已配置凭据，槽位待确认" };
 }
+
+watch(
+  [() => vault.state.value, () => pagedRows.value.map((r) => r.assetId).join(",")],
+  ([st], [prevSt]) => {
+    if (!readonly && st === "unlocked") {
+      const justUnlocked = prevSt !== "unlocked";
+      void ledger.syncVaultSummaries(pagedRows.value.map((r) => r.assetId), { force: justUnlocked });
+    }
+  },
+);
 
 onMounted(() => {
   if (!readonly) {
     void caps.load();
-    void loadLedgerAssets();
+    void loadLedgerAssets(true);
     void vault.refreshStatus();
   }
 });
 </script>
 
 <template>
-  <div class="targets-shell" @click="exportMenuOpen = false">
+  <div class="targets-shell" :class="{ 'drawer-open': !readonly && credOpen }" @click="exportMenuOpen = false">
     <main class="page-body">
       <div class="page-header">
         <div class="header-left">
           <h1 class="page-title">设备资产</h1>
-          <p class="page-subtitle">统一纳管设备台账、一键外部登录与双密码凭据；异常设备自动置顶。</p>
+          <p class="page-subtitle">
+            {{
+              readonly
+                ? "只读查看纳管设备实时运行状态、响应延迟与异常摘要；异常设备自动置顶。"
+                : "统一纳管设备台账、一键外部登录与双密码凭据；异常设备自动置顶。"
+            }}
+          </p>
         </div>
 
         <div v-if="!readonly" class="page-actions" data-test="targets-local-actions">
@@ -601,8 +642,8 @@ onMounted(() => {
             <input
               v-model="search"
               type="search"
-              class="search-input"
-              placeholder="搜索名称、IP、型号或位置…"
+              class="search-input targets-search-input"
+              placeholder="搜索名称 / IP / 型号 / 位置"
               aria-label="搜索设备资产"
             />
           </div>
@@ -655,18 +696,18 @@ onMounted(() => {
             </div>
           </div>
 
-          <div class="table-scroll">
+          <div class="table-scroll targets-table-scroll">
             <!-- Mode A: Design 01 Unified Login Columns (local mode default) -->
-            <table v-if="!readonly && viewMode === 'login'" class="nm-table" :class="{ compact }" data-test="assets-login-table">
+            <table v-if="!readonly && viewMode === 'login'" class="nm-table targets-table assets-login-table" :class="{ compact }" data-test="assets-login-table">
               <thead>
                 <tr>
-                  <th style="width: 38px"><span class="sr-only">常用</span></th>
-                  <th style="width: 220px">设备名称</th>
-                  <th style="width: 118px">状态</th>
-                  <th style="width: 196px">管理入口</th>
-                  <th class="col-group" style="width: 144px">位置 / 分组</th>
-                  <th style="width: 136px">双密码状态</th>
-                  <th style="width: 192px">操作</th>
+                  <th style="width: 36px"><span class="sr-only">常用</span></th>
+                  <th class="col-name" style="width: 196px">设备名称</th>
+                  <th style="width: 108px">状态</th>
+                  <th class="col-entry" style="width: 214px">管理入口</th>
+                  <th class="col-group" style="width: 140px">位置 / 分组</th>
+                  <th style="width: 126px">双密码状态</th>
+                  <th class="col-sticky-action" style="width: 148px">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -741,6 +782,7 @@ onMounted(() => {
                       type="button"
                       class="cred-pill"
                       :class="credentialBadge(asset).cls"
+                      :title="credentialBadge(asset).title"
                       :data-test="`cred-pill-${asset.assetId}`"
                       @click="openCredentialsFor(asset)"
                     >
@@ -748,7 +790,7 @@ onMounted(() => {
                       <span>{{ credentialBadge(asset).text }}</span>
                     </button>
                   </td>
-                  <td class="col-actions-wide" @click.stop>
+                  <td class="col-actions-wide col-sticky-action" @click.stop>
                     <div class="row-action-group">
                       <NmButton
                         size="sm"
@@ -774,18 +816,18 @@ onMounted(() => {
             </table>
 
             <!-- Mode B: Monitoring Metrics Columns (also ALWAYS used in readonly mode!) -->
-            <table v-else class="nm-table" :class="{ compact }" data-test="assets-metrics-table">
+            <table v-else class="nm-table targets-table assets-metrics-table" :class="{ compact }" data-test="assets-metrics-table">
               <thead>
                 <tr>
-                  <th style="width: 120px">状态</th>
+                  <th style="width: 118px">状态</th>
                   <th style="width: 176px">设备名称</th>
-                  <th style="width: 180px">地址 / 端点</th>
-                  <th class="col-proto" style="width: 96px">协议</th>
-                  <th class="col-group" style="width: 154px">分组与位置</th>
+                  <th style="width: 184px">地址 / 端点</th>
+                  <th class="col-proto" :style="{ width: readonly ? '100px' : '152px', minWidth: '100px' }">协议</th>
+                  <th class="col-group" style="width: 150px">分组与位置</th>
                   <th style="width: 96px; text-align: right">响应延迟</th>
                   <th>关键指标 / 故障原因</th>
                   <th class="col-time" style="width: 96px">最近检测</th>
-                  <th v-if="!readonly" class="col-actions" style="width: 48px"><span class="sr-only">操作</span></th>
+                  <th v-if="!readonly" class="col-actions col-sticky-action" style="width: 52px"><span class="sr-only">操作</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -812,24 +854,26 @@ onMounted(() => {
                   </td>
                   <td><span class="cell-ellipsis num" :title="asset.target.address">{{ asset.target.address }}</span></td>
                   <td class="col-proto">
-                    <span class="proto-chip">{{ CHECK_TYPE_LABELS[asset.target.check_type] ?? asset.target.check_type }}</span>
-                    <button
-                      v-if="roStatusFor(asset.target)"
-                      type="button"
-                      class="ro-badge"
-                      :class="`ro-${roStatusFor(asset.target)!.status}`"
-                      :title="roStatusFor(asset.target)!.reason || '点击核对或撤销 SNMP 只读授权'"
-                      data-test="snmp-ro-badge"
-                      @click.stop="openRoConfirm(asset.target)"
-                    >
-                      {{ roStatusFor(asset.target)!.status === "confirmed" ? "只读已确认" : roStatusFor(asset.target)!.status === "invalidated" ? "需重确认" : "待确认只读" }}
-                    </button>
+                    <div class="proto-cell">
+                      <span class="proto-chip">{{ CHECK_TYPE_LABELS[asset.target.check_type] ?? asset.target.check_type }}</span>
+                      <button
+                        v-if="roStatusFor(asset.target)"
+                        type="button"
+                        class="ro-badge"
+                        :class="`ro-${roStatusFor(asset.target)!.status}`"
+                        :title="roStatusFor(asset.target)!.reason || '点击核对或撤销 SNMP 只读授权'"
+                        data-test="snmp-ro-badge"
+                        @click.stop="openRoConfirm(asset.target)"
+                      >
+                        {{ roStatusFor(asset.target)!.status === "confirmed" ? "只读已确认" : roStatusFor(asset.target)!.status === "invalidated" ? "需重确认" : "待确认只读" }}
+                      </button>
+                    </div>
                   </td>
                   <td class="col-group"><span class="cell-ellipsis secondary" :title="groupLabel(asset.target)">{{ groupLabel(asset.target) || "-" }}</span></td>
                   <td class="num" style="text-align: right">{{ formatLatency(asset.target.latency) }}</td>
                   <td><span class="cell-ellipsis" :class="`reason-${uiStatus(asset.target)}`" :title="faultReason(asset.target)">{{ faultReason(asset.target) || "-" }}</span></td>
                   <td class="col-time num secondary">{{ formatCheckTime(asset.target.check_time) }}</td>
-                  <td v-if="!readonly" class="col-actions" @click.stop>
+                  <td v-if="!readonly" class="col-actions col-sticky-action" @click.stop>
                     <button
                       type="button"
                       class="row-more-btn"
@@ -882,7 +926,7 @@ onMounted(() => {
       :asset-id="credAssetId"
       :asset-name="credAssetName"
       :initial-panel="credInitialPanel"
-      @updated="loadLedgerAssets"
+      @updated="onCredentialsUpdated"
     />
 
     <!-- Single-instance shared action menu (local mode only) -->
@@ -906,10 +950,10 @@ onMounted(() => {
     />
 
     <template v-if="!readonly">
-      <TargetEditSheet v-model:open="editOpen" :target="editTarget" @saved="loadLedgerAssets" />
+      <TargetEditSheet v-model:open="editOpen" :target="editTarget" @saved="() => loadLedgerAssets(true)" />
       <ExcelImportWizard
         v-model:open="excelImportOpen"
-        @imported="loadLedgerAssets"
+        @imported="onImported"
         @open-vault="openCredentialsFor(null, 'credentials')"
         @open-vault-restore="openCredentialsFor(null, 'restore')"
         @switch-text-import="textImportOpen = true"
@@ -1038,11 +1082,83 @@ tr.row-offline:not(.row-down) td:nth-child(2) { opacity: 0.8; }
 .cred-pill.cred-empty { opacity: 0.85; }
 
 .col-actions-wide { overflow: visible !important; }
-.row-action-group { display: inline-flex; align-items: center; gap: 6px; }
+.row-action-group { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .no-match td { text-align: center; color: var(--ink-secondary); cursor: default; }
 .nm-table td.col-actions { padding: 0 8px; overflow: visible; text-overflow: clip; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.targets-search-input { width: min(252px, 100%); }
+.proto-cell { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+
+.targets-table-scroll {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.targets-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.targets-table tbody td {
+  border-bottom: 1px solid var(--line);
+}
+.targets-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.assets-login-table { min-width: 920px; }
+.assets-metrics-table { min-width: 880px; }
+
+.targets-table thead th.col-sticky-action {
+  position: sticky;
+  right: 0;
+  z-index: 3;
+  background: var(--surface-subtle);
+  box-shadow: -6px 0 10px -4px rgba(0, 0, 0, 0.1);
+}
+.targets-table tbody td.col-sticky-action {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background: var(--surface);
+  box-shadow: -6px 0 10px -4px rgba(0, 0, 0, 0.1);
+  overflow: visible !important;
+  text-overflow: clip !important;
+}
+.targets-table tbody tr:hover td.col-sticky-action {
+  background: var(--surface-2);
+}
+.targets-table tbody tr.selected td.col-sticky-action {
+  background: #EEF5FC;
+}
+.targets-table tbody tr.row-down td.col-sticky-action {
+  background: var(--danger-bg);
+}
+.targets-table tbody tr.row-down:hover td.col-sticky-action {
+  background: #FFE6E4;
+}
+
+@media (max-width: 1600px) {
+  .targets-shell.drawer-open .page-body {
+    padding: 16px 14px 24px;
+  }
+  .targets-shell.drawer-open .nm-table .col-group {
+    display: none;
+  }
+  .targets-shell.drawer-open .assets-login-table {
+    min-width: 780px;
+  }
+  .targets-shell.drawer-open .assets-login-table th.col-name {
+    width: 158px !important;
+  }
+  .targets-shell.drawer-open .assets-login-table th.col-entry {
+    width: 204px !important;
+  }
+  .targets-shell.drawer-open .assets-metrics-table {
+    min-width: 760px;
+  }
+}
 
 .pager-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;

@@ -443,7 +443,7 @@ function switchToTextImport(): void {
     v-if="!readonly"
     v-model:open="open"
     title="Excel / CSV 资产导入向导"
-    :width="680"
+    :width="780"
     description="原始字节流直传本地会话宿主内存解析，不落临时明文文件；密码列全程自动隐藏。"
   >
     <!-- Step indicator -->
@@ -519,18 +519,18 @@ function switchToTextImport(): void {
 
       <div class="table-card">
         <div class="table-scroll">
-          <table class="nm-table compact">
+          <table class="nm-table compact wiz-map-table">
             <thead>
               <tr>
-                <th style="width: 30%">表格列名</th>
-                <th style="width: 38%">映射目标字段</th>
+                <th style="width: 24%">表格列名</th>
+                <th style="width: 46%; min-width: 260px">映射目标字段</th>
                 <th>脱敏样例预览</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="header in uploadResult.headers" :key="header">
                 <td><strong class="cell-ellipsis" :title="header">{{ header }}</strong></td>
-                <td>
+                <td class="wiz-select-cell">
                   <select v-model="mapping[header]" class="apple-select map-select" :aria-label="`列 ${header} 映射`">
                     <option v-for="f in TARGET_FIELDS" :key="f.value" :value="f.value">{{ f.label }}</option>
                   </select>
@@ -608,13 +608,13 @@ function switchToTextImport(): void {
 
       <div class="table-card">
         <div class="table-scroll">
-          <table class="nm-table compact">
+          <table class="nm-table compact wiz-precheck-table">
             <thead>
               <tr>
                 <th style="width: 52px">行号</th>
                 <th style="width: 132px">设备名称</th>
                 <th style="width: 140px">管理地址 / IP</th>
-                <th style="width: 130px">处理策略</th>
+                <th style="width: 168px; min-width: 168px">处理策略</th>
                 <th>冲突说明 / 凭据槽位确认</th>
               </tr>
             </thead>
@@ -623,7 +623,7 @@ function switchToTextImport(): void {
                 <td class="num">{{ row.row_no }}</td>
                 <td><span class="cell-ellipsis" :title="row.name">{{ row.name || "-" }}</span></td>
                 <td><span class="cell-ellipsis num" :title="row.mgmt_ip || row.normalized_url || row.address || ''">{{ row.mgmt_ip || row.normalized_url || row.address || "-" }}</span></td>
-                <td>
+                <td class="wiz-select-cell">
                   <span v-if="row.status === 'error'" class="act-badge act-error">错误</span>
                   <select
                     v-else-if="row.decision_required || row.status === 'conflict'"
@@ -774,7 +774,10 @@ function switchToTextImport(): void {
 .link-btn:hover { text-decoration: underline; }
 
 .sheet-picker { max-width: 260px; }
-.map-select { width: 100%; height: 28px; font-size: 12.5px; }
+.wiz-map-table { min-width: 680px; }
+.wiz-precheck-table { min-width: 720px; }
+.wiz-select-cell { overflow: visible !important; }
+.map-select { width: 100%; min-width: 240px; height: 28px; font-size: 12.5px; }
 .pwd-mask { color: var(--ok); font-weight: 600; font-size: 12px; }
 .norm-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
 .norm-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -790,7 +793,7 @@ function switchToTextImport(): void {
 .stat-pill.skip strong { color: var(--ink-secondary); }
 .stat-pill.error strong { color: var(--danger); }
 
-.row-dec-select { height: 26px; font-size: 12px; padding: 0 20px 0 6px; width: 100%; }
+.row-dec-select { height: 26px; font-size: 12px; padding: 0 24px 0 8px; width: 100%; min-width: 152px; }
 .match-select { height: 26px; font-size: 12px; padding: 0 20px 0 6px; margin-top: 2px; max-width: 240px; }
 .create-mon-opt { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-secondary); cursor: pointer; }
 .err-inline { color: var(--danger); font-size: 12px; }

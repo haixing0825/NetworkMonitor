@@ -3,6 +3,7 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } fr
 import { routerKey } from "vue-router";
 import { ExternalLink, KeyRound, Search } from "lucide-vue-next";
 import { isReadonlyMode } from "../../api/client";
+import { useLedgerAssets } from "../../composables/ledger";
 import { useMonitorStore } from "../../stores/monitor";
 import { buildAssetSearchIndex, filterIndexedAssets, loginActionLabel, mergeTargetsAndLedger } from "../../utils/assetIndex";
 import { launchExternalClient } from "../../utils/launcher";
@@ -12,6 +13,7 @@ import DeviceTypeIcon from "../targets/DeviceTypeIcon.vue";
 const open = defineModel<boolean>("open", { default: false });
 const readonly = isReadonlyMode();
 const store = useMonitorStore();
+const ledger = useLedgerAssets();
 const router = inject(routerKey, null);
 
 const query = ref("");
@@ -19,7 +21,7 @@ const activeIdx = ref(0);
 const inputEl = ref<HTMLInputElement | null>(null);
 
 const indexed = computed(() =>
-  buildAssetSearchIndex(mergeTargetsAndLedger(store.targets, [], new Set())),
+  buildAssetSearchIndex(mergeTargetsAndLedger(store.targets, readonly ? [] : ledger.assets.value, new Set())),
 );
 
 const results = computed(() =>
@@ -34,6 +36,9 @@ watch(open, async (isOpen) => {
   if (isOpen) {
     query.value = "";
     activeIdx.value = 0;
+    if (!readonly) {
+      void ledger.loadAll({ force: true });
+    }
     await nextTick();
     inputEl.value?.focus();
   }
@@ -51,7 +56,9 @@ async function launchSelected(idx = activeIdx.value): Promise<void> {
   await launchExternalClient({
     asset_id: asset.assetId,
     endpoint_id: asset.endpointId || undefined,
-    target_key: asset.target.key,
+    check_id: asset.target.check_id || undefined,
+    target_key: asset.rowKey.startsWith("ledger|") ? undefined : asset.target.key,
+    address: asset.managementAddress || asset.target.address,
     protocol: asset.protocol,
     offline: st === "down" || st === "unknown" || st === "suppressed",
     deviceName: targetDisplayName(asset.target),
@@ -133,7 +140,8 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="qs-list" role="listbox">
-          <p v-if="!results.length" class="qs-empty muted-text">没有匹配的设备资产</p>
+          <p v-if="!results.length && ledger.loading.value" class="qs-empty muted-text">正在加载台账资产…</p>
+          <p v-else-if="!results.length" class="qs-empty muted-text">没有匹配的设备资产</p>
           <div
             v-for="(asset, idx) in results"
             :key="asset.rowKey"

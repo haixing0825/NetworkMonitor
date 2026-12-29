@@ -132,7 +132,14 @@ defineExpose({ toggleFullscreen });
   <section class="noc-wall theme-dark">
     <header class="noc-topbar">
       <div class="brand">
-        <div class="brand-icon" aria-hidden="true" />
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="8" opacity="0.9" />
+            <circle cx="12" cy="12" r="4" opacity="0.7" />
+            <path d="M12 12l5.5-5.5" />
+            <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          </svg>
+        </div>
         <div>
           <h1>网哨 · 实时网络监控大屏</h1>
           <p>正常克制，故障高亮 · 异常设备自动置顶</p>
@@ -237,7 +244,7 @@ defineExpose({ toggleFullscreen });
 .noc-wall { height: 100vh; background: #090B10; color: #F5F5F7; display: flex; flex-direction: column; padding: 16px 22px 18px; gap: 14px; overflow: hidden; }
 .noc-topbar { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: #12151E; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; }
 .brand { display: flex; align-items: center; gap: 12px; }
-.brand-icon { width: 32px; height: 32px; border-radius: 8px; background: linear-gradient(180deg, #1A7EF7 0%, #0062CC 100%); }
+.brand-icon { width: 32px; height: 32px; border-radius: 8px; background: linear-gradient(180deg, #1A7EF7 0%, #0062CC 100%); display: flex; align-items: center; justify-content: center; color: #FFFFFF; flex-shrink: 0; }
 .brand h1 { font-size: 16px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 .brand p { font-size: 12px; color: #98989D; margin: 0; }
 .top-right { display: flex; align-items: center; gap: 14px; }

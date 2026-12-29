@@ -20,6 +20,7 @@ import {
 import { isReadonlyMode } from "../../api/client";
 import { HostNotRunningError, HostReloadRequiredError, sessionHostApi, VaultRateLimitError } from "../../api/sessionHost";
 import { useCapabilities } from "../../composables/capabilities";
+import { useLedgerAssets } from "../../composables/ledger";
 import { showToast, toastError } from "../../composables/toast";
 import { useVault } from "../../composables/vault";
 import type { CredentialHistoryEntry, CredentialSetMeta, VaultRestoreInspectResponse } from "../../types/v44";
@@ -43,6 +44,7 @@ const readonly = isReadonlyMode();
 const route = inject(routeLocationKey, null);
 const vault = useVault();
 const caps = useCapabilities();
+const ledger = useLedgerAssets();
 
 // --- Init / Unlock / Settings state ----------------------------------------
 const initPwd = ref("");
@@ -123,7 +125,8 @@ const currentSet = computed<CredentialSetMeta | null>(() => {
 const vaultCap = computed(() => caps.feature("vault"));
 const copyCap = computed(() => caps.feature("protected_copy"));
 const isWindows = computed(() => {
-  const p = (caps.platform.value || "").toLowerCase();
+  const raw = caps.capabilities.value?.platform ?? caps.platform.value;
+  const p = (typeof raw === "string" ? raw : (raw?.os ?? raw?.distro ?? "")).toLowerCase();
   if (p) return p.includes("win");
   return typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent || "");
 });
@@ -233,6 +236,7 @@ async function loadSets(): Promise<void> {
   try {
     const list = await sessionHostApi.listCredentialSets(props.assetId);
     sets.value = list;
+    ledger.setAssetCredentialSets(props.assetId, list);
     if (list.length && !list.some((s) => s.set_id === activeSetId.value)) {
       activeSetId.value = list[0].set_id;
     }
@@ -457,6 +461,7 @@ async function commitRestore(): Promise<void> {
     restoreInspect.value = null;
     activeSubpanel.value = "none";
     showToast(`备份恢复完成${res.restored_sets !== undefined ? `（${res.restored_sets} 组凭据）` : ""}`);
+    ledger.invalidateVaultSummaries();
     await loadVaultAndSets();
     emit("updated");
   } catch (err) {
@@ -532,10 +537,11 @@ function openSlotEditor(slot: "A" | "B"): void {
 
 async function saveSlot(): Promise<void> {
   if (!editingSlot.value || !editPassword.value) return;
+  const savedSlot = editingSlot.value;
   editBusy.value = true;
   try {
     const setId = currentSet.value?.set_id || `set-${props.assetId}`;
-    const updated = await sessionHostApi.putCredentialSlot(setId, editingSlot.value, {
+    const updated = await sessionHostApi.putCredentialSlot(setId, savedSlot, {
       asset_id: props.assetId,
       username: editUsername.value.trim() || undefined,
       password: editPassword.value,
@@ -550,7 +556,8 @@ async function saveSlot(): Promise<void> {
       sets.value = [...sets.value, updated];
       activeSetId.value = updated.set_id;
     }
-    showToast(`已保存槽位 ${editingSlot.value ?? ""} 凭据`);
+    ledger.setAssetCredentialSets(props.assetId, sets.value);
+    showToast(`已保存槽位 ${savedSlot} 凭据`);
     emit("updated");
   } catch (err) {
     toastError(err, "保存槽位失败");
@@ -565,6 +572,7 @@ async function confirmLoginSuccess(slot: "A" | "B"): Promise<void> {
     const updated = await sessionHostApi.reportLoginResult(currentSet.value.set_id, slot, true);
     const idx = sets.value.findIndex((s) => s.set_id === updated.set_id);
     if (idx >= 0) sets.value[idx] = updated;
+    ledger.setAssetCredentialSets(props.assetId, sets.value);
     showToast(`已记住槽位 ${slot} 为当前有效密码`);
     emit("updated");
   } catch (err) {
@@ -596,6 +604,7 @@ async function submitRotationStep1(): Promise<void> {
     rotationNewPassword.value = "";
     const idx = sets.value.findIndex((s) => s.set_id === updated.set_id);
     if (idx >= 0) sets.value[idx] = updated;
+    ledger.setAssetCredentialSets(props.assetId, sets.value);
     rotationStep.value = 2;
     showToast(`已写入备用槽 ${rotationTargetSlot.value}，请验证新密码可登录后确认切换`);
     emit("updated");
@@ -617,6 +626,7 @@ async function submitRotationStep2(): Promise<void> {
     });
     const idx = sets.value.findIndex((s) => s.set_id === updated.set_id);
     if (idx >= 0) sets.value[idx] = updated;
+    ledger.setAssetCredentialSets(props.assetId, sets.value);
     rotationOpen.value = false;
     showToast(`已将有效密码切换至槽位 ${rotationTargetSlot.value}`);
     emit("updated");
@@ -1218,7 +1228,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   z-index: 30;
 }
-@media (max-width: 1279px) {
+@media (max-width: 1024px) {
   .cred-drawer {
     position: fixed;
     top: 56px;

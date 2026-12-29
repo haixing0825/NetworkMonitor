@@ -134,7 +134,9 @@ export const localV44Api = {
   },
 
   openLauncher(payload: LauncherOpenRequest): Promise<LauncherOpenResponse> {
-    return api.post<LauncherOpenResponse>("/launcher/open", payload);
+    const body: LauncherOpenRequest = { endpoint_id: String(payload.endpoint_id) };
+    if (payload.asset_id) body.asset_id = String(payload.asset_id);
+    return api.post<LauncherOpenResponse>("/launcher/open", body);
   },
 
   precheckImport(importId: string, body?: Record<string, unknown>): Promise<ImportPrecheckResponse> {
