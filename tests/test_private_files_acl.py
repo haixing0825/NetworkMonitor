@@ -48,7 +48,7 @@ class PrivateFileTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows DACL")
     def test_inherited_users_read_is_replaced_by_protected_dacl(self):
-        from app.utils.windows_private_files import _user_sid
+        from app.utils.windows_private_files import _dacl, _private_descriptor
 
         def icacls(path, *args):
             subprocess.run(["icacls.exe", str(path), *args], capture_output=True, check=True)
@@ -59,7 +59,11 @@ class PrivateFileTests(unittest.TestCase):
             return dump.read_text(encoding="utf-16-le").splitlines()[1]
 
         icacls(self.root, "/grant", "*S-1-5-32-545:(OI)(CI)R")  # BUILTIN\Users
-        expected = f"D:P(A;;FA;;;{_user_sid()})(A;;FA;;;SY)(A;;FA;;;BA)"
+        # Canonicalize via Win32 so built-in Administrator (RID 500) matches its SDDL alias "LA".
+        with _private_descriptor() as descriptor:
+            expected = _dacl(descriptor)
+        self.assertTrue(expected.startswith("D:P("), expected)
+        self.assertNotIn("BU)", expected)
         session = self.root / "runtime.json"
         session.write_text("old", encoding="utf-8")
         self.assertIn("(A;ID;FR;;;BU)", dacl(session))

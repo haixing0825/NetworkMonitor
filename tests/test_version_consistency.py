@@ -1,6 +1,7 @@
 """All release artifacts carry the version declared in app/version.py."""
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -55,7 +56,8 @@ class VersionConsistencyTests(unittest.TestCase):
                         line = next(s for s in lines if field in s)
                     (root / name).write_text(original.replace(line, "", 1), encoding="utf-8")
                     result = subprocess.run([sys.executable, str(root / script), f"v{APP_VERSION}"],
-                                            capture_output=True, text=True, check=False)
+                                            capture_output=True, text=True, encoding="utf-8",
+                                            env={**os.environ, "PYTHONUTF8": "1"}, check=False)
                     (root / name).write_text(original, encoding="utf-8")
                     self.assertEqual(result.returncode, 1, result)
                     self.assertEqual(result.stdout, "")
