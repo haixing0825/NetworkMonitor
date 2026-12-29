@@ -256,7 +256,9 @@ CREATE INDEX IF NOT EXISTS idx_snmp_deliveries_retry
 - **清理、锁与备份联动（修订 P0-1、P1-8、P1-9、P2-3）**：
   - 高频写库统一走 `database._write_turn()`；
   - `database.py` 暴露 `cleanup_snmp_inspections(now_iso, batch_limit, stop)`：分批查询 `purge_after < now_iso` 且 `collection_status <> 'running'` 且无 `pending/sending` 投递的 `run_id`，在同一事务内按 `deliveries → reports → items → runs` 删除，并清扫孤儿行；`history_cleanup.py` 调度调用该接口；
-  - `rollback_export._TABLES` 纳入新表（排除 `credential_fingerprint` 与 `approved_custom_profiles_json` 字段）。
+  - 回退导出时，`rollback_export._TABLES` 仅选取 5 张巡检表的运维列，按列白名单比对备份并导出新增或有变化的记录。涉及的表为 `snmp_inspection_plans`、`snmp_inspection_runs`、`snmp_inspection_items`、`snmp_inspection_deliveries` 和 `snmp_readonly_confirmations`。
+  - 不导出 `snmp_inspection_reports` 表及其消息正文，也不导出快照 JSON、备注、Webhook 摘要、`credential_fingerprint` 和 `approved_custom_profiles_json`。
+  - 写入巡检 CSV 前，对所有字符串脱敏。含 `://` 的 URL 所在单元格整格替换为 `[地址已隐藏]`，其余文本隐藏裸 IPv4、IPv6、查询参数中的敏感令牌、Bearer 令牌和明文密码等凭据，保留正常的编号、时间戳、状态和版本号。
 
 ---
 
