@@ -282,8 +282,8 @@ export function useLedgerAssets() {
       syncedVaultAssetIds = new Set<string>();
     }
 
-    // Attempt bulk fetch first (GET /api/host/vault/sets without asset_id) when supported.
-    if (bulkVaultSetsSupported !== false) {
+    // Backend GET /api/host/vault/sets requires asset_id; query directly per asset to avoid 400 console noise.
+    if (bulkVaultSetsSupported === true) {
       if (bulkVaultSetsSynced && !force) return;
       try {
         const allSets = await sessionHostApi.listAllCredentialSets();

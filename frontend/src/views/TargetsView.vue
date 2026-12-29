@@ -637,7 +637,7 @@ onMounted(() => {
       <div v-if="unifiedRows.length" class="filter-bar">
         <NmSegmented v-model="filter" label="设备分类" :options="segments" />
         <div class="toolbar-right">
-          <div class="search-box">
+          <div class="search-box targets-search-box">
             <Search aria-hidden="true" />
             <input
               v-model="search"
@@ -1041,7 +1041,7 @@ onMounted(() => {
 .link-inline:hover { text-decoration: underline; }
 .link-inline:disabled { opacity: 0.5; cursor: default; }
 
-.col-star { padding: 0 4px 0 10px !important; text-align: center; }
+.col-star { padding: 0 4px 0 10px !important; text-align: center; overflow: visible !important; text-overflow: clip !important; }
 .star-btn {
   border: none; background: transparent; color: var(--ink-tertiary); cursor: pointer;
   width: 24px; height: 24px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center;
@@ -1088,7 +1088,8 @@ tr.row-offline:not(.row-down) td:nth-child(2) { opacity: 0.8; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-.targets-search-input { width: min(252px, 100%); }
+.targets-search-box { width: min(268px, 100%); flex: 0 0 auto; }
+.targets-search-input { width: 100%; }
 .proto-cell { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 
 .targets-table-scroll {

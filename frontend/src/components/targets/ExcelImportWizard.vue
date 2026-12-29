@@ -443,7 +443,7 @@ function switchToTextImport(): void {
     v-if="!readonly"
     v-model:open="open"
     title="Excel / CSV 资产导入向导"
-    :width="780"
+    :width="880"
     description="原始字节流直传本地会话宿主内存解析，不落临时明文文件；密码列全程自动隐藏。"
   >
     <!-- Step indicator -->
@@ -535,10 +535,11 @@ function switchToTextImport(): void {
                     <option v-for="f in TARGET_FIELDS" :key="f.value" :value="f.value">{{ f.label }}</option>
                   </select>
                 </td>
-                <td>
+                <td style="max-width: 240px">
                   <span
                     class="cell-ellipsis"
                     :class="{ 'pwd-mask': isPasswordColumn(header), 'muted-text': !mapping[header] && !isPasswordColumn(header) }"
+                    :title="isPasswordColumn(header) ? '' : samplePreviewForColumn(header)"
                     :data-test="`col-sample-${header}`"
                   >
                     {{ samplePreviewForColumn(header) }}
@@ -611,10 +612,10 @@ function switchToTextImport(): void {
           <table class="nm-table compact wiz-precheck-table">
             <thead>
               <tr>
-                <th style="width: 52px">行号</th>
-                <th style="width: 132px">设备名称</th>
-                <th style="width: 140px">管理地址 / IP</th>
-                <th style="width: 168px; min-width: 168px">处理策略</th>
+                <th style="width: 46px">行号</th>
+                <th style="width: 118px">设备名称</th>
+                <th style="width: 128px">管理地址 / IP</th>
+                <th style="width: 160px; min-width: 160px">处理策略</th>
                 <th>冲突说明 / 凭据槽位确认</th>
               </tr>
             </thead>
@@ -774,8 +775,8 @@ function switchToTextImport(): void {
 .link-btn:hover { text-decoration: underline; }
 
 .sheet-picker { max-width: 260px; }
-.wiz-map-table { min-width: 680px; }
-.wiz-precheck-table { min-width: 720px; }
+.wiz-map-table { width: 100%; min-width: 0; }
+.wiz-precheck-table { width: 100%; min-width: 0; }
 .wiz-select-cell { overflow: visible !important; }
 .map-select { width: 100%; min-width: 240px; height: 28px; font-size: 12.5px; }
 .pwd-mask { color: var(--ok); font-weight: 600; font-size: 12px; }
