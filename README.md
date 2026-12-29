@@ -5,7 +5,7 @@
 <h1 align="center">网哨 · 桌面网络监控系统 (NetworkMonitor)</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v4.2.0-0EA5E9?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v4.3.0-0EA5E9?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Kylin%20OS%20V10-10B981?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-6366F1?style=flat-square" alt="License" />
   <img src="https://img.shields.io/badge/Author-%E6%B5%B7%E6%98%9F%20(Haixing)-F59E0B?style=flat-square" alt="Author" />
@@ -20,6 +20,10 @@
   - **TCP**：端口连通性检测（支持 IPv4 / `[IPv6]:端口`）。
   - **HTTP(S) 网页巡检**：支持页面关键字匹配、单目标超时、自签名证书跳过校验，以及 **HTTPS 证书到期天数自动检测与提前预警**。
   - **SNMP（v1/v2c/v3）深度监控**：内置 **14 套主流与国产信创厂商 OID 模板**（华为 VRP / 华为 iBMC / 华三 / 思科 / 锐捷 / 中兴 / 迈普 / 深信服 / 奇安信网神 / 启明星辰 / 天融信 / 山石网科 / 迪普 / 浪潮曙光 BMC）+ **可视化自定义 OID 模板（`config/custom_oid_profiles.json`）与在线探测测试**；支持运行时长（`sysUpTime`）、交换机端口 UP/DOWN、**实时进/出带宽（Mbps）**、**端口错包/丢包增量告警**、**风扇/电源硬件健康**、**光模块 DDM 收发光功率预警**、**关键端口精准告警**、服务器 CPU / 内存 / 磁盘分区使用率，结构化 `metrics_json` 落库。
+- **SNMP 自动巡检与机器人日报（严格只读，本机专属工作台 `/inspections`）**：
+  - **S0 严格只读防线**：全链路仅允许 `GET / GETNEXT / GETBULK`（零 `SET`），每台 SNMP 设备须经本机管理员「确认只读权限」后方可纳入定时巡检；授权指纹使用本机独立随机密钥（`config/.snmp_ro_hmac.key`）进行 HMAC-SHA256 绑定，设备地址、凭据、角色或自定义模板变更，或跨机复制数据库时均自动失效并安全跳过。
+  - **独立批次采集与结构化日报**：支持每日多时点计划、早班一键模板、按全部/分组/单设备筛选范围、单台 45 秒硬超时、设备租借互斥（不干扰常规轮询基线）、64 位流量计数与 2 秒速率采样、汇总/明细双模式报告、昨日对比与百分点变化、疑似重启判定、地址隐藏脱敏、报告预览与人工补发。
+  - **告警优先的分渠道可靠投递**：企业微信/钉钉/飞书/自定义 Webhook 共用告警优先限速器，未知送达结果默认按 `unknown` 保守记账防止重复刷屏，支持崩溃恢复、重算未结投递状态与过期自动拦截。局域网只读大屏严格不挂载巡检路由且过滤本机巡检事件。
 - **内置局域网只读 Web 大屏（与本机界面同一套前端）**：
   - 默认关闭；开启后支持自定义监听地址、端口与访问密码/PIN（Cookie Session 鉴权）；仅监听本机（127.0.0.1）时密码可选，监听局域网地址时必须设置密码。
   - 100% 离线自包含（零外部 CDN），严格只读，支持局域网大屏机/浏览器实时查看 NOC 大屏、交互式网络拓扑图（共享本地布局坐标）、设备状态列表与近 7 天故障事件。
@@ -132,8 +136,9 @@ app/
 │   ├── ping_check.py           # Ping 检测与丢包解析
 │   ├── tcp_check.py            # TCP 端口检测
 │   ├── http_check.py           # HTTP(S) 页面关键字校验与 TLS 证书到期检测
-│   ├── snmp_check.py           # SNMP v1/v2c/v3 深度采集、关键端口、端口带宽、网段发现
-│   ├── snmp_profiles.py        # 主流与国产信创厂商 OID 模板、自定义 OID 模板加载
+│   ├── snmp_check.py           # SNMP v1/v2c/v3 深度采集、带状态遍历、关键端口、端口带宽、网段发现
+│   ├── snmp_profiles.py        # 主流与国产信创厂商 OID 模板、自定义 OID 模板加载与只读守卫
+│   ├── snmp_inspection/        # 严格只读 SNMP 自动巡检（守卫、采集、报告生成、调度、可靠投递与服务）
 │   ├── endpoint_locator.py     # 基于 ARP + MAC 转发表的 IP/MAC 终端定位（过滤上联/Trunk 口）
 │   ├── topology.py             # 拓扑图构建、分层自动布局与 LLDP 建议写入
 │   ├── ops_reports.py          # 上游依赖根因抑制、割接基线对比、HTML 运维月报
@@ -157,11 +162,13 @@ app/
 │   ├── diag_stream.py          # 实时 Ping / 路由追踪输出流的管理（限制并发数）
 │   └── routers/
 │       ├── targets.py          # 目标管理、右键菜单与设备详情接口
+│       ├── snmp_inspections.py # 本机专属 SNMP 自动巡检计划、只读确认、预览与补发接口
 │       ├── tools_data.py       # 排障工具、故障归档、报告与数据导出接口
 │       └── settings_system.py  # 系统设置、通知渠道测试、拓扑布局与本机系统接口
 ├── web_static/                 # 前端构建产物（frontend/ → npm run build 生成，不纳入版本库）
 ├── integrations/
-│   ├── notifiers.py            # 多渠道 Webhook 告警（企业微信、钉钉、飞书、自定义 JSON）
+│   ├── delivery.py             # 统一投递结果分类、重定向禁止与保守 unknown 判定
+│   ├── notifiers.py            # 多渠道 Webhook 告警与告警优先共享限速器（企业微信、钉钉、飞书、自定义 JSON）
 │   └── wechat.py               # 企业微信机器人推送（含 Webhook 脱敏）
 └── utils/
     ├── config.py               # JSON 配置读写（原子写入 + .bak 备份）、首次运行默认值、版本迁移与 ZIP 配置包导入/导出
@@ -247,7 +254,7 @@ NetworkMonitor.exe --restore-pre-upgrade                # 撤销最近一次升�
 NetworkMonitor.exe --restore-pre-upgrade <备份目录>      # 指定某一份备份
 ```
 
-恢复前会重新校验备份中每个文件的 sha256，校验失败则不改动当前数据。各安装方式的命令、备份位置与注意事项见 [docs/ROLLBACK.md](docs/ROLLBACK.md)。
+恢复前会重新校验备份中每个文件的 sha256，校验失败则不改动当前数据。v4.3 起升级至数据库 Schema v5（新增 6 张 SNMP 自动巡检表），回退前会自动将新增的巡检计划、批次、明细、投递与只读确认以脱敏 CSV 导出到 `data/rollback-export-<时间>/`；`config/.snmp_ro_hmac.key` 不随升级备份或配置导出包迁移。各安装方式的命令、备份位置与注意事项见 [docs/ROLLBACK.md](docs/ROLLBACK.md)。
 
 ## 自动化测试
 
@@ -274,6 +281,8 @@ python -m unittest discover -s tests -v
 ## 安全说明
 
 - 企业微信 Webhook `key` 与 SNMP `community` 均不会写入日志，异常信息自动脱敏。
+- **SNMP 自动巡检只读隔离**：只读确认使用本机私有密钥 `config/.snmp_ro_hmac.key` 生成 HMAC-SHA256 指纹，不随数据库备份或配置包导出；设备地址、凭据、角色或自定义 OID 模板变更，以及将数据库复制到另一台机器时，原只读确认均会自动失效，须由本机管理员重新确认。Windows 便携版应放置在当前用户私有目录，系统亦会为私有密钥文件收紧访问权限。
+- **Webhook 投递安全边界**：通知与巡检日报投递均禁用 HTTP 3xx 自动重定向，且企业微信/钉钉/飞书返回 HTTP 200 但缺失平台业务码时按 `unknown` 保守处理，避免静默误报成功或被重定向劫持；若经内网代理/网关触发 3xx 跳转请改为直连地址。
 - 在「数据与报告 → 配置包备份与恢复」中选择「脱敏导出」，可去除 Webhook、Community 等全部密钥与密码，便于安全分享或迁移。
 - 公开源码不包含任何个人敏感联系方式；如需在内部自用版本「关于」弹窗中显示维护人联系方式，可在启动或打包环境中通过 `NETMON_CONTACT` 环境变量按需注入。
 
