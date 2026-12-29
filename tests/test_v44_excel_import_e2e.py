@@ -199,6 +199,35 @@ class ReaderTests(unittest.TestCase):
                 self.refused("FILE_DAMAGED", with_sheets(entry % (b"a", 1, b"rId1") + entry % (b"b", 2, again), extra))
             opened.assert_not_called()
 
+    def test_sheets_of_one_name_are_refused(self) -> None:
+        """They are looked up by name: the first would be read for each of the others."""
+        book = Workbook()
+        book.create_sheet("b")
+        out = io.BytesIO()
+        book.save(out)
+        same = repacked(out.getvalue(), lambda name, data: data.replace(b'name="b"', b'name="Sheet"') if name == "xl/workbook.xml" else data)
+        self.assertEqual(table_reader.open_table(out.getvalue(), "a.xlsx").sheets, ["Sheet", "b"])
+        self.refused("FILE_DAMAGED", same)
+
+    def test_what_belongs_to_a_sheet_is_not_read(self) -> None:
+        """Several spellings of a path lead to one list of relationships, which would be read for each of them."""
+        out = io.BytesIO(xlsx())
+        with zipfile.ZipFile(out, "a") as archive:
+            archive.writestr("xl/worksheets/_rels/sheet1.xml.rels", b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>')
+        with mock.patch("openpyxl.reader.excel.get_dependents", side_effect=AssertionError("read them")):
+            self.assertTrue(table_reader.open_table(out.getvalue(), "a.xlsx").first()[1].rows)
+
+    def test_names_after_a_chart_do_not_matter(self) -> None:
+        book = Workbook()
+        book.create_chartsheet("图", 0).add_chart(BarChart())
+        book["Sheet"].append(["名称", "地址"])
+        book["Sheet"].append(["x", "y"])
+        book["Sheet"].print_title_rows = "1:1"
+        book["Sheet"].print_area = "A1:B2"
+        out = io.BytesIO()
+        book.save(out)
+        self.assertEqual(table_reader.open_table(out.getvalue(), "a.xlsx").first()[1].rows, [(2, ["x", "y"])])
+
     def test_sheets_that_are_charts_are_passed_over(self) -> None:
         book = Workbook()
         book.active.append(["名称", "地址"])

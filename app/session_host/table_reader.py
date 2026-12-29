@@ -157,13 +157,14 @@ class _Book:
             """As ``load_workbook``, but no part is read more often than once for each time the file is opened."""
 
             def read_worksheets(self) -> None:
-                parts = [found.target for _sheet, found in self.parser.find_sheets()]
-                if len(set(parts)) != len(parts):
+                """Only the tables, without charts, comments and whatever else belongs to a sheet: several sheets could
+                name the same. A sheet is looked up by its name, so that one must be its own as well."""
+                found = [(sheet, part.target) for sheet, part in self.parser.find_sheets()
+                         if part.target in self.valid_files and "chartsheet" not in part.Type]
+                if len({sheet.name for sheet, _part in found}) != len(found) or len({part for _sheet, part in found}) != len(found):
                     raise _damaged()
-                super().read_worksheets()
-
-            def read_chartsheet(self, _sheet: Any, _found: Any) -> None:
-                """There is no table in it, and many of them could name the same drawing."""
+                for sheet, part in found:
+                    self.wb._sheets.append(openpyxl.reader.excel.ReadOnlyWorksheet(self.wb, sheet.name, part, self.shared_strings))
 
         try:
             reader = Reader(io.BytesIO(self._raw), read_only=True, data_only=True, keep_links=False)
