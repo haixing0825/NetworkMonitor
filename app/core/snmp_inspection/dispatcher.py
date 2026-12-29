@@ -103,6 +103,12 @@ class ReportDispatcher:
                 continue
             self._database.update_snmp_delivery(row["delivery_id"], {**patch, "updated_at": now})
             runs.add(row["run_id"])
+        # The program may also have ended after a delivery was stored and before its run was. A run without any
+        # deliveries is not touched: the service still has to make them.
+        for run_id, status in self._database.list_unsettled_snmp_runs().items():
+            rows = self._database.list_snmp_deliveries(run_ids=[run_id])
+            if rows and overall_status(rows) != status:
+                runs.add(run_id)
         self._stale |= runs
         self._refresh()
 

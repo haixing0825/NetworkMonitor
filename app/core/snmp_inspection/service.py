@@ -445,8 +445,8 @@ class SnmpInspectionService:
         if hide_address is not None and not isinstance(hide_address, bool):
             raise ValueError("字段 hide_address 必须是布尔值。")
         if run_id is None:
-            last = next((run for run in self._database.list_snmp_runs({"plan_id": plan_id}) if run["summary_counts_json"].get("planned")), None)
-            run = self._database.get_snmp_run_detail(last["run_id"]) if last else None
+            last = self._database.get_latest_valid_snmp_run_id(plan_id)
+            run = self._database.get_snmp_run_detail(last) if last else None
         else:
             run = self._database.get_snmp_run_detail(str(run_id))
             if run is None or run["plan_id"] != plan_id:

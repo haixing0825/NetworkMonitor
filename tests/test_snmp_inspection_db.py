@@ -333,6 +333,38 @@ class QueryTests(DatabaseCase):
         with self.assertRaises(ValueError):
             found(plan="p1")
 
+    def test_runs_with_an_unsettled_delivery_state_are_all_found_if_they_have_deliveries(self):
+        def add(run_id: str, collection: str, delivery: str, deliveries: int = 1) -> None:
+            self.assertTrue(self.db.claim_snmp_run(run_row(run_id, trigger_kind="manual", slot_time="")))
+            self.db.finalize_snmp_run_atomic(run_id, {"collection_status": collection, "delivery_status": delivery}, [], [],
+                                             [delivery_row(f"{run_id}-{n}", segment_index=n) for n in range(deliveries)])
+
+        for number in range(60):  # more than a page of list_snmp_runs
+            add(f"pending{number:02}", "completed", "pending", deliveries=2)
+        add("partial", "partial", "partial")
+        add("unknown", "failed", "unknown")
+        add("running", "running", "pending")
+        add("nothing-to-send", "completed", "pending", deliveries=0)
+        for settled in ("sent", "failed", "not_sent"):
+            add(settled, "completed", settled)
+        self.assertEqual(self.db.list_unsettled_snmp_runs(), {
+            **{f"pending{number:02}": "pending" for number in range(60)}, "partial": "partial", "unknown": "unknown"})
+
+    def test_the_latest_valid_run_is_the_newest_finished_one_with_devices(self):
+        def add(run_id: str, hour: int, *items, collection: str = "completed", **changes) -> None:
+            self.assertTrue(self.db.claim_snmp_run(run_row(run_id, trigger_kind="manual", slot_time="", started_at=f"2026-12-28T{hour:02}:00:00", **changes)))
+            self.db.finalize_snmp_run_atomic(run_id, {"collection_status": collection}, list(items), [], [])
+
+        self.assertIsNone(self.db.get_latest_valid_snmp_run_id("p1"))
+        add("empty", 9)
+        self.assertIsNone(self.db.get_latest_valid_snmp_run_id("p1"))
+        add("older", 6, item_row())
+        add("newer", 7, item_row(collection_status="failed"), collection="partial")
+        add("running", 10, item_row(), collection="running")
+        add("other-plan", 11, item_row(), plan_id="p2")
+        self.assertEqual(self.db.get_latest_valid_snmp_run_id("p1"), "newer")
+        self.assertEqual(self.db.get_latest_valid_snmp_run_id("p2"), "other-plan")
+
     def test_find_previous_day_valid_items_takes_the_same_slot_only(self):
         def add(run_id: str, latency: float, **changes) -> None:
             self.assertTrue(self.db.claim_snmp_run(run_row(run_id, plan_date="2026-12-27", **changes)))

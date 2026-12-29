@@ -339,6 +339,43 @@ class CrashTests(InspectionCase):
         self.assertEqual((run["deliveries"][0]["status"], run["delivery_status"]), ("failed", "failed"))
         self.assertIn("已过期", run["deliveries"][0]["last_error"])
 
+    def test_the_state_of_a_run_is_made_good_after_a_crash_between_the_two_commits(self):
+        """What became of the deliveries was stored, but the program ended before the run said so."""
+        plan = self.plan(channels=["wechat", "dingtalk"], send_when_all_normal=True)
+        self.tick()
+        run_id = self.run_of(plan)["run_id"]
+        first, second = (row["delivery_id"] for row in self.db.get_snmp_run_detail(run_id)["deliveries"])
+        settled = {"retryable": 0}
+        for before, one, two, after in (
+            ("pending", "sent", "sent", "sent"), ("pending", "failed", "failed", "failed"), ("pending", "unknown", "unknown", "unknown"),
+            ("pending", "sent", "failed", "partial"), ("partial", "sent", "sent", "sent"), ("unknown", "sent", "sent", "sent"),
+        ):
+            with self.subTest(before=before, deliveries=(one, two)):
+                self.db.update_snmp_delivery(first, {**settled, "status": one})
+                self.db.update_snmp_delivery(second, {**settled, "status": two})
+                self.db.finalize_snmp_run_atomic(run_id, {"delivery_status": before}, [], [], [])
+                self.service = self.new_service()
+                self.service.dispatcher.recover()
+                run = self.db.get_snmp_run_detail(run_id)
+                self.assertEqual((run["delivery_status"], [row["status"] for row in run["deliveries"]].count(one)), (after, 2 if one == two else 1))
+        self.assertEqual(self.notifier.sent, [])
+
+    def test_recovery_leaves_alone_what_is_right_and_what_has_no_deliveries(self):
+        waiting, empty = (self.plan(channels=["wechat"], send_when_all_normal=True) for _ in range(2))
+        self.tick()
+        waiting, empty = self.run_of(waiting)["run_id"], self.run_of(empty)["run_id"]
+        with closing(sqlite3.connect(self.db.db_path)) as connection, connection:
+            connection.execute("DELETE FROM snmp_inspection_deliveries WHERE run_id = ?", (empty,))
+        self.service = self.new_service()
+        with mock.patch.object(self.db, "finalize_snmp_run_atomic") as written:
+            self.service.dispatcher.recover()
+        written.assert_not_called()
+        self.assertEqual(self.db.get_snmp_run_detail(empty)["delivery_status"], "pending")
+        self.service.recover()  # which makes the deliveries that are missing
+        for run_id in (waiting, empty):
+            run = self.db.get_snmp_run_detail(run_id)
+            self.assertEqual((run["delivery_status"], [row["status"] for row in run["deliveries"]]), ("pending", ["pending"]))
+
     def crash(self, plan):
         """The program ends in the middle of a run."""
         with mock.patch.object(self.db, "finalize_snmp_run_atomic", side_effect=SystemExit), mock.patch.object(threading, "excepthook"):
@@ -559,6 +596,21 @@ class DispatchTests(InspectionCase):
         with self.assertRaises(ValueError):
             self.service.resend(run_id)
         self.assertEqual(self.service.resend(run_id, include_unknown=True)["queued"], 1)
+
+
+class PreviewTests(InspectionCase):
+    def test_the_last_run_with_devices_is_found_behind_any_number_of_empty_ones(self):
+        plan = self.plan()
+        self.tick()
+        valid = self.run_of(plan)
+        for number in range(1, 56):
+            started = (self.now + timedelta(days=number)).isoformat(timespec="seconds")
+            self.assertTrue(self.db.claim_snmp_run({
+                "run_id": f"empty{number}", "plan_id": plan, "plan_name": valid["plan_name"], "trigger_kind": "scheduled", "plan_date": started[:10],
+                "slot_time": "08:00", "started_at": started, "cutoff_at": started, "finished_at": started, "purge_after": "2027-12-31T00:00:00",
+                "collection_status": "missed" if number % 2 else "skipped_paused", "report_mode": "summary"}))
+        preview = self.service.preview(plan)
+        self.assertEqual((preview["simulated"], preview["run_id"], preview["summary_counts"]["planned"]), (False, valid["run_id"], 2))
 
 
 class ApiTests(InspectionCase):
