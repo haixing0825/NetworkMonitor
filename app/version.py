@@ -7,11 +7,11 @@ from pathlib import Path
 
 APP_NAME = "网哨"
 APP_EN_NAME = "NetworkMonitor"
-APP_VERSION = "4.2.0"
+APP_VERSION = "4.3.0"
 APP_AUTHOR = "海星 (Haixing)"
 APP_AUTHOR_SHORT = "海星"
 APP_COPYRIGHT = f"Copyright (c) 2026 {APP_AUTHOR}"
-APP_REPO_URL = "https://github.com/mhx2604696547/NetworkMonitor"
+APP_REPO_URL = "https://github.com/haixing0825/NetworkMonitor"
 APP_LICENSE = "Apache-2.0"
 
 

@@ -1,28 +1,50 @@
-"""Files only the current user may read (bootstrap page, runtime discovery)."""
+"""Private files for local sessions, runtime discovery and SNMP confirmations."""
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 from pathlib import Path
 
 
-def write_private_file(path: Path, content: str) -> Path:
-    """Atomically write ``content`` to ``path`` readable by the current user only.
+def ensure_private_file_permissions(path: Path) -> bool:
+    """Tighten and verify a regular file. Never trust an unverifiable key."""
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return False
+        if os.name == "nt":
+            from app.utils.windows_private_files import ensure_permissions
 
-    ``mkstemp`` creates the temp file ``0600`` and never follows a planted
-    symlink; ``os.replace`` then swaps it in.  On Windows the file lands in the
-    per-user profile directory, whose ACL already excludes other users.
-    """
+            return ensure_permissions(path)
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            path.chmod(0o600)
+        return stat.S_IMODE(path.lstat().st_mode) == 0o600
+    except OSError:
+        return False
+
+
+def write_private_file(path: Path, content: str) -> Path:
+    """Flush a private temporary file before atomically replacing its destination."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    if os.name == "nt":
+        from app.utils.windows_private_files import private_tempfile
+
+        fd, tmp = private_tempfile(path.parent)
+    else:
+        fd, name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+        tmp = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
             handle.write(content)
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
+            handle.flush()
+            os.fsync(fd)
+        os.replace(tmp, path)
     except BaseException:
         try:
-            os.unlink(tmp_name)
+            tmp.unlink()
         except OSError:
             pass
         raise

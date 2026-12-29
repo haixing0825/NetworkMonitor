@@ -19,7 +19,7 @@ STAGE="${1:-all}"
 APP_NAME="network-monitor"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
-APP_VERSION="4.2.0"
+APP_VERSION="4.3.0"
 APP_VERSION="${VER:-${APP_VERSION}}"   # CI passes the tag version
 
 select_python() {
@@ -101,6 +101,8 @@ package() {
         return 0
     fi
     local arch pkg_dir out_deb
+    # New package directories and desktop files must also be accessible under umask 077.
+    umask 022
     arch="$(dpkg --print-architecture)"
     pkg_dir="build/deb/${APP_NAME}_${APP_VERSION}_${arch}"
     rm -rf "${pkg_dir}"
@@ -143,13 +145,14 @@ Architecture: ${arch}
 Depends: libc6, iputils-ping
 Recommends: pulseaudio-utils | alsa-utils
 Maintainer: 海星 (Haixing)
-Homepage: https://github.com/mhx2604696547/NetworkMonitor
+Homepage: https://github.com/haixing0825/NetworkMonitor
 Description: 网哨 (NetworkMonitor) - 桌面网络监控与运维工作台
  支持 Ping/TCP/HTTP(S)/SNMP 实时监测、深色监控大屏、交换机端口与服务器资源采集。
 EOF
 
     mkdir -p release
     out_deb="release/${APP_NAME}_${APP_VERSION}_${arch}.deb"
+    chmod -R go+rX "${pkg_dir}/opt/${APP_NAME}"
     dpkg-deb --root-owner-group --build "${pkg_dir}" "${out_deb}"
     cp dist/NetworkMonitor-portable "release/NetworkMonitor-linux-${arch}"
     echo "=== 打包完成 ==="

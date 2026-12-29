@@ -7,6 +7,7 @@ import queue
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
@@ -407,13 +408,24 @@ class CrashTests(InspectionCase):
 
     def test_the_end_of_the_program_does_not_wait_for_devices(self):
         plan = self.plan()
+        started = threading.Event()
         let_go = threading.Event()
+        # LIFO: unblock the device, then drain workers (including any SQLite reads)
+        # before the fixture removes the database. Only teardown waits for devices.
+        self.addCleanup(self.service.scheduler._pool.shutdown, wait=True)
         self.addCleanup(let_go.set)
-        self.answers["SW1"] = lambda _options: let_go.wait(20) and "normal"
+
+        def blocked_device(_options):
+            started.set()
+            let_go.wait(20)
+            return "normal"
+
+        self.answers["SW1"] = blocked_device
         self.service.scheduler.tick()
-        begin = datetime.now()
+        self.assertTrue(started.wait(5))
+        begin = time.monotonic()
         self.service.stop()
-        self.assertLess(datetime.now() - begin, timedelta(seconds=5))
+        self.assertLess(time.monotonic() - begin, 5)
         self.assertEqual(self.run_of(plan)["collection_status"], "running")  # for the next start
 
     def test_a_result_that_could_not_be_stored_before_the_end_is_left_for_the_next_start(self):
