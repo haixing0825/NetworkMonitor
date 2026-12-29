@@ -38,9 +38,9 @@ TICKET_SECONDS = 30
 REQUEST_SECONDS = 30
 MIN_SECRET_LENGTH = 32
 TIME_HEADER, NONCE_HEADER, SIGNATURE_HEADER = "X-NM-Host-Time", "X-NM-Host-Nonce", "X-NM-Host-Signature"
-# All that a row may have. ``credential`` says which slots are filled ({"slots": ["A", "B"]}), never with what.
+# All that a row may have. ``notes``: free text, in which the host has looked for passwords. ``credential`` says which slots are filled ({"slots": ["A", "B"]}), never with what.
 ROW_FIELDS = ("row_no", "name", "group_name", "device_type", "mgmt_ip", "asset_tag", "location", "owner", "warranty_until",
-              "endpoints", "credential", "errors")
+              "notes", "endpoints", "credential", "errors")
 ENDPOINT_FIELDS = ("label", "kind", "scheme", "host", "port", "path", "username_hint", "is_primary", "allow_http_autofill")
 
 

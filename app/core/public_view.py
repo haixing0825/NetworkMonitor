@@ -17,7 +17,7 @@ from typing import Any
 
 from app.core.assets import collect_warranty_warnings
 from app.core.identity import valid_id
-from app.utils.address import has_login, login_parts
+from app.utils.address import has_login, login_parts, login_passwords
 from app.utils.redaction import redact_text, safe_address, shown_name, without_login
 
 Row = dict[str, Any]
@@ -46,6 +46,12 @@ REPORT_TARGET_FIELDS = ("name", "address", "check_type", "group", "enabled", "sa
 # Not here on purpose: resolution, incident_key, target_key, owner, notes.
 INCIDENT_FIELDS = ("key", "name", "address", "check_type", "started_at", "recovered_at", "duration_minutes", "error_msg")
 PLATFORM_EVENT_FIELDS = ("title", "affected", "opened_at", "closed_at")
+
+# Made by the program out of its own words, numbers and times. A password that is such a word ("down", "2030") is not
+# looked for here: hiding it would spoil the screen and tell nothing less.
+FIXED_FIELDS = frozenset((
+    "check_type", "device_role", "status", "state", "check_time", "last_check_time", "started_at", "recovered_at", "opened_at", "closed_at",
+    "warranty_until", "error_kind", "error_kind_label"))
 
 # The notes are free text; of "上联口：GE0/0/1 -> ..." only what is certainly the name of a port may be shown.
 _PORT = re.compile(
@@ -92,7 +98,9 @@ class PublicView:
             self._keys[key] = valid_id(target, "check_id") or self._hashed(key)
             if has_login(address):
                 self._secrets.append((address, safe_address(address)))
-                self._secrets += [(piece, "***") for piece in login_parts(address)[:1]]
+                self._secrets += [(piece, "***") for piece in (*login_parts(address)[:1], *login_passwords(address))]
+        # The longest first: one may be a part of another, whose rest would stay.
+        self._secrets.sort(key=lambda secret: -len(secret[0]))
 
     @staticmethod
     def _hashed(key: str) -> str:
@@ -129,7 +137,9 @@ class PublicView:
             elif field == "address":
                 value = safe_address(value)
             else:
-                value = self.text(redact_text(value, address))
+                value = redact_text(value, address)
+                if field not in FIXED_FIELDS:
+                    value = self.text(value)
             shown[field] = value
         return shown
 

@@ -18,7 +18,9 @@ class FakeSessionHost:
         self.ops: dict[str, str] = {}
         self.staged: dict[str, list[dict[str, Any]]] = {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
-        self.refuse: set[str] = set()
+        self.refuse: set[str] = set()  # actions, answered with ``refusal``
+        self.refusal = (423, "VAULT_LOCKED")
+        self.refuse_op: dict[str, tuple[int, str]] = {}
         self.on_call = lambda action, body: None
         self.used = UsedNonces()
         host = self
@@ -50,8 +52,9 @@ class FakeSessionHost:
     def answer(self, action: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         self.calls.append((action, body))
         self.on_call(action, body)
-        if action in self.refuse:
-            return 500, {"code": "VAULT_LOCKED"}
+        status, code = self.refusal if action in self.refuse else self.refuse_op.get(str(body.get("op_id")), (0, ""))
+        if status:
+            return status, {"code": code}
         if action == "status":
             return 200, {"state": self.ops.get(body["op_id"], "unknown") if body.get("op_id") else "ready"}
         if action == "rows":

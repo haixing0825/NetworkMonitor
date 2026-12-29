@@ -7,7 +7,7 @@ import io
 import re
 import zipfile
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from typing import Any
@@ -20,6 +20,10 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_UNPACKED_BYTES, MAX_PARTS = 100 * 1024 * 1024, 5000
 MAX_ROWS, MAX_COLUMNS, MAX_CELL_BYTES = 5000, 64, 4096
 _MAX_ROW_NUMBER = 100_000  # a file can name any row; the empty ones before it are gone through one by one
+# Empty elements and empty cells cost next to nothing in the file, but time and memory here. The largest table that is
+# taken, with a formula in each cell, has 2.6 million tags.
+MAX_TAGS, MAX_CELLS = 3_000_000, 20_000_000
+_COST_OF_A_ROW = 16  # in cells, for an empty one
 _CSV_SHEET = "CSV"
 _ENCODING = re.compile(rb"""<\?xml[^>]*?encoding\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
 _PLAIN_ENCODINGS = (b"utf-8", b"utf8", b"us-ascii", b"ascii", b"iso-8859-1")
@@ -42,10 +46,39 @@ def no_rows() -> HostApiError:
     return _refuse(422, "NO_ROWS", "文件中没有可导入的数据行；第一行应为列名，其后每行一台设备。")
 
 
+def _too_many_cells() -> HostApiError:
+    return _refuse(413, "TOO_MANY_CELLS", "文件中的单元格（包括空白单元格）过多，请只保留设备清单所在的工作表，并删去右侧和末尾的空白行列后重试。")
+
+
 @dataclass
 class Table:
     headers: list[str]
     rows: list[tuple[int, list[str]]]  # with the number of the row in the file
+
+
+@dataclass
+class _Budget:
+    """How many cells may still be gone through for one request, whatever sheets they are in."""
+
+    cells: int = MAX_CELLS
+
+    def spend(self, cells: int) -> None:
+        self.cells -= cells + _COST_OF_A_ROW
+        if self.cells < 0:
+            raise _too_many_cells()
+
+
+def _first_with_rows(sheets: list[str], read: Callable[[str], Table]) -> tuple[str, Table]:
+    for sheet in sheets:
+        try:
+            table = read(sheet)
+        except HostApiError as error:
+            if error.code != "NO_ROWS":
+                raise
+            continue
+        if table.rows:
+            return sheet, table
+    raise no_rows()
 
 
 class _Csv:
@@ -66,11 +99,14 @@ class _Csv:
     def _encoding() -> HostApiError:
         return _refuse(422, "ENCODING_NOT_SUPPORTED", "无法识别 CSV 的文字编码，请另存为“CSV UTF-8”或 .xlsx 后重试。")
 
+    def first(self) -> tuple[str, Table]:
+        return _first_with_rows(self.sheets, self.read)
+
     def read(self, _sheet: str) -> Table:
         first = next((line for line in self._text.splitlines() if line.strip()), "")
         delimiter = max(",;\t", key=first.count)
         try:
-            return _table(csv.reader(io.StringIO(self._text, newline=""), delimiter=delimiter))
+            return _table(csv.reader(io.StringIO(self._text, newline=""), delimiter=delimiter), _Budget())
         except csv.Error as error:
             raise _cell_too_large() if "limit" in str(error) else _damaged() from None
 
@@ -87,13 +123,22 @@ class _Xlsx:
     def _book(self) -> _Book:
         return _Book(self._raw)
 
+    def first(self) -> tuple[str, Table]:
+        """The first sheet that holds a table. The file is opened once for all of them, and they share the budget."""
+        budget = _Budget()
+        with self._book() as book:
+            return _first_with_rows(self.sheets, lambda sheet: self._read(book, sheet, budget))
+
     def read(self, sheet: str) -> Table:
         with self._book() as book:
-            source = book[sheet]
-            source.reset_dimensions()  # what the file says about its own size may be wrong
-            if self._formulas:
-                _check_formulas(source)
-            return _table(([_as_text(cell.value) for cell in row] for row in source.iter_rows()))
+            return self._read(book, sheet, _Budget())
+
+    def _read(self, book: Any, sheet: str, budget: _Budget) -> Table:
+        source = book[sheet]
+        source.reset_dimensions()  # what the file says about its own size may be wrong
+        if self._formulas:
+            _check_formulas(source)
+        return _table(([_as_text(cell.value) for cell in row] for row in source.iter_rows()), budget)
 
 
 class _Book:
@@ -122,14 +167,17 @@ class _Book:
 def _check_archive(raw: bytes) -> bool:
     """Whether there are formulas. The sizes are looked at before anything is unpacked; ``zipfile`` never unpacks
     more than the size that the archive names."""
-    formulas = False
+    formulas, tags = False, 0
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             parts = archive.infolist()
             if len(parts) > MAX_PARTS or sum(part.file_size for part in parts) > MAX_UNPACKED_BYTES:
                 raise file_too_large()
             for part in parts:
-                formulas |= _check_part(archive, part)
+                found, more = _check_part(archive, part)
+                formulas, tags = formulas or found, tags + more
+                if tags > MAX_TAGS:
+                    raise _too_many_cells()
     except (zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError, EOFError, OSError, ValueError):
         raise _damaged() from None
     return formulas
@@ -166,9 +214,9 @@ class _Beginning:
                 self._over = True
 
 
-def _check_part(archive: zipfile.ZipFile, part: zipfile.ZipInfo) -> bool:
-    """Every part, whatever its name: the archive itself says which one is a sheet."""
-    formulas, end, beginning, zeros = False, b"", _Beginning(), False
+def _check_part(archive: zipfile.ZipFile, part: zipfile.ZipInfo) -> tuple[bool, int]:
+    """Whether there are formulas, and the number of tags. Every part, whatever its name: the archive itself says which one is a sheet."""
+    formulas, tags, end, beginning, zeros = False, 0, b"", _Beginning(), False
     with archive.open(part) as source:
         while chunk := source.read(1024 * 1024):
             if not end:
@@ -176,6 +224,7 @@ def _check_part(archive: zipfile.ZipFile, part: zipfile.ZipInfo) -> bool:
                 if b"<" in start and b"\0" in start or encoding and encoding[1].strip().lower() not in _PLAIN_ENCODINGS:
                     raise _xml_not_allowed()  # an encoding in which the search below would find nothing
             beginning.read(chunk)
+            tags += chunk.count(b"<")
             zeros = zeros or b"\0" in chunk
             text = (end + chunk).lower()
             if b"<!doctype" in text or b"<!entity" in text:
@@ -185,7 +234,7 @@ def _check_part(archive: zipfile.ZipFile, part: zipfile.ZipInfo) -> bool:
     beginning.read(b"")
     if beginning.is_xml and zeros:  # UTF-16
         raise _xml_not_allowed()
-    return formulas
+    return formulas, tags
 
 
 def _xml_not_allowed() -> HostApiError:
@@ -196,6 +245,7 @@ def _check_formulas(sheet: Any) -> None:
     """A formula that no program has calculated has no value here. An empty text (t="str") is a value."""
     from xml.etree import ElementTree
 
+    rows = 0
     with sheet._get_source() as source:
         for _event, element in ElementTree.iterparse(source):
             name = element.tag.rpartition("}")[2]
@@ -204,7 +254,9 @@ def _check_formulas(sheet: Any) -> None:
                 if "f" in inner and not inner.get("v") and element.get("t") != "str":
                     raise _refuse(422, "FORMULA_WITHOUT_VALUE", "表格中有尚未计算结果的公式。请在 Excel/WPS 中打开并保存一次，或把公式粘贴为数值后重试。")
             if name in ("c", "row"):
-                element.clear()
+                element.clear()  # which leaves the empty element
+            if name == "row" and (rows := rows + 1) > _MAX_ROW_NUMBER:
+                raise _too_many_rows()
 
 
 def _as_text(value: Any) -> str:
@@ -228,11 +280,12 @@ def _cell_too_large() -> HostApiError:
     return _refuse(413, "CELL_TOO_LARGE", f"有单元格的内容超过 {MAX_CELL_BYTES // 1024} KB，请精简后重试。")
 
 
-def _filled(lines: Iterable[list[str]]) -> Iterator[tuple[int, dict[int, str]]]:
+def _filled(lines: Iterable[list[str]], budget: _Budget) -> Iterator[tuple[int, dict[int, str]]]:
     """The rows that hold something, by column."""
     for number, line in enumerate(lines, 1):
         if number > _MAX_ROW_NUMBER:
             raise _too_many_rows()
+        budget.spend(len(line))
         cells = {column: text for column, text in enumerate(line) if text and text.strip()}
         if not cells:
             continue
@@ -247,9 +300,9 @@ def _too_many_rows() -> HostApiError:
     return _refuse(413, "TOO_MANY_ROWS", f"表格的行过多，一次最多导入 {MAX_ROWS} 行，请拆分文件或删去末尾的多余行。")
 
 
-def _table(lines: Iterable[list[str]]) -> Table:
+def _table(lines: Iterable[list[str]], budget: _Budget) -> Table:
     found = []
-    for row in _filled(lines):
+    for row in _filled(lines, budget):
         found.append(row)
         if len(found) > MAX_ROWS + 20:
             raise _too_many_rows()
@@ -273,7 +326,7 @@ def _table(lines: Iterable[list[str]]) -> Table:
 
 
 def open_table(raw: bytes, filename: str) -> _Csv | _Xlsx:
-    """Has ``sheets`` and ``read(sheet)``. Raises ``HostApiError``."""
+    """Has ``sheets``, ``read(sheet)`` and ``first()``. Raises ``HostApiError``."""
     suffix = filename.lower().rpartition(".")[2]
     if backup_file.is_backup(raw) or suffix == "nmvault":
         raise _refuse(422, "VAULT_BACKUP_FILE", "这是保险箱的加密备份文件，不是设备表格；请在“双密码保险箱”中使用“恢复备份”。")

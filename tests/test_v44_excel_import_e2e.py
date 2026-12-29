@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from app.core.session_host_client import HostError as DaemonHostError
 from app.core.session_host_client import SessionHostClient
@@ -149,6 +149,34 @@ class ReaderTests(unittest.TestCase):
         wide = repacked(raw, lambda name, data: data.replace(b'"B3"', b'"XFD3"') if name.endswith("sheet1.xml") else data)
         self.refused("TOO_MANY_COLUMNS", wide, status=413)
 
+    def test_small_files_cannot_ask_for_hours_of_work(self) -> None:
+        """A few kilobytes that unpack to millions of elements, or to rows of 16384 empty cells."""
+        raw = xlsx([["名称", "地址"], ["x", "=1"]])
+
+        def sheet(rows: bytes) -> bytes:
+            return repacked(raw, lambda name, data: data.replace(b"<v></v>", b"<v>1</v>").replace(b"<v />", b"<v>1</v>").replace(b"<v/>", b"<v>1</v>")
+                            .replace(b"</sheetData>", rows + b"</sheetData>") if name.endswith("sheet1.xml") else data)
+
+        begun = time.monotonic()
+        self.refused("TOO_MANY_CELLS", sheet(b"".join(b'<row r="%d"><c r="XFD%d"/></row>' % (n, n) for n in range(3, 5000))), status=413)
+        self.assertLess(time.monotonic() - begun, 6)
+        with mock.patch.object(table_reader, "_table", side_effect=AssertionError("went on")):
+            self.refused("TOO_MANY_ROWS", sheet(b"<row/>" * 100_001), status=413)
+        with mock.patch("openpyxl.load_workbook", side_effect=AssertionError("went on")):
+            many = repacked(raw, lambda name, data: b"<sst>" + b"<si/>" * 3_000_000 + b"</sst>" if name == "xl/theme/theme1.xml" else data)
+            self.refused("TOO_MANY_CELLS", many, status=413)
+
+    def test_many_empty_sheets_share_one_limit_and_one_opening(self) -> None:
+        raw = repacked(xlsx(sheets={f"s{n}": [] for n in range(12)}), lambda name, data: data.replace(b"</sheetData>", b"".join(
+            b'<row r="%d"><c r="XFD%d"/></row>' % (n, n) for n in range(1, 151)) + b"</sheetData>") if "sheets/sheet" in name else data)
+        with self.assertRaises(HostApiError) as caught:
+            table_reader.open_table(raw, "a.xlsx").first()
+        self.assertEqual(caught.exception.code, "TOO_MANY_CELLS")
+        with mock.patch("openpyxl.load_workbook", wraps=load_workbook) as opened:
+            source = table_reader.open_table(xlsx(sheets={**{f"s{n}": [] for n in range(5)}, "设备": [["名称", "地址"], ["x", "y"]]}), "a.xlsx")
+            self.assertEqual(source.first()[0], "设备")
+        self.assertEqual(opened.call_count, 2)  # for the names of the sheets, and for the tables
+
     def test_without_the_excel_component_it_says_so(self) -> None:
         raw = xlsx()
         with mock.patch.dict(sys.modules, {"openpyxl": None}):
@@ -218,6 +246,9 @@ class ImportApiTests(HostCase):
             self.assertNotIn(secret, json.dumps(found, ensure_ascii=False))
             self.assertNotIn(secret, json.dumps(rows, ensure_ascii=False))
         self.assertTrue(rows["rows"][0]["errors"])
+        self.assertIn("备注", rows["rows"][1]["errors"][0])
+        self.map(found["import_id"], {**found["suggested_mapping"], "备注": ""})  # without that column the row can be used
+        self.assertNotIn("errors", self.rows(found["import_id"])["rows"][1])
 
     def test_a_password_column_goes_nowhere_else(self) -> None:
         found = self.upload(xlsx([["名称", "enable口令", "SNMP community", "备注"], ["x", "E-Secret", "C-Secret", "n"]]))
@@ -243,6 +274,7 @@ class ImportApiTests(HostCase):
             self.assertLessEqual(set(row), set(ROW_FIELDS))
         first, second, third = answer["rows"]
         self.assertEqual((first["mgmt_ip"], first["group_name"], first["credential"]), ("192.0.2.1", "机房", {"slots": ["A", "B"]}))
+        self.assertEqual((first["notes"], "notes" in second), ("一楼", False))
         self.assertEqual(second["credential"], {"slots": ["A"]})
         self.assertNotIn("credential", third)
         endpoint, = second["endpoints"]
@@ -485,6 +517,7 @@ class TwoProcessTests(unittest.TestCase):
         # The names come from the ledger, which the daemon has open at the same time.
         self.assertEqual({row["asset_name"] for row in page.host("GET", "/vault/expiring")[1]}, {"核心交换机", "乙机"})
         self.assertEqual({state for (state,) in self.sql("ledger.db", "SELECT state FROM op_log")}, {"done"})
+        self.assertEqual(self.sql("ledger.db", "SELECT notes FROM asset WHERE name = '核心交换机'"), [("一楼",)])
         self.assertEqual({state for (state,) in self.sql("vault.db", "SELECT state FROM host_op")}, {"active"})
         self.nowhere_on_disk()
 
@@ -497,7 +530,7 @@ class TwoProcessTests(unittest.TestCase):
         found = self.upload(page, xlsx())
         assets = self.sql("ledger.db", "SELECT COUNT(*) FROM asset")
         status, refused = self.commit(page, found["import_id"])
-        self.assertEqual((status >= 400, refused["code"]), (True, "VAULT_LOCKED"))
+        self.assertEqual((status, refused["code"], refused["detail"]["message"]), (423, "VAULT_LOCKED", "保险箱已锁定，请先解锁后再提交含密码的导入。"))
         self.assertEqual(self.sql("ledger.db", "SELECT COUNT(*) FROM asset"), assets)
         self.assertEqual(self.sql("vault.db", "SELECT COUNT(*) FROM credential_slot"), [(0,)])
         self.assertEqual(page.host("POST", "/vault/unlock", {"master_password": MASTER})[0], 200)
@@ -563,6 +596,21 @@ class MappingTests(unittest.TestCase):
         # Everyday names are no passwords, and short ones are part of many words.
         for fine in ({"name": "密码机-01"}, {"name": "admin-sw1", "password_a": "admin"}, {"path": "/login?next=home"}):
             self.assertNotIn("errors", imports.read_device(2, {**plain, **fine}).row, fine)
+
+    def test_notes(self) -> None:
+        plain = {"name": "甲", "address": "192.0.2.1", "password_a": "Pw-Secret-9"}
+        for fine in ("三楼弱电间\n钥匙在前台", "administrator 归口信息科", "联系 ops@example.test"):
+            row = imports.read_device(2, {**plain, "password_a": "admin", "notes": fine}).row
+            self.assertEqual((row["notes"], "errors" in row), (fine, False))
+        for changed in ({"notes": "旧的是 Pw-Secret-9"}, {"notes": "enable 密码：abc123"}, {"notes": "http://root:abc123@192.0.2.1/"}, {"notes": "root:abc123@192.0.2.1"},
+                        {"notes": "默认 abc1 登录", "password_a": "abc1"}):
+            with self.subTest(changed=changed):
+                row = imports.read_device(2, {**plain, **changed}).row
+                self.assertNotIn("notes", row)
+                self.assertNotIn("credential", row)
+                self.assertEqual(len(row["errors"]), 1)
+                self.assertIn("备注", row["errors"][0])
+                self.assertNotIn("abc1", json.dumps(row, ensure_ascii=False))
 
     def test_suggestions(self) -> None:
         for headers, expected in ((["name", "ip", "user", "password", "password2"], ["name", "address", "username", "password_a", "password_b"]),

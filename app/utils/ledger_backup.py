@@ -1,5 +1,6 @@
 """Backups of the ledger, in data/ledger-backups/<time>-<reason>/ (V4.4).
 
+Of each reason the last ``KEEP`` stay, so that many imports do not push out the backup before an upgrade.
 They are apart from the upgrade backups of ``app.utils.upgrade_guard``, which know nothing of the ledger.
 Made with SQLite's backup API, so that they are complete while the program goes on writing.
 """
@@ -13,6 +14,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -28,7 +30,8 @@ MANIFEST = "manifest.json"
 FORMAT = 1
 KEEP = 7
 UPGRADE, IMPORT, RESTORE, DAILY = "schema-upgrade", "before-import", "before-restore", "daily"
-_NAME = re.compile(r"(\d{8}-\d{6})(?:-(\d+))?-(?:schema-upgrade|before-import|before-restore|daily)")
+_NAME = re.compile(r"(\d{8}-\d{6})(?:-(\d+))?-(schema-upgrade|before-import|before-restore|daily)")
+_one_at_a_time = threading.Lock()  # taken last, and nothing else is taken within
 
 
 class BackupError(Exception):
@@ -59,6 +62,12 @@ def _age(path: Path) -> tuple[str, int]:
     return found[1], int(found[2] or 1)
 
 
+def _reason(path: Path) -> str:
+    found = _NAME.fullmatch(path.name)
+    assert found is not None
+    return found[3]
+
+
 def _copy(source: Path, target: Path) -> tuple[int, int]:
     """Returns the version and the number of assets of the copy."""
     with closing(sqlite3.connect(source, timeout=5.0)) as live, closing(sqlite3.connect(target)) as copy:
@@ -72,7 +81,11 @@ def _copy(source: Path, target: Path) -> tuple[int, int]:
 
 def create_backup(database: LedgerDatabase, reason: str, logger: logging.Logger, now: datetime | None = None) -> Path:
     """Raises ``BackupError``: what the backup was for must not go on then."""
-    now = now or datetime.now()
+    with _one_at_a_time:  # the clean-up at the end would take the unfinished files of another one
+        return _create(database, reason, logger, now or datetime.now())
+
+
+def _create(database: LedgerDatabase, reason: str, logger: logging.Logger, now: datetime) -> Path:
     folder = backups_dir(database)
     unfinished = folder / f".tmp-{secrets.token_hex(6)}"
     try:
@@ -98,7 +111,7 @@ def create_backup(database: LedgerDatabase, reason: str, logger: logging.Logger,
         shutil.rmtree(unfinished, ignore_errors=True)
         logger.exception("台账备份失败")
         raise BackupError("台账备份失败，请检查磁盘空间和 data/ledger-backups 的权限。") from error
-    for old in list_backups(database)[:-KEEP]:
+    for old in [path for path in list_backups(database) if _reason(path) == reason][:-KEEP]:
         shutil.rmtree(old, ignore_errors=True)
     for left in folder.glob(".tmp-*"):  # of a program that was stopped
         shutil.rmtree(left, ignore_errors=True)
@@ -141,7 +154,7 @@ def restore_backup(database: LedgerDatabase, directory: Path, logger: logging.Lo
         except sqlite3.Error:
             readable = False
         if readable:
-            # Keep the one that is restored: the new backup may push it out of the last seven.
+            # Keep the one that is restored: the new backup may push it out of the last seven of its kind.
             aside = backups_dir(database) / f".restoring-{secrets.token_hex(6)}"
             shutil.copytree(directory, aside)
             try:

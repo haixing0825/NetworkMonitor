@@ -259,6 +259,30 @@ class ReadOnlyScreenTests(CanaryHarness):
         self.assertRegex(one, r"^k[0-9a-f]{24}$")
         self.assertEqual(one, PublicView([target]).key("n|http://u:p@h/|http"))
 
+    def test_a_password_alone_is_hidden_in_texts_about_others(self) -> None:
+        from app.core.public_view import PublicView
+
+        view = PublicView([
+            {"name": "甲", "address": "http://admin:S3cr@192.0.2.1/", "check_type": "http"},
+            {"name": "乙", "address": "http://root:S3cret%23Long@192.0.2.2/", "check_type": "http"},
+            {"name": "丙", "address": "http://ops:abc@192.0.2.3/", "check_type": "http"},
+            {"name": "丁", "address": "192.0.2.4", "check_type": "ping"}])
+        event, = view.platform_events([{"title": "登录失败 S3cr，另试 S3cret#Long 与 S3cret%23Long", "affected": ["丁"], "opened_at": "2030-01-01T00:00:00", "closed_at": None}])
+        self.assertEqual(event["title"], "登录失败 ***，另试 *** 与 ***")  # the longest first: no rest of it stays
+        shown, = view.rows([{"key": "x", "name": "丁", "address": "192.0.2.4", "error_msg": "S3cr rejected", "detail": {"tried": ["S3cret#Long"]}}])
+        self.assertEqual((shown["error_msg"], shown["detail"]), ("*** rejected", {"tried": ["***"]}))
+        self.assertEqual(view.text("abcdef, admin and root"), "abcdef, admin and root")  # too short, and names of users
+
+    def test_a_password_that_is_an_everyday_word_does_not_spoil_the_screen(self) -> None:
+        from app.core.public_view import PublicView
+
+        rows = [{"key": "x", "name": "丁", "address": "192.0.2.4", "check_type": "ping", "status": "down", "device_role": "switch", "check_time": "2030-01-01T00:00:00",
+                 "warranty_until": "2030-01-01", "error_kind": "timeout"}]
+        for word in ("down", "ping", "2030", "switch", "timeout"):
+            view = PublicView([{"name": "甲", "address": f"http://admin:{word}@192.0.2.1/", "check_type": "http"}])
+            self.assertEqual([{**row, "key": "x"} for row in view.rows(rows)], rows, word)
+            self.assertEqual(view.text(f"tried {word}"), "tried ***")
+
     def test_only_ports_are_left_of_the_uplink_notes(self) -> None:
         graph = self.lan.get("/api/topology").json()
         self.assertEqual(len(graph["edges"]), 2)

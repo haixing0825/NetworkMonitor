@@ -24,11 +24,35 @@ MAX_ANSWER_BYTES = 32 * 1024 * 1024
 _SECRET_NAMES = re.compile(r"pass|pwd|secret|private_?key|token|密码|口令", re.IGNORECASE)
 
 
+LOCKED = "VAULT_LOCKED"
+# A refusal that is about the moment, or about who asks, and not about what was asked for.
+_FOR_NOW = (401, 403, 408, 423, 425, 429, 503)
+
+
 class HostError(Exception):
-    def __init__(self, code: str, message: str) -> None:
+    """``status``: what the host answered with, 0 without an answer that is one of the host's: another program may
+    have its port by now."""
+
+    def __init__(self, code: str, message: str, status: int = 0) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.status = status
+
+    @property
+    def later(self) -> bool:
+        """The host is not there or cannot do anything now: other requests would fare no better."""
+        return self.status == 0 or self.status in _FOR_NOW
+
+    @property
+    def final(self) -> bool:
+        """The same request will never be accepted."""
+        return 400 <= self.status < 500 and not self.later
+
+    @property
+    def http_status(self) -> int:
+        """For the page that asked the daemon."""
+        return 423 if self.code == LOCKED else 503 if self.code == "HOST_NOT_RUNNING" else 502
 
 
 def host_not_running() -> HostError:
@@ -104,9 +128,11 @@ class SessionHostClient:
             raise HostError("HOST_CONTRACT_VIOLATION", "登录会话组件的回复格式不正确，请确认各组件版本一致。")
         if response.status >= 400:
             code = str(answer.get("code") or "")
-            raise HostError(code if re.fullmatch(r"[A-Z][A-Z0-9_]{2,40}", code) else "HOST_ERROR", "登录会话组件拒绝了这个请求。")
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,40}", code):
+                raise HostError("HOST_ERROR", "登录会话组件拒绝了这个请求。")
+            raise HostError(code, "保险箱已锁定，请先解锁后再提交含密码的导入。" if code == LOCKED else "登录会话组件拒绝了这个请求。", response.status)
         if _names_a_secret(answer):
-            raise HostError("HOST_CONTRACT_VIOLATION", "登录会话组件的回复中有不应出现的字段，已丢弃。")
+            raise HostError("HOST_CONTRACT_VIOLATION", "登录会话组件的回复中有不应出现的字段，已丢弃。", response.status)
         return answer
 
     def ticket(self, origin: str) -> dict[str, Any]:

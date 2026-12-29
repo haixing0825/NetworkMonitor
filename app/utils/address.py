@@ -12,6 +12,7 @@ from urllib.parse import unquote
 SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]{0,31})://")
 _PATH = re.compile(r"[/?#]")
 _MIN_PIECE = 3  # a shorter piece of a password also stands in ordinary words and numbers
+_MIN_ALONE = 4  # the same for a whole password, in texts that are not about its own address
 
 LOGIN_REFUSED = "地址中不能包含账号或密码。请去掉“@”及其前面的内容，把账号密码存入保险箱。"
 PORT_INVALID = "地址中的端口无效，必须是 1-65535 的数字。"
@@ -114,6 +115,13 @@ def login_parts(address: str) -> list[str]:
     found |= {f"{user}:{piece}" for piece in _PATH.split(password)[:1] if piece}
     found |= {piece for text in (login, unquote(password)) for cut in (r"[/?#@:]+", r"[/?#@:\s]+") for piece in re.split(cut, text)}
     return sorted((piece for piece in found if len(piece) >= _MIN_PIECE), key=lambda piece: (-len(piece), piece))
+
+
+def login_passwords(address: str) -> list[str]:
+    """The password of an address, as it is written and as it is meant, if it is long enough to be told from
+    ordinary text in what is about something else."""
+    password = _parts(address)[1][:-1].partition(":")[2] if has_login(address) else ""
+    return [text for text in {password, unquote(password)} if len(text) >= _MIN_ALONE]
 
 
 def parse_address(text: str) -> Address:

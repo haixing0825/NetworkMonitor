@@ -422,7 +422,7 @@ class BackupTests(Rooted):
         for minute in range(9):
             path = ledger_backup.create_backup(self.db, ledger_backup.IMPORT, self.logger, datetime(2031, 1, 1, 1, minute))
         (self.folder / "我的文件").mkdir()
-        self.assertEqual(len(ledger_backup.list_backups(self.db)), 7)
+        self.assertEqual([item.name.split("-", 2)[2] for item in ledger_backup.list_backups(self.db)], ["daily", *["before-import"] * 7])
         self.assertTrue((self.folder / "我的文件").is_dir())
         manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["files"][0]["sha256"], hashlib.sha256((path / "ledger.db").read_bytes()).hexdigest())
@@ -430,6 +430,45 @@ class BackupTests(Rooted):
         self.assertEqual(sorted(item.name for item in path.iterdir()), ["ledger.db", "manifest.json"])
         if os.name == "posix":
             self.assertEqual({stat.S_IMODE(item.stat().st_mode) for item in path.iterdir()}, {0o600})
+
+    def test_many_imports_do_not_push_out_the_backup_before_an_upgrade(self) -> None:
+        upgrade = ledger_backup.create_backup(self.db, ledger_backup.UPGRADE, self.logger, datetime(2030, 1, 1))
+        restore = ledger_backup.create_backup(self.db, ledger_backup.RESTORE, self.logger, datetime(2030, 1, 2))
+        for minute in range(9):
+            ledger_backup.create_backup(self.db, ledger_backup.IMPORT, self.logger, datetime(2031, 1, 1, 1, minute))
+        self.assertTrue(upgrade.is_dir() and restore.is_dir())
+        for day in range(1, 10):
+            ledger_backup.create_backup(self.db, ledger_backup.UPGRADE, self.logger, datetime(2032, 1, day))
+        self.assertFalse(upgrade.exists())  # each kind has its own seven
+        kinds = [path.name.split("-", 2)[2] for path in ledger_backup.list_backups(self.db)]
+        self.assertEqual({kind: kinds.count(kind) for kind in kinds}, {"daily": 1, "before-restore": 1, "before-import": 7, "schema-upgrade": 7})
+
+    def test_two_backups_at_once_do_not_take_each_others_files(self) -> None:
+        (self.folder / ".tmp-left-behind").mkdir()
+        real, inside, second_done, failed = ledger_backup._copy, threading.Event(), threading.Event(), []
+
+        def slow(source: Path, target: Path) -> tuple[int, int]:
+            if not inside.is_set():
+                inside.set()
+                second_done.wait(1)  # without a lock the second one is through by then, and has cleaned up
+            return real(source, target)
+
+        def backup() -> None:
+            try:
+                ledger_backup.create_backup(self.db, ledger_backup.IMPORT, self.logger, datetime(2031, 1, 1))
+            except ledger_backup.BackupError as error:
+                failed.append(error)
+
+        with mock.patch.object(ledger_backup, "_copy", slow):
+            first = threading.Thread(target=backup)
+            first.start()
+            self.assertTrue(inside.wait(5))
+            backup()
+            second_done.set()
+            first.join(10)
+        self.assertEqual(failed, [])
+        self.assertEqual(sum(path.name.endswith("before-import") for path in ledger_backup.list_backups(self.db)), 2)
+        self.assertEqual(list(self.folder.glob(".tmp-*")), [])
 
     def test_restore_brings_the_ledger_back_and_backs_up_first(self) -> None:
         path = ledger_backup.create_backup(self.db, ledger_backup.IMPORT, self.logger)
@@ -539,7 +578,9 @@ class ImportTests(LedgerApi):
         host.rows["imp1"] = self.rows()
         digest = self.precheck()["precheck_digest"]
         host.refuse = {"stage"}
-        self.assertEqual(self.commit(digest, self.DECISIONS, status=502)["code"], "VAULT_LOCKED")
+        locked = self.commit(digest, self.DECISIONS, status=423)
+        self.assertEqual((locked["code"], locked["detail"]["code"], locked["detail"]["message"]),
+                         ("VAULT_LOCKED", "VAULT_LOCKED", "保险箱已锁定，请先解锁后再提交含密码的导入。"))
         self.assertEqual(self.call("GET", "/assets")["total"], 3)
         host.refuse = {"activate"}
         done = self.commit(digest, self.DECISIONS)
@@ -548,6 +589,88 @@ class ImportTests(LedgerApi):
         self.assertEqual(self.precheck()["pending_operations"], 0)
         self.assertIn("active", host.ops.values())
         self.assertEqual(self.commit(digest, self.DECISIONS)["credentials"], "active")
+
+    def two_waiting(self) -> tuple[FakeSessionHost, list[str]]:
+        """Two imports that are done but for their credentials, the older one first."""
+        host = self.host()
+        host.refuse = {"activate"}
+        for number in (1, 2):
+            host.rows["imp1"] = [row(2, f"新机 {number}", f"192.0.2.20{number}")]
+            self.assertEqual(self.commit(self.precheck()["precheck_digest"], [], f"key-{number}")["credentials"], "pending")
+        host.refuse = set()
+        return host, [op for (op,) in self.sql("SELECT op_id FROM op_log ORDER BY rowid")]
+
+    def states(self) -> list[str]:
+        return [state for (state,) in self.sql("SELECT state FROM op_log ORDER BY rowid")]
+
+    def test_what_the_host_refuses_for_good_does_not_hold_up_the_rest(self) -> None:
+        host, (first, second) = self.two_waiting()
+        host.refuse_op[first] = (404, "OPERATION_NOT_FOUND")
+        self.assertEqual(self.precheck()["pending_operations"], 0)
+        self.assertEqual((self.states(), host.ops[second]), (["conflict", "done"], "active"))
+        warning, = self.call("GET", "/assets")["warnings"]
+        self.assertIn("凭据", warning)
+        calls = len(host.calls)
+        self.ledger.settle_host()
+        self.assertEqual(len(host.calls), calls)  # is left to the user, and not asked for again
+        start(self.root)
+        self.assertEqual(self.states(), ["conflict", "done"])
+
+    def test_a_host_that_is_only_busy_is_asked_again(self) -> None:
+        host, (first, second) = self.two_waiting()
+        for refusal in ((503, "VAULT_UNAVAILABLE"), (403, "FORBIDDEN"), (423, "VAULT_LOCKED"), (429, "RETRY_LATER")):
+            with self.subTest(refusal=refusal):
+                host.refuse_op[first] = refusal
+                self.assertEqual(self.precheck()["pending_operations"], 2)
+                self.assertEqual(host.ops[second], "staged")
+        host.refuse_op[first] = (500, "INTERNAL_ERROR")  # perhaps only this one: the other goes on, and this one stays
+        self.assertEqual(self.precheck()["pending_operations"], 1)
+        self.assertEqual(self.states(), ["ledger_written", "done"])
+        # Another program at the port of a host that is gone: its "404" says nothing about the import.
+        for stranger in ((404, {"detail": "Not Found"}), (404, ["nothing"])):
+            with self.subTest(stranger=stranger), mock.patch.object(host, "answer", return_value=stranger):
+                self.ledger.settle_host()
+                self.assertEqual(self.states(), ["ledger_written", "done"])
+        host.refuse_op.clear()
+        self.assertEqual(self.precheck()["pending_operations"], 0)
+        self.assertEqual(self.states(), ["done", "done"])
+
+    def test_the_backup_before_an_import_knows_nothing_of_it(self) -> None:
+        """Otherwise the next start after a restore would find it unfinished, and do it once more."""
+        host = self.host()
+        host.rows["imp1"] = self.rows()
+        self.commit(self.precheck()["precheck_digest"], self.DECISIONS)
+        self.assertEqual(self.config_targets()[0]["owner"], "新主")
+        saved = next(path for path in ledger_backup.list_backups(self.ledger.db) if path.name.endswith("before-import"))
+        ledger_backup.restore_backup(self.ledger.db, saved, logging.getLogger("test-v44"))
+        self.assertEqual(self.sql("SELECT state FROM op_log"), [])
+        ledger = start(self.root).runtime.ledger
+        self.assertEqual(self.sql("SELECT state FROM op_log"), [])
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM asset WHERE name = '全新'"), [(0,)])
+        self.assertEqual([(field["field"], field["ledger"], field["monitor"]) for field in ledger.get_asset(SW)["conflict"]["fields"]], [("owner", "甲", "新主")])
+
+    def test_without_a_backup_nothing_is_begun(self) -> None:
+        host = self.host()
+        host.rows["imp1"] = self.rows()
+        digest = self.precheck()["precheck_digest"]
+        with mock.patch.object(ledger_backup, "create_backup", side_effect=ledger_backup.BackupError("磁盘已满。")):
+            self.assertEqual(self.commit(digest, self.DECISIONS, status=507)["code"], "LEDGER_BACKUP_FAILED")
+        self.assertEqual((self.sql("SELECT state FROM op_log"), host.staged, self.call("GET", "/assets")["total"]), ([], {}, 3))
+
+    def test_a_refused_commit_makes_no_backup(self) -> None:
+        self.host().rows["imp1"] = self.rows()
+        self.commit(self.precheck()["precheck_digest"], [], status=409)
+        self.assertFalse(any(path.name.endswith("before-import") for path in ledger_backup.list_backups(self.ledger.db)))
+
+    def test_notes_come_along(self) -> None:
+        host = self.host()
+        ssh = [{"kind": "ssh", "host": "192.0.2.1", "port": 22}]
+        host.rows["imp1"] = [row(2, "全新", "192.0.2.80", notes="三楼\n弱电间"), row(3, "核心", "192.0.2.1", endpoints=ssh, notes="双电源")]
+        done = self.commit(self.precheck()["precheck_digest"], [])
+        self.assertEqual([self.asset(item["asset_id"])["notes"] for item in done["items"]], ["三楼\n弱电间", "双电源"])
+        host.rows["imp1"] = [row(3, "核心", "192.0.2.1", endpoints=ssh)]
+        self.commit(self.precheck()["precheck_digest"], [], "key-2")
+        self.assertEqual(self.asset(SW)["notes"], "双电源")  # an empty cell takes nothing away
 
     def test_a_file_that_comes_only_in_part_is_not_taken(self) -> None:
         host = self.host()

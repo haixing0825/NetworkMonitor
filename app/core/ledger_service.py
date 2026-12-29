@@ -10,7 +10,8 @@ A change of several files goes by the steps of ``op_log``, so that a killed prog
     prepared -> staged (credentials at the host) -> monitor_written -> ledger_written -> activated -> done
 
 At the next start it is looked up in targets.json whether step 3 was reached: if so, the ledger follows, if not,
-all is undone; if only a part is there, someone else changed it, and the user is told (``conflict``).
+all is undone; if only a part is there, someone else changed it, and the user is told (``conflict``). The same
+goes for an operation whose last step the host refuses for good.
 Locks: see ``app.utils.lock_order``. The host is called without any.
 """
 from __future__ import annotations
@@ -354,7 +355,8 @@ class LedgerService:
         return connection.execute("SELECT COUNT(*) FROM op_log WHERE state IN (?, ?)", AT_HOST).fetchone()[0]
 
     def settle_host(self) -> None:
-        """What the host could not be told before. Without locks; if it fails, the next time."""
+        """What the host could not be told before. Without locks; if the host is not to be had, the next time. What it
+        refuses for good is left to the user, and holds up nothing else."""
         with self.db.read() as connection:
             rows = connection.execute("SELECT op_id, state, plan_json FROM op_log WHERE state IN (?, ?) ORDER BY rowid", AT_HOST).fetchall()
         for row in rows:
@@ -364,8 +366,18 @@ class LedgerService:
             try:
                 self.finish_at_host(row["op_id"], plan, row["state"])
             except HostError as error:
+                if error.final:
+                    self._refused(row["op_id"], plan, row["state"], error.code)
+                    continue
                 self.logger.warning("登录会话组件暂时无法完成上次的操作（%s），稍后重试", error.code)
-                return
+                if error.later:
+                    return
+
+    def _refused(self, op_id: str, plan: Row, state: str, code: str) -> None:
+        self.logger.error("登录会话组件拒绝了上次的操作（%s），需要人工核对", code)
+        # One that was being undone has not happened: without its key the same import can be sent again.
+        kept = {name: plan[name] for name in ("key", "request", "result") if name in plan} if state == "ledger_written" else {}
+        self.set_state(op_id, "conflict", {**kept, "refused": code, "refused_in": state})
 
     def finish_at_host(self, op_id: str, plan: Row, state: str) -> None:
         if state == "discarding":
@@ -461,11 +473,14 @@ class LedgerService:
             more, rows = len(rows) > limit, rows[:limit]
             endpoints = self.endpoints_of(connection, [row["asset_id"] for row in rows])
             groups = [row[0] for row in connection.execute("SELECT DISTINCT group_name FROM asset WHERE archived = 0 AND group_name <> '' ORDER BY group_name")]
-            conflicts = connection.execute("SELECT kind, created_at FROM op_log WHERE state = 'conflict' ORDER BY rowid").fetchall()
+            conflicts = connection.execute(
+                "SELECT created_at, json_extract(plan_json, '$.refused_in') AS refused_in FROM op_log WHERE state = 'conflict' ORDER BY rowid").fetchall()
         last = json.dumps([rows[-1]["name"], rows[-1]["asset_id"]]) if more else ""
         return {"items": self._shown(rows, endpoints), "total": total, "groups": groups,
                 "next_cursor": base64.urlsafe_b64encode(last.encode()).decode().rstrip("=") if more else None,
-                "warnings": [f"{row['created_at'].replace('T', ' ')} 的台账操作未能完整恢复，请核对相关资产与监控目标。" for row in conflicts]}
+                "warnings": [f"{row['created_at'].replace('T', ' ')} 的" + (
+                    "导入已写入台账，但保险箱拒绝启用其中的登录凭据，请核对相关设备的密码。" if row["refused_in"] == "ledger_written"
+                    else "台账操作未能完整恢复，请核对相关资产与监控目标。") for row in conflicts]}
 
     @staticmethod
     def _cursor(cursor: str) -> list[str]:

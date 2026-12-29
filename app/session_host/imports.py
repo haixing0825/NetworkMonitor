@@ -50,11 +50,23 @@ _PORTS = {"http": 80, "https": 443, "ssh": 22, "rdp": 3389}
 _WRITTEN_SECRET = re.compile(r"(?:密码|口令|密钥|pass(?:word|wd)?|pwd|secret|community|团体字?)\s*(?:[:：=]|是|为|\bis\b)", re.IGNORECASE)
 HIDDEN = "（可能含密码，已隐藏）"
 _LONG_ENOUGH = 6  # a shorter password, "admin" for one, is also a part of everyday names
+_WORD = 4  # in the notes, which are free text, one from this length on counts too if it stands alone
 
 
 def _tells_a_password(text: str, passwords: Iterable[str]) -> bool:
     """These fields go to the ledger, where everybody at this computer can read them."""
     return bool(_WRITTEN_SECRET.search(text)) or any(len(password) >= _LONG_ENOUGH and password in text for password in map(str.strip, passwords))
+
+
+def _wrong_in_notes(text: str, passwords: Iterable[str]) -> str:
+    """People write passwords there. Nothing is cut out unasked: the row waits until the user has done it."""
+    passwords = [password.strip() for password in passwords]
+    if without_login(text) != text or has_login(text) and SCHEME.match(text):
+        return "备注中含有带账号密码的地址，请先删去，或不导入备注列。"
+    if _tells_a_password(text, passwords) or any(
+            len(password) >= _WORD and re.search(rf"(?<![0-9A-Za-z]){re.escape(password)}(?![0-9A-Za-z])", text) for password in passwords):
+        return "备注中含有密码，请先删去，或不导入备注列。"
+    return ""
 
 
 def is_secret(header: str) -> bool:
@@ -145,6 +157,11 @@ def read_device(number: int, cells: dict[str, str]) -> Device:
                 errors.append("名称、分组等文字中含有密码，请先删去。")
             else:
                 row[theirs] = text
+    if notes := values.get("notes", ""):
+        if wrong := _wrong_in_notes(notes, passwords.values()):
+            errors.append(wrong)
+        else:
+            row["notes"] = notes
     if values.get("device_type"):
         row["device_type"] = _device_type(values["device_type"])
     device = Device(row, username=values.get("username", ""), passwords=passwords)
@@ -219,25 +236,12 @@ class Imports:
     def upload(self, raw: bytes, filename: str) -> Row:
         self.clear()  # the one before is of no use any more, whatever becomes of this one
         source = table_reader.open_table(raw, filename)
-        sheet, table = self._first_table(source)
+        sheet, table = source.first()
         staged = _Staged(uuid.uuid4().hex, filename, source, sheet, table, _checked_suggestion(table), self._clock() + KEEP_SECONDS)
         staged.read()
         with self._lock:
             self._staged = staged
             return _shown(staged)
-
-    @staticmethod
-    def _first_table(source: Any) -> tuple[str, Table]:
-        for sheet in source.sheets:
-            try:
-                table = source.read(sheet)
-            except HostApiError as error:
-                if error.code != "NO_ROWS":
-                    raise
-                continue
-            if table.rows:
-                return sheet, table
-        raise table_reader.no_rows()
 
     def update(self, import_id: str, sheet: Any, mapping: Any) -> Row:
         with self._lock:

@@ -28,7 +28,7 @@ def add_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(HostError)
     async def host_error(_request: Request, error: HostError) -> JSONResponse:
-        return JSONResponse(error_body(error.code, error.message), status_code=503 if error.code == "HOST_NOT_RUNNING" else 502)
+        return JSONResponse(error_body(error.code, error.message), status_code=error.http_status)
 
 
 def ledger_of(runtime: Any) -> LedgerService:

@@ -43,7 +43,7 @@ def _clean(raw: Any, number: int) -> Row:
                 "slots": [slot for slot in ("A", "B") if isinstance(slots, list) and slot in slots]}
     row["errors"] += [str(code)[:100] for code in raw.get("errors") or [] if isinstance(code, str)][:10]
     try:
-        row["fields"] = clean_asset({name: raw[name] for name in ("name", "group_name", "device_type", "mgmt_ip", *LEDGER_FIELDS) if raw.get(name)})
+        row["fields"] = clean_asset({name: raw[name] for name in ("name", "group_name", "device_type", "mgmt_ip", *LEDGER_FIELDS, "notes") if raw.get(name)})
         row["endpoints"] = clean_endpoints(raw.get("endpoints") or [])
     except InputError as error:
         row["errors"].append(str(error))
@@ -117,7 +117,7 @@ class LedgerImports:
         try:
             return self.ledger.host.call(action, body)
         except HostError as error:
-            status = {"HOST_NOT_RUNNING": 503, "IMPORT_NOT_FOUND": 404}.get(error.code, 502)
+            status = 404 if error.code == "IMPORT_NOT_FOUND" else error.http_status
             raise LedgerError(status, error.code, "导入文件已过期，请重新选择文件。" if status == 404 else error.message) from None
 
     def _rows(self, import_id: str) -> tuple[str, list[Row]]:
@@ -179,17 +179,20 @@ class LedgerImports:
             if (earlier := self._earlier(key, request)) is not None:
                 return earlier
             plan = {"key": key, "request": request, **plan}
+            try:
+                # Before anything is in the log: whoever restores this backup must not get the import back at the next start.
+                ledger_backup.create_backup(ledger.db, ledger_backup.IMPORT, ledger.logger)
+            except ledger_backup.BackupError as error:
+                raise LedgerError(507, "LEDGER_BACKUP_FAILED", f"{error}没有导入任何内容。") from None
             op_id = ledger.begin("import", plan)
         try:
-            ledger_backup.create_backup(ledger.db, ledger_backup.IMPORT, ledger.logger)
             if plan["host"]:
                 self._host("stage", {"op_id": op_id, "import_id": import_id, "items": plan["host"]})
                 ledger._reached("stage_sent")
                 ledger.set_state(op_id, "staged")
-        except BaseException as error:
-            self._give_up(op_id, plan)
-            if isinstance(error, ledger_backup.BackupError):
-                raise LedgerError(507, "LEDGER_BACKUP_FAILED", f"{error}没有导入任何内容。") from None
+        except BaseException:
+            ledger.undo(op_id, plan)
+            self._settle_quietly()
             raise
         writing = False
         try:
@@ -221,10 +224,6 @@ class LedgerImports:
         from app.core.ledger_service import LedgerError
 
         return LedgerError(409, "PRECHECK_STALE", "预检之后台账或文件有变化，请重新预检后再提交。没有导入任何内容。")
-
-    def _give_up(self, op_id: str, plan: Row) -> None:
-        self.ledger.undo(op_id, plan)
-        self._settle_quietly()
 
     def _settle_quietly(self) -> None:
         try:
