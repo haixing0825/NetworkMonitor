@@ -112,6 +112,8 @@ class MonitorRuntime:
             changed=lambda action, rule, title: self.broadcast({"type": "platform_event", "action": action, "rule_key": rule, "title": title}))
         monitor.refuse_large = self.storage.refuse_large
         self.snmp_inspections: Any = None  # a SnmpInspectionService; see ``assembly``
+        self.ledger: Any = None  # a LedgerService, which also sets the next one
+        self.on_targets_saved: Callable[[list[dict[str, Any]], list[dict[str, Any]]], None] | None = None
         self._thread: threading.Thread | None = None
         self._tray_dirty = True
         self._last_tray_refresh = float("-inf")
@@ -428,6 +430,8 @@ class MonitorRuntime:
                 self._follow_names(new_names(before, new_targets))
             active_alerts = dict(self._active_alerts)
             self._tray_dirty = True
+        if targets is not None and self.on_targets_saved is not None:
+            self.on_targets_saved(before, new_targets)
         if settings is not None and self.on_settings_saved is not None:
             try:
                 self.on_settings_saved(dict(new_settings))

@@ -31,12 +31,13 @@ LOGIN_MAX_FAILURES = 5
 LOGIN_FAILURE_WINDOW_SECONDS = 300
 LOGIN_LOCKOUT_SECONDS = 300
 
-def spa_content_security_policy(script_nonce: str) -> str:
+def spa_content_security_policy(script_nonce: str, session_host_url: str | None = None) -> str:
     """CSP for the built single-page app.
 
     Vite emits ``/assets/*.js`` chunks (some loaded by dynamic import) and a
     stylesheet, so scripts and styles may also come from this origin.  Nothing
-    may load from any other origin: the app is fully offline.
+    may load from any other origin: the app is fully offline. ``session_host_url``:
+    the session host on this computer, for the local page only (V4.4).
     """
     return (
         "default-src 'none'; "
@@ -44,7 +45,7 @@ def spa_content_security_policy(script_nonce: str) -> str:
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "font-src 'self' data:; "
-        "connect-src 'self'; "
+        f"connect-src 'self'{f' {session_host_url}' if session_host_url else ''}; "
         "form-action 'self'; "
         "frame-ancestors 'self'; "
         "base-uri 'none'"

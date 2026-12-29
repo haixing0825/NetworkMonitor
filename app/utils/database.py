@@ -1668,6 +1668,19 @@ class MonitorDatabase:
         interval_seconds = max(1, int(target.get("interval", 60)))
         return now - result_time > timedelta(seconds=max(120, interval_seconds * 2))
 
+    def latest_results(self, targets: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """The last result of each target by key, without the statistics of ``get_dashboard_snapshot``."""
+        found = {}
+        with closing(self._connect()) as connection:
+            for target in targets:
+                row = connection.execute(
+                    """SELECT status, latency, check_time FROM check_history
+                    WHERE target_name = ? AND target_addr = ? AND check_type = ? ORDER BY id DESC LIMIT 1""",
+                    (str(target.get("name", "")), str(target.get("address", "")), str(target.get("check_type", "")))).fetchone()
+                if row is not None:
+                    found[self.target_key(target)] = {"status": row[0], "latency": row[1], "check_time": row[2]}
+        return found
+
     # Keep the former private spelling available to any third-party local
     # automation while the GUI uses the explicit public helper above.
     _is_stale_result = is_result_stale

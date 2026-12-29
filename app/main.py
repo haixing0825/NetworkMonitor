@@ -55,10 +55,24 @@ def _upgrade_in_progress() -> bool:
         return False
 
 
+def _run_session_host(args: list[str]) -> int:
+    """The process that holds the vault and the login sessions; it never loads the monitoring core."""
+    try:
+        from app.session_host.server import run_session_host
+    except ImportError as error:
+        if not (error.name or "").startswith("app.session_host"):
+            raise
+        print("此安装不包含登录会话组件（app.session_host），监控功能不受影响。", file=sys.stderr)
+        return 1
+    return run_session_host(args)
+
+
 def run(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--ui-window" in args:
         return run_ui_window_subprocess(args)
+    if "--session-host" in args:
+        return _run_session_host(args)
     if "--window-gate" in args:
         from app.window_gate import run_window_gate
 

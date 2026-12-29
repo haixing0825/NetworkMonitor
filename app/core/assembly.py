@@ -9,6 +9,7 @@ from typing import Any
 from app.core.alert import AlertEngine
 from app.core.config_backup import backup_targets_batch, summarize_backup_results
 from app.core.identity_sync import identify_at_start
+from app.core.ledger_service import LedgerService
 from app.core.maintenance_keeper import MaintenanceKeeper
 from app.core.monitor import MonitorEngine
 from app.core.runtime import MonitorRuntime
@@ -50,6 +51,9 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
 
     targets, settings = config.absorb_old_mutes(config.load_targets(), settings)
     targets, settings = identify_at_start(config, database, targets, settings, logger)
+    # Its own file and its own faults: whatever happens here, the monitoring starts.
+    ledger = LedgerService(config.root, logger)
+    ledger.start(targets, database.list_assets)
     event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     notifier = MultiChannelNotifier(settings, logger, log=database)
     maintenance = MaintenanceKeeper(database, logger)
@@ -86,4 +90,5 @@ def build_monitor_core(config: ConfigManager | None = None) -> MonitorCore:
         event_queue=event_queue, logger=logger, targets=targets, settings=settings, maintenance=maintenance,
     )
     runtime.snmp_inspections = SnmpInspectionService(runtime, config_dir=config.config_dir)
+    ledger.attach(runtime)
     return MonitorCore(config, settings, targets, logger, database, event_queue, notifier, monitor, runtime)

@@ -23,8 +23,10 @@ from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from app.core.assets import collect_warranty_warnings
+from app.core.ledger_service import LedgerService
 from app.core.topology import build_topology_graph
 from app.utils.redaction import redact_shown
+from app.utils.lock_order import TARGETS_EDIT, OrderedLock
 from app.version import APP_VERSION
 from app.web.local_auth import LocalAuthManager
 from app.web.readonly_app import (
@@ -33,6 +35,7 @@ from app.web.readonly_app import (
     inject_mode_script,
     serve_static_asset,
 )
+from app.web.routers.ledger import add_error_handlers, build_ledger_router
 from app.web.routers.maintenance import build_maintenance_router
 from app.web.routers.settings_system import build_settings_system_router
 from app.web.routers.targets import build_targets_router
@@ -167,7 +170,11 @@ def create_local_app(
     diag = diag if diag is not None else LiveDiagManager()
     app.state.diag = diag
     # One lock for every route that rewrites the target list.
-    targets_edit_lock = threading.Lock()
+    ledger = getattr(runtime, "ledger", None)
+    ledger = ledger if isinstance(ledger, LedgerService) else None
+    targets_edit_lock = ledger.targets_edit_lock if ledger is not None else OrderedLock(TARGETS_EDIT)
+    add_error_handlers(app)
+    app.state.session_host_url = None  # what the page that was last loaded may reach
     app.state.runtime = runtime
     app.state.auth = auth
     app.state.window_events = hub
@@ -294,6 +301,7 @@ def create_local_app(
         build_tools_data_router(runtime, diag, targets_edit_lock),
         build_platform_health_router(runtime),
         build_snmp_inspections_router(runtime, targets_edit_lock),
+        build_ledger_router(runtime, app),
     ):
         app.include_router(extra_router, prefix="/api/local", dependencies=[Depends(auth.verify_request)])
 
@@ -307,7 +315,9 @@ def create_local_app(
         nonce = secrets.token_urlsafe(16)
         page = inject_mode_script(add_nonce_to_scripts(index_path.read_text(encoding="utf-8"), nonce), "local", nonce)
         page = inject_startup_view(page, str(runtime.get_state_snapshot()["settings"].get("startup_view", "")), nonce)
-        return HTMLResponse(page, headers={"Content-Security-Policy": spa_content_security_policy(nonce)})
+        host = ledger.host.discover() if ledger is not None else None
+        app.state.session_host_url = host.url if host is not None else None
+        return HTMLResponse(page, headers={"Content-Security-Policy": spa_content_security_policy(nonce, app.state.session_host_url)})
 
     @app.get("/assets/{relative:path}", dependencies=[Depends(auth.require_loopback)])
     def assets(relative: str) -> Response:
