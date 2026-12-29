@@ -93,6 +93,15 @@ class ReaderTests(unittest.TestCase):
             with self.subTest(evil=evil[:24]):
                 self.refused("XML_NOT_ALLOWED", repacked(xlsx(), lambda name, data, evil=evil: evil if name == "xl/workbook.xml" else data))
 
+    def test_nothing_is_missed_behind_a_long_comment(self) -> None:
+        """The parser puts off what it could not finish in one piece."""
+        for size in (300_000, 600_000, 1_100_000):
+            comment = "<!--" + "x" * size + "-->"
+            for text in (comment + '<!DOCTYPE workbook [<!ENTITY a "b">]><workbook/>', comment + "<workbook/>"):
+                with self.subTest(size=size, text=text[-20:]):
+                    evil = ("\ufeff" + " " * 40 + text).encode("utf-16-le")
+                    self.refused("XML_NOT_ALLOWED", repacked(xlsx(), lambda name, data, evil=evil: evil if name == "xl/workbook.xml" else data))
+
     def test_pictures_are_no_xml(self) -> None:
         raw = io.BytesIO(xlsx())
         with zipfile.ZipFile(raw, "a") as archive:

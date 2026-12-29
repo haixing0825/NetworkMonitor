@@ -158,16 +158,17 @@ class _Beginning:
         self.is_xml = self._over = True
 
     def read(self, chunk: bytes) -> None:
+        """An empty one at the end: the parser may have put off what came in several pieces."""
         if not self._over:
             try:
-                self._parser.Parse(chunk)
+                self._parser.Parse(chunk, not chunk)
             except expat.ExpatError:  # a picture, or XML that nobody can read
                 self._over = True
 
 
 def _check_part(archive: zipfile.ZipFile, part: zipfile.ZipInfo) -> bool:
     """Every part, whatever its name: the archive itself says which one is a sheet."""
-    formulas, end, beginning = False, b"", _Beginning()
+    formulas, end, beginning, zeros = False, b"", _Beginning(), False
     with archive.open(part) as source:
         while chunk := source.read(1024 * 1024):
             if not end:
@@ -175,13 +176,15 @@ def _check_part(archive: zipfile.ZipFile, part: zipfile.ZipInfo) -> bool:
                 if b"<" in start and b"\0" in start or encoding and encoding[1].strip().lower() not in _PLAIN_ENCODINGS:
                     raise _xml_not_allowed()  # an encoding in which the search below would find nothing
             beginning.read(chunk)
-            if beginning.is_xml and b"\0" in chunk:  # UTF-16
-                raise _xml_not_allowed()
+            zeros = zeros or b"\0" in chunk
             text = (end + chunk).lower()
             if b"<!doctype" in text or b"<!entity" in text:
                 raise _xml_not_allowed()
             formulas = formulas or bool(_FORMULA.search(text))
             end = chunk[-16:]
+    beginning.read(b"")
+    if beginning.is_xml and zeros:  # UTF-16
+        raise _xml_not_allowed()
     return formulas
 
 
