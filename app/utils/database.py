@@ -1086,6 +1086,24 @@ class MonitorDatabase:
             return _snmp_select(connection, "snmp_inspection_runs", f"{where} ORDER BY started_at DESC, run_id LIMIT ? OFFSET ?",
                                 (*(filters[name] for name in used), limit, offset))
 
+    def list_unsettled_snmp_runs(self) -> dict[str, str]:
+        """The ``delivery_status`` by ``run_id`` of all finished runs that have deliveries and do not say that
+        these are done with. Without a limit: a run that is left out would keep a wrong state."""
+        with closing(self._connect()) as connection:
+            return dict(connection.execute("""SELECT run_id, delivery_status FROM snmp_inspection_runs r
+                WHERE collection_status <> 'running' AND delivery_status IN ('pending', 'partial', 'unknown')
+                AND EXISTS (SELECT 1 FROM snmp_inspection_deliveries d WHERE d.run_id = r.run_id)"""))
+
+    def get_latest_valid_snmp_run_id(self, plan_id: str) -> str | None:
+        """The newest finished run of a plan that has devices, however many empty ones (missed, skipped during a
+        pause) came after it. A run counts as ``planned`` exactly the items that are stored with it."""
+        with closing(self._connect()) as connection:
+            row = connection.execute("""SELECT run_id FROM snmp_inspection_runs r
+                WHERE plan_id = ? AND collection_status <> 'running'
+                AND EXISTS (SELECT 1 FROM snmp_inspection_items i WHERE i.run_id = r.run_id)
+                ORDER BY started_at DESC, run_id LIMIT 1""", (plan_id,)).fetchone()
+        return row[0] if row else None
+
     def get_snmp_run_detail(self, run_id: str) -> dict[str, Any] | None:
         """The run with its ``items``, ``reports`` and ``deliveries``."""
         with closing(self._connect()) as connection:
