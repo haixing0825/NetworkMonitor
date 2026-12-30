@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from "vue";
+import { useOverlayRegistration } from "../../composables/overlayBus";
 import type { TargetRow } from "../../types/monitor";
 
 export type SharedRowAction =
   | "detail"
   | "credentials"
   | "launch"
+  | "launch-external"
   | "edit"
   | "duplicate"
   | "replace"
@@ -27,6 +29,7 @@ const props = defineProps<{
 }>();
 
 const open = defineModel<boolean>("open", { default: false });
+useOverlayRegistration(open, "shared-row-menu");
 const emit = defineEmits<{ action: [row: TargetRow, action: SharedRowAction] }>();
 
 const menuStyle = computed(() => {
@@ -74,7 +77,8 @@ onBeforeUnmount(() => {
       data-test="shared-row-menu"
       @click.stop
     >
-      <button type="button" class="sm-item" role="menuitem" @click="pick('launch')">一键外部登录</button>
+      <button type="button" class="sm-item" role="menuitem" @click="pick('launch')">一键登录</button>
+      <button type="button" class="sm-item" role="menuitem" @click="pick('launch-external')">外部打开</button>
       <button type="button" class="sm-item" role="menuitem" @click="pick('credentials')">管理双密码凭据</button>
       <div class="sm-sep" role="separator" />
       <button type="button" class="sm-item" role="menuitem" @click="pick('detail')">查看监控详情</button>

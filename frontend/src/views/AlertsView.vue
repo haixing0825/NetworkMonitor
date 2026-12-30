@@ -76,7 +76,7 @@ function openTargetCredentials(row: TargetRow): void {
   void router?.push({ path: "/targets", query: { credential: row.asset_id || row.key } });
 }
 
-async function launchTarget(row: TargetRow): Promise<void> {
+async function launchTarget(row: TargetRow, mode?: "auto" | "external"): Promise<void> {
   const s = uiStatus(row);
   await launchExternalClient({
     asset_id: row.asset_id || undefined,
@@ -85,10 +85,11 @@ async function launchTarget(row: TargetRow): Promise<void> {
     address: row.address,
     offline: s === "down" || s === "unknown" || s === "suppressed",
     deviceName: targetDisplayName(row),
+    ...(mode ? { mode } : {}),
   });
 }
 
-async function launchIncident(i: Incident): Promise<void> {
+async function launchIncident(i: Incident, mode?: "auto" | "external"): Promise<void> {
   const matched = store.targets.find((t) => t.key === i.target_key);
   const offline = matched ? ["down", "unknown", "suppressed"].includes(uiStatus(matched)) : !i.recovered_at;
   await launchExternalClient({
@@ -99,6 +100,7 @@ async function launchIncident(i: Incident): Promise<void> {
     address: i.address || matched?.address,
     offline,
     deviceName: i.name,
+    ...(mode ? { mode } : {}),
   });
 }
 </script>
@@ -149,8 +151,9 @@ async function launchIncident(i: Incident): Promise<void> {
               <td v-if="!readonly" class="action-cell" @click.stop>
                 <NmButton size="sm" variant="quiet" data-test="alert-launch-btn" @click="launchTarget(row)">
                   <ExternalLink :size="13" aria-hidden="true" />
-                  <span>外部登录</span>
+                  <span>登录</span>
                 </NmButton>
+                <NmButton size="sm" variant="quiet" title="使用外部客户端打开" data-test="alert-external-btn" @click="launchTarget(row, 'external')">外部</NmButton>
                 <NmButton size="sm" variant="quiet" @click="openTargetCredentials(row)">凭据</NmButton>
               </td>
             </tr>
@@ -191,8 +194,9 @@ async function launchIncident(i: Incident): Promise<void> {
               <td v-if="!readonly" class="action-cell">
                 <NmButton size="sm" variant="quiet" data-test="incident-launch-btn" @click="launchIncident(item)">
                   <ExternalLink :size="13" aria-hidden="true" />
-                  <span>外部登录</span>
+                  <span>登录</span>
                 </NmButton>
+                <NmButton size="sm" variant="quiet" title="使用外部客户端打开" @click="launchIncident(item, 'external')">外部</NmButton>
               </td>
             </tr>
           </tbody>

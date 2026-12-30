@@ -4,6 +4,7 @@ import { routerKey } from "vue-router";
 import { ExternalLink, KeyRound, Search } from "lucide-vue-next";
 import { isReadonlyMode } from "../../api/client";
 import { useLedgerAssets } from "../../composables/ledger";
+import { useOverlayRegistration } from "../../composables/overlayBus";
 import { useMonitorStore } from "../../stores/monitor";
 import { buildAssetSearchIndex, filterIndexedAssets, loginActionLabel, mergeTargetsAndLedger } from "../../utils/assetIndex";
 import { launchExternalClient } from "../../utils/launcher";
@@ -11,6 +12,7 @@ import { targetDisplayName, uiStatus } from "../../utils/status";
 import DeviceTypeIcon from "../targets/DeviceTypeIcon.vue";
 
 const open = defineModel<boolean>("open", { default: false });
+useOverlayRegistration(open, "quick-search");
 const readonly = isReadonlyMode();
 const store = useMonitorStore();
 const ledger = useLedgerAssets();
@@ -48,7 +50,7 @@ function close(): void {
   open.value = false;
 }
 
-async function launchSelected(idx = activeIdx.value): Promise<void> {
+async function launchSelected(idx = activeIdx.value, mode?: "auto" | "external"): Promise<void> {
   const asset = results.value[idx];
   if (!asset) return;
   close();
@@ -60,8 +62,10 @@ async function launchSelected(idx = activeIdx.value): Promise<void> {
     target_key: asset.rowKey.startsWith("ledger|") ? undefined : asset.target.key,
     address: asset.managementAddress || asset.target.address,
     protocol: asset.protocol,
+    deviceType: asset.deviceType,
     offline: st === "down" || st === "unknown" || st === "suppressed",
     deviceName: targetDisplayName(asset.target),
+    ...(mode ? { mode } : {}),
   });
 }
 
@@ -165,12 +169,21 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="qs-act-btn"
-                title="一键外部登录（Enter）"
+                title="一键登录（Enter）"
                 data-test="qs-launch-btn"
                 @click="launchSelected(idx)"
               >
                 <ExternalLink :size="13" aria-hidden="true" />
                 <span>{{ loginActionLabel(asset.protocol) }}</span>
+              </button>
+              <button
+                type="button"
+                class="qs-act-btn quiet"
+                title="使用系统外部客户端打开"
+                data-test="qs-external-btn"
+                @click="launchSelected(idx, 'external')"
+              >
+                <span>外部</span>
               </button>
               <button
                 type="button"

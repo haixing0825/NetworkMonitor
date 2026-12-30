@@ -23,7 +23,10 @@ export interface CapabilitiesFeatures {
 }
 
 export interface CapabilitiesLimits {
+  session_tabs_soft?: number;
   session_tabs_max: number;
+  min_free_memory_mb?: number;
+  round_group_batch_limit?: number;
   clipboard_clear_seconds: number;
   vault_idle_lock_seconds: number;
   import_max_bytes: number;
@@ -149,16 +152,180 @@ export interface LedgerAssetsResponse {
   total: number;
 }
 
+export type LauncherOpenMode = "auto" | "embedded" | "external";
+
 export interface LauncherOpenRequest {
   endpoint_id: string;
   asset_id?: string;
+  mode?: LauncherOpenMode;
 }
 
 export interface LauncherOpenResponse {
-  mode: string;
+  mode: "embedded_tab" | "embedded_ssh" | "external_browser" | "external_ssh" | "external_rdp" | string;
+  endpoint?: AssetEndpoint | null;
+  asset_id?: string | null;
+  asset_name?: string | null;
+  adapter?: LoginAdapterConfig | Record<string, unknown> | null;
   session_id?: string | null;
   degraded_reason?: string | null;
   message?: string | null;
+}
+
+/** V4.4 Phase 2 — Daily inspection round groups & declarative login adapters. */
+export interface RoundGroup {
+  group_id: string;
+  name: string;
+  asset_ids: string[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface LoginAdapterConfig {
+  username_selector?: string;
+  password_selector?: string;
+  submit_selector?: string;
+  captcha_selector?: string;
+  success_indicator?: string;
+  auth_error_patterns?: string[];
+  [key: string]: unknown;
+}
+
+export interface LoginAdapterTemplate {
+  adapter_id: string;
+  vendor: string;
+  model_pattern: string;
+  builtin?: boolean;
+  config: LoginAdapterConfig;
+  updated_at?: string;
+}
+
+/** V4.4 Phase 2 — Native multi-WebView2 browser host contracts. */
+export type SessionBannerState =
+  | "IDLE"
+  | "LOADING"
+  | "TLS_SELF_SIGNED_FIRST"
+  | "TLS_FINGERPRINT_CHANGED"
+  | "HTTP_PLAINTEXT_WARN"
+  | "NO_CREDENTIAL"
+  | "VAULT_LOCKED"
+  | "FILLED_WAIT_CAPTCHA"
+  | "LOGIN_FAILED_AUTH"
+  | "LOGIN_SUCCEEDED"
+  | "ADAPTER_NO_MATCH";
+
+export interface BrowserCertInfo {
+  host_port?: string;
+  subject?: string;
+  issuer?: string;
+  sha256: string;
+  expected_sha256?: string | null;
+  valid_from?: string | null;
+  valid_to?: string | null;
+  self_signed?: boolean;
+  fingerprint_changed?: boolean;
+}
+
+export interface BrowserStatusResponse {
+  available: boolean;
+  runtime_version?: string | null;
+  tabs_count: number;
+  active_tab_id?: string | null;
+  split_mode: boolean;
+  free_memory_mb?: number | null;
+  soft_limit: number;
+  hard_limit: number;
+}
+
+export interface BrowserTabCreateRequest {
+  asset_id: string;
+  endpoint_id: string;
+  url: string;
+  title: string;
+  adapter?: LoginAdapterConfig | Record<string, unknown> | null;
+  allow_http_autofill?: boolean;
+  auto_submit?: boolean;
+  slot?: "A" | "B";
+}
+
+export interface BrowserTabResponse {
+  tab_id: string;
+  profile_name?: string;
+  status?: string;
+  banner_state?: SessionBannerState | string;
+  banner_message?: string;
+  cert_info?: BrowserCertInfo | null;
+  warning?: string | null;
+  url?: string;
+  title?: string;
+  asset_id?: string;
+  endpoint_id?: string;
+}
+
+export interface BrowserLayoutBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserLayoutSplit {
+  enabled: boolean;
+  ratio: number;
+  left_tab_id?: string | null;
+  right_tab_id?: string | null;
+}
+
+export interface BrowserLayoutPayload {
+  visible: boolean;
+  bounds: BrowserLayoutBounds;
+  split?: BrowserLayoutSplit;
+  dock_width?: number;
+  overlay_depth: number;
+  dragging?: boolean;
+}
+
+export interface CertPinEntry {
+  host_port: string;
+  sha256: string;
+  subject?: string | null;
+  trusted_at?: string | null;
+}
+
+/** V4.4 Phase 2 — Embedded SSH terminal contracts (Windows & Kylin). */
+export type SshSessionStatus = "ready" | "host_key_untrusted" | "host_key_changed" | "auth_failed" | "closed" | "error";
+
+export interface SshSessionCreateRequest {
+  asset_id: string;
+  endpoint_id: string;
+  host: string;
+  port: number;
+  username?: string;
+  auth_slot?: "A" | "B" | "key";
+  cols: number;
+  rows: number;
+}
+
+export interface SshSessionResponse {
+  ssh_session_id: string;
+  status: SshSessionStatus;
+  host_key_fingerprint?: string | null;
+  expected_fingerprint?: string | null;
+  host_key_type?: string | null;
+  ws_path?: string | null;
+  ws_ticket?: string | null;
+  auth_slot_used?: "A" | "B" | "key" | string | null;
+  message?: string | null;
+}
+
+export interface SshSessionInfo {
+  ssh_session_id: string;
+  asset_id: string;
+  endpoint_id: string;
+  host: string;
+  port: number;
+  username?: string | null;
+  status: SshSessionStatus | string;
+  created_at?: string;
 }
 
 export interface SessionHostTicket {

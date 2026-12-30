@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle } from "reka-ui";
+import { useOverlayRegistration } from "../../composables/overlayBus";
 import NmButton from "./NmButton.vue";
 
 // Lightweight centred confirmation layer (spec §7.1: sheets for depth, small dialogs for confirmations).
@@ -8,6 +9,7 @@ withDefaults(
   { description: "", confirmText: "确定", danger: false, busy: false, confirmDisabled: false },
 );
 const open = defineModel<boolean>("open", { default: false });
+useOverlayRegistration(open, "nm-dialog");
 const emit = defineEmits<{ confirm: [] }>();
 </script>
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onMounted, ref, watch } from "vue";
 import { routeLocationKey, routerKey } from "vue-router";
-import { ArrowUpRight, Download, KeyRound, Lock, Plus, Search, ShieldAlert, Star, Unlock, Upload } from "lucide-vue-next";
+import { ArrowUpRight, Download, FolderKanban, KeyRound, Lock, Plus, Search, ShieldAlert, Star, Unlock, Upload } from "lucide-vue-next";
 import { api, encodeKey, isReadonlyMode } from "../api/client";
 import { localV44Api } from "../api/localV44";
 import { snmpInspectionsApi } from "../api/snmpInspections";
@@ -33,6 +33,7 @@ import SharedRowActionMenu, { type SharedRowAction } from "../components/targets
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
 import TargetEditSheet from "../components/targets/TargetEditSheet.vue";
 import CredentialPanel from "../components/vault/CredentialPanel.vue";
+import RoundGroupModal from "../components/session/RoundGroupModal.vue";
 import ReadonlyConfirmDialog from "../components/inspections/ReadonlyConfirmDialog.vue";
 import MaintenanceWindowSheet from "../components/maintenance/MaintenanceWindowSheet.vue";
 import NmButton from "../components/ui/NmButton.vue";
@@ -185,6 +186,21 @@ const frequentRows = computed(() => {
   return unifiedRows.value.filter((r) => r.frequent).slice(0, 6);
 });
 
+const syncConflictAssets = computed(() =>
+  readonly ? [] : unifiedRows.value.filter((r) => Boolean(r.syncConflict)),
+);
+
+async function ackSyncConflicts(): Promise<void> {
+  if (readonly || !syncConflictAssets.value.length) return;
+  try {
+    await localV44Api.ackLedgerConflicts({ asset_ids: syncConflictAssets.value.map((a) => a.assetId) });
+    await loadLedgerAssets(true);
+    showToast("已清除台账人工核对提醒");
+  } catch (err) {
+    toastError(err, "清除冲突提醒失败");
+  }
+}
+
 // --- Export dropdown --------------------------------------------------------
 const exportMenuOpen = ref(false);
 function exportLedger(format: "csv" | "xlsx"): void {
@@ -267,6 +283,7 @@ const detailSheet = ref<InstanceType<typeof TargetDetailSheet> | null>(null);
 const editOpen = ref(false);
 const editTarget = ref<TargetRow | null>(null);
 const excelImportOpen = ref(false);
+const roundGroupOpen = ref(false);
 const textImportOpen = ref(false);
 const deleteTarget = ref<TargetRow | null>(null);
 const deleteOpen = ref(false);
@@ -388,7 +405,7 @@ async function toggleFrequent(asset: UnifiedAssetRow): Promise<void> {
   }
 }
 
-async function quickLaunch(asset: UnifiedAssetRow): Promise<void> {
+async function quickLaunch(asset: UnifiedAssetRow, mode?: "auto" | "external"): Promise<void> {
   if (readonly) return;
   const st = uiStatus(asset.target);
   const offline = st === "down" || st === "unknown" || st === "suppressed";
@@ -399,8 +416,10 @@ async function quickLaunch(asset: UnifiedAssetRow): Promise<void> {
     target_key: asset.rowKey.startsWith("ledger|") ? undefined : asset.target.key,
     address: asset.managementAddress || asset.target.address,
     protocol: asset.protocol,
+    deviceType: asset.deviceType,
     offline,
     deviceName: targetDisplayName(asset.target),
+    ...(mode ? { mode } : {}),
   });
 }
 
@@ -433,6 +452,9 @@ async function onSharedAction(row: TargetRow, action: SharedRowAction): Promise<
   switch (action) {
     case "launch":
       if (matchedAsset) await quickLaunch(matchedAsset);
+      return;
+    case "launch-external":
+      if (matchedAsset) await quickLaunch(matchedAsset, "external");
       return;
     case "credentials":
       openCredentialsFor(matchedAsset);
@@ -581,6 +603,11 @@ onMounted(() => {
             <span>{{ vaultBadgeInfo.text }}</span>
           </button>
 
+          <NmButton data-test="round-groups-btn" @click="roundGroupOpen = true">
+            <FolderKanban :size="14" aria-hidden="true" />
+            <span>巡检组</span>
+          </NmButton>
+
           <NmButton data-test="import-wizard-btn" @click="excelImportOpen = true">
             <Download :size="14" aria-hidden="true" />
             <span>导入</span>
@@ -605,11 +632,23 @@ onMounted(() => {
         </div>
       </div>
 
+      <!-- Ledger manual conflict review banner (local mode only) -->
+      <div v-if="!readonly && syncConflictAssets.length" class="conflict-ack-banner" role="status" data-test="ledger-conflict-banner">
+        <span>检测到 <strong class="num">{{ syncConflictAssets.length }}</strong> 台设备存在台账/监控同步差异待人工核对</span>
+        <NmButton size="sm" data-test="ack-conflicts-btn" @click="ackSyncConflicts">已人工核对，清除提醒</NmButton>
+      </div>
+
       <!-- Frequent devices quick-launch cards (local mode only) -->
       <section v-if="!readonly && frequentRows.length" class="frequent-section" data-test="frequent-devices">
         <div class="freq-head">
-          <h2>常用设备</h2>
-          <span class="muted-text">点击卡片一键唤起外部客户端；在下方列表点亮星标即可收藏</span>
+          <div class="freq-head-left">
+            <h2>常用设备</h2>
+            <span class="muted-text">点击卡片一键打开设备会话；在下方列表点亮星标即可收藏</span>
+          </div>
+          <NmButton size="sm" data-test="open-round-group-btn" @click="roundGroupOpen = true">
+            <FolderKanban :size="13" aria-hidden="true" />
+            <span>打开巡检组</span>
+          </NmButton>
         </div>
         <div class="freq-grid">
           <button
@@ -959,6 +998,7 @@ onMounted(() => {
         @switch-text-import="textImportOpen = true"
       />
       <BatchImportSheet v-model:open="textImportOpen" />
+      <RoundGroupModal v-model:open="roundGroupOpen" />
       <ClaimSheet v-model:open="claimOpen" :rows="claimRows" />
       <ReplaceHardwareDialog v-model:open="replaceOpen" :target="replaceTarget" />
       <NmDialog
@@ -1009,7 +1049,13 @@ onMounted(() => {
 .exp-item:hover { background: var(--accent); color: #fff; }
 
 .frequent-section { margin-bottom: 16px; }
-.freq-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
+.conflict-ack-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 9px 14px; margin-bottom: 12px; border-radius: 10px;
+  background: var(--warn-bg); border: 1px solid rgba(178, 80, 0, 0.24); color: var(--warn); font-size: 13px;
+}
+.freq-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
+.freq-head-left { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .freq-head h2 { margin: 0; font-size: 15px; font-weight: 700; }
 .freq-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 10px; }
 .freq-card {

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { DialogClose, DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle } from "reka-ui";
+import { useOverlayRegistration } from "../../composables/overlayBus";
 
 // Right-hand overlay sheet (spec §7.4): masks the page instead of squeezing the table;
 // Esc or a click on the mask closes it. Width 520–680 px.
 withDefaults(defineProps<{ title: string; description?: string; width?: number }>(), { description: "", width: 520 });
 const open = defineModel<boolean>("open", { default: false });
+useOverlayRegistration(open, "nm-sheet");
 </script>
 
 <template>

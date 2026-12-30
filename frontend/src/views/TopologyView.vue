@@ -135,7 +135,7 @@ function selectNode(node: TopoNode, openSheet = false): void {
   }
 }
 
-async function launchSelectedNode(row: TargetRow): Promise<void> {
+async function launchSelectedNode(row: TargetRow, mode?: "auto" | "external"): Promise<void> {
   const s = uiStatus(row);
   await launchExternalClient({
     asset_id: row.asset_id || undefined,
@@ -144,6 +144,7 @@ async function launchSelectedNode(row: TargetRow): Promise<void> {
     address: row.address,
     offline: s === "down" || s === "unknown" || s === "suppressed",
     deviceName: targetDisplayName(row),
+    ...(mode ? { mode } : {}),
   });
 }
 
@@ -212,7 +213,10 @@ onBeforeUnmount(() => {
       <div class="tqb-actions">
         <NmButton size="sm" variant="primary" data-test="topo-launch-btn" @click="launchSelectedNode(selectedTarget)">
           <ExternalLink :size="13" aria-hidden="true" />
-          <span>一键外部登录</span>
+          <span>一键登录</span>
+        </NmButton>
+        <NmButton size="sm" data-test="topo-external-btn" @click="launchSelectedNode(selectedTarget, 'external')">
+          <span>外部打开</span>
         </NmButton>
         <NmButton size="sm" @click="openNodeCredentials(selectedTarget)">
           <KeyRound :size="13" aria-hidden="true" />

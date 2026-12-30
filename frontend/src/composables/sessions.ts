@@ -1,0 +1,789 @@
+import { computed, effectScope, ref, watch } from "vue";
+import { isReadonlyMode } from "../api/client";
+import { sessionHostApi } from "../api/sessionHost";
+import type { DeviceTypeKind } from "../components/targets/DeviceTypeIcon.vue";
+import type {
+  BrowserCertInfo,
+  BrowserLayoutBounds,
+  BrowserLayoutPayload,
+  BrowserTabResponse,
+  LoginAdapterConfig,
+  SessionBannerState,
+  SshSessionResponse,
+} from "../types/v44";
+import { useCapabilities } from "./capabilities";
+import { useOverlayBus } from "./overlayBus";
+import { showToast, toastError } from "./toast";
+
+export type SessionTabKind = "web" | "ssh";
+export type SessionTabStatus = "connecting" | "ready" | "suspended" | "tofu" | "auth_failed" | "error" | "closed";
+
+export interface SessionTab {
+  id: string;
+  kind: SessionTabKind;
+  assetId: string;
+  endpointId: string;
+  title: string;
+  deviceType: DeviceTypeKind;
+  url: string;
+  host: string;
+  port: number;
+  username?: string;
+  status: SessionTabStatus;
+  profileName?: string;
+  activeSlot: "A" | "B";
+  bannerState: SessionBannerState;
+  bannerMessage: string;
+  bannerCollapsed: boolean;
+  certInfo?: BrowserCertInfo | null;
+  sshSessionId?: string;
+  sshState?: SshSessionResponse | null;
+  allowHttpAutofill?: boolean;
+  adapter?: LoginAdapterConfig | Record<string, unknown> | null;
+}
+
+export interface ClosedTabSnapshot {
+  kind: SessionTabKind;
+  assetId: string;
+  endpointId: string;
+  title: string;
+  deviceType: DeviceTypeKind;
+  url: string;
+  host: string;
+  port: number;
+  username?: string;
+  allowHttpAutofill?: boolean;
+  adapter?: LoginAdapterConfig | Record<string, unknown> | null;
+}
+
+export interface OpenWebTabParams {
+  assetId: string;
+  endpointId: string;
+  url: string;
+  title: string;
+  deviceType?: DeviceTypeKind;
+  adapter?: LoginAdapterConfig | Record<string, unknown> | null;
+  allowHttpAutofill?: boolean;
+  autoSubmit?: boolean;
+  slot?: "A" | "B";
+  /** Skip switching activeTabId (e.g., background batch launch). */
+  background?: boolean;
+}
+
+export interface OpenSshTabParams {
+  assetId: string;
+  endpointId: string;
+  host: string;
+  port?: number;
+  username?: string;
+  title: string;
+  deviceType?: DeviceTypeKind;
+  authSlot?: "A" | "B" | "key";
+  background?: boolean;
+}
+
+export interface OpenTabResult {
+  ok: boolean;
+  tab?: SessionTab;
+  fallbackExternal?: boolean;
+  reason?: "unsupported" | "hard_limit" | "low_memory" | "host_error";
+  message?: string;
+}
+
+const MIN_PANE_WIDTH = 420;
+const DOCK_WIDTH = 360;
+const LOGIN_SUCCESS_AUTOHIDE_MS = 4000;
+
+const tabs = ref<SessionTab[]>([]);
+const activeTabId = ref<string | null>(null);
+const closedHistory = ref<ClosedTabSnapshot[]>([]);
+const splitEnabled = ref(false);
+const splitRatio = ref(0.5);
+const splitLeftTabId = ref<string | null>(null);
+const splitRightTabId = ref<string | null>(null);
+const deviceTreeCollapsed = ref(false);
+const credDockOpen = ref(false);
+const draggingSplit = ref(false);
+const immersiveRouteActive = ref(false);
+const closeConfirmOpen = ref(false);
+const pendingSshCloseTabId = ref<string | null>(null);
+const lastBounds = ref<BrowserLayoutBounds>({ x: 0, y: 0, width: 0, height: 0 });
+const lastReportedVisible = ref(false);
+
+let localTabSeq = 0;
+let rafHandle: number | null = null;
+const successTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let overlayWatcherScope: ReturnType<typeof effectScope> | null = null;
+
+function normalizeBannerState(raw?: string | null, url?: string): SessionBannerState {
+  const s = String(raw || "").trim().toUpperCase();
+  const known: SessionBannerState[] = [
+    "IDLE",
+    "LOADING",
+    "TLS_SELF_SIGNED_FIRST",
+    "TLS_FINGERPRINT_CHANGED",
+    "HTTP_PLAINTEXT_WARN",
+    "NO_CREDENTIAL",
+    "VAULT_LOCKED",
+    "FILLED_WAIT_CAPTCHA",
+    "LOGIN_FAILED_AUTH",
+    "LOGIN_SUCCEEDED",
+    "ADAPTER_NO_MATCH",
+  ];
+  if (known.includes(s as SessionBannerState)) return s as SessionBannerState;
+  if (url && url.toLowerCase().startsWith("http://")) return "HTTP_PLAINTEXT_WARN";
+  return "IDLE";
+}
+
+function clearSuccessTimer(tabId: string): void {
+  const t = successTimers.get(tabId);
+  if (t) {
+    clearTimeout(t);
+    successTimers.delete(tabId);
+  }
+}
+
+function scheduleSuccessAutoCollapse(tab: SessionTab): void {
+  clearSuccessTimer(tab.id);
+  if (tab.bannerState !== "LOGIN_SUCCEEDED") return;
+  const timer = setTimeout(() => {
+    successTimers.delete(tab.id);
+    const target = tabs.value.find((item) => item.id === tab.id);
+    if (target && target.bannerState === "LOGIN_SUCCEEDED") {
+      target.bannerCollapsed = true;
+    }
+  }, LOGIN_SUCCESS_AUTOHIDE_MS);
+  successTimers.set(tab.id, timer);
+}
+
+export function clampSplitRatio(ratio: number, containerWidth: number): number {
+  if (!Number.isFinite(ratio)) return 0.5;
+  if (!Number.isFinite(containerWidth) || containerWidth <= MIN_PANE_WIDTH * 2) {
+    return 0.5;
+  }
+  const minR = MIN_PANE_WIDTH / containerWidth;
+  const maxR = 1 - minR;
+  return Math.min(Math.max(ratio, minR), maxR);
+}
+
+export function resetSessionsState(): void {
+  for (const t of successTimers.values()) clearTimeout(t);
+  successTimers.clear();
+  if (rafHandle !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(rafHandle);
+  }
+  rafHandle = null;
+  tabs.value = [];
+  activeTabId.value = null;
+  closedHistory.value = [];
+  splitEnabled.value = false;
+  splitRatio.value = 0.5;
+  splitLeftTabId.value = null;
+  splitRightTabId.value = null;
+  deviceTreeCollapsed.value = false;
+  credDockOpen.value = false;
+  draggingSplit.value = false;
+  immersiveRouteActive.value = false;
+  closeConfirmOpen.value = false;
+  pendingSshCloseTabId.value = null;
+  lastBounds.value = { x: 0, y: 0, width: 0, height: 0 };
+  lastReportedVisible.value = false;
+  localTabSeq = 0;
+}
+
+export function useSessions() {
+  const caps = useCapabilities();
+  const { overlayDepth } = useOverlayBus();
+
+  const canEmbeddedWeb = computed(() => !isReadonlyMode() && caps.isSupported("embedded_tabs"));
+  const canEmbeddedSsh = computed(() => !isReadonlyMode() && caps.isSupported("ssh_embedded"));
+  const showTabShell = computed(() => !isReadonlyMode() && (canEmbeddedWeb.value || canEmbeddedSsh.value));
+  const canSplit = computed(() => canEmbeddedWeb.value);
+
+  const webTabs = computed(() => tabs.value.filter((t) => t.kind === "web"));
+  const sshTabs = computed(() => tabs.value.filter((t) => t.kind === "ssh"));
+  const activeTab = computed(() => tabs.value.find((t) => t.id === activeTabId.value) ?? null);
+  const hasActiveSessions = computed(() => tabs.value.length > 0);
+  const isSessionMode = computed(() => showTabShell.value && activeTab.value !== null && !immersiveRouteActive.value);
+  const isWebSessionVisible = computed(
+    () =>
+      canEmbeddedWeb.value &&
+      !immersiveRouteActive.value &&
+      activeTab.value?.kind === "web" &&
+      !draggingSplit.value &&
+      overlayDepth.value === 0,
+  );
+
+  function buildLayoutPayload(forceVisible?: boolean): BrowserLayoutPayload {
+    const visible =
+      forceVisible !== undefined
+        ? forceVisible
+        : !immersiveRouteActive.value &&
+          activeTab.value?.kind === "web" &&
+          overlayDepth.value === 0 &&
+          !draggingSplit.value;
+
+    const payload: BrowserLayoutPayload = {
+      visible,
+      bounds: { ...lastBounds.value },
+      dock_width: credDockOpen.value ? DOCK_WIDTH : 0,
+      overlay_depth: overlayDepth.value,
+      dragging: draggingSplit.value,
+    };
+    if (canEmbeddedWeb.value && splitEnabled.value) {
+      payload.split = {
+        enabled: true,
+        ratio: Number(splitRatio.value.toFixed(4)),
+        left_tab_id: splitLeftTabId.value,
+        right_tab_id: splitRightTabId.value,
+      };
+    } else {
+      payload.split = {
+        enabled: false,
+        ratio: Number(splitRatio.value.toFixed(4)),
+        left_tab_id: activeTab.value?.kind === "web" ? activeTab.value.id : null,
+        right_tab_id: null,
+      };
+    }
+    return payload;
+  }
+
+  async function pushLayoutNow(forceVisible?: boolean): Promise<void> {
+    if (!canEmbeddedWeb.value) return;
+    if (webTabs.value.length === 0 && !lastReportedVisible.value && forceVisible !== false) return;
+    if (webTabs.value.length === 0 && !lastReportedVisible.value && forceVisible === false) return;
+
+    const payload = buildLayoutPayload(forceVisible);
+    lastReportedVisible.value = payload.visible;
+    try {
+      await sessionHostApi.updateBrowserLayout(payload);
+    } catch {
+      // Non-fatal if session host is offline or in pure browser dev mode.
+    }
+  }
+
+  function syncBrowserLayout(opts?: { immediate?: boolean; forceVisible?: boolean }): void {
+    if (!canEmbeddedWeb.value) return;
+    if (opts?.immediate) {
+      if (rafHandle !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafHandle);
+        rafHandle = null;
+      }
+      void pushLayoutNow(opts.forceVisible);
+      return;
+    }
+    if (typeof requestAnimationFrame !== "function") {
+      void pushLayoutNow(opts?.forceVisible);
+      return;
+    }
+    if (rafHandle !== null) return;
+    rafHandle = requestAnimationFrame(() => {
+      rafHandle = null;
+      void pushLayoutNow(opts?.forceVisible);
+    });
+  }
+
+  if (!overlayWatcherScope) {
+    overlayWatcherScope = effectScope(true);
+    overlayWatcherScope.run(() => {
+      watch(overlayDepth, () => {
+        if (!canEmbeddedWeb.value) return;
+        if (webTabs.value.length > 0 || lastReportedVisible.value) {
+          syncBrowserLayout({ immediate: true });
+        }
+      });
+    });
+  }
+
+  function updateViewportBounds(bounds: BrowserLayoutBounds, immediate = false): void {
+    const next: BrowserLayoutBounds = {
+      x: Math.max(0, Math.round(bounds.x)),
+      y: Math.max(0, Math.round(bounds.y)),
+      width: Math.max(0, Math.round(bounds.width)),
+      height: Math.max(0, Math.round(bounds.height)),
+    };
+    const changed =
+      next.x !== lastBounds.value.x ||
+      next.y !== lastBounds.value.y ||
+      next.width !== lastBounds.value.width ||
+      next.height !== lastBounds.value.height;
+    lastBounds.value = next;
+    if (changed || immediate) {
+      syncBrowserLayout({ immediate });
+    }
+  }
+
+  function activateWorkbench(): void {
+    activeTabId.value = null;
+    syncBrowserLayout({ immediate: true, forceVisible: false });
+  }
+
+  function setImmersiveRoute(immersive: boolean): void {
+    immersiveRouteActive.value = immersive;
+    if (immersive) {
+      syncBrowserLayout({ immediate: true, forceVisible: false });
+    } else if (activeTab.value?.kind === "web") {
+      syncBrowserLayout({ immediate: true });
+    }
+  }
+
+  async function activateTab(tabId: string): Promise<void> {
+    const target = tabs.value.find((t) => t.id === tabId);
+    if (!target) return;
+    activeTabId.value = target.id;
+    if (target.kind === "web") {
+      if (splitEnabled.value && splitLeftTabId.value !== target.id && splitRightTabId.value !== target.id) {
+        splitLeftTabId.value = target.id;
+      }
+      try {
+        await sessionHostApi.activateBrowserTab(target.id);
+      } catch {
+        // Non-fatal
+      }
+      syncBrowserLayout({ immediate: true });
+    } else {
+      // Switching to an SSH terminal tab must hide native WebView2 immediately.
+      syncBrowserLayout({ immediate: true, forceVisible: false });
+    }
+  }
+
+  function cycleTab(delta: 1 | -1 = 1): void {
+    if (!showTabShell.value || tabs.value.length === 0) return;
+    const order: (string | null)[] = [null, ...tabs.value.map((t) => t.id)];
+    const curIdx = order.indexOf(activeTabId.value);
+    const nextIdx = (curIdx + delta + order.length) % order.length;
+    const nextId = order[nextIdx];
+    if (nextId === null) activateWorkbench();
+    else void activateTab(nextId);
+  }
+
+  function applyBrowserTabResponse(tab: SessionTab, res: BrowserTabResponse): void {
+    if (res.profile_name) tab.profileName = res.profile_name;
+    if (res.url) tab.url = res.url;
+    if (res.title) tab.title = res.title;
+    if (res.cert_info !== undefined) tab.certInfo = res.cert_info;
+    if (res.banner_state !== undefined) {
+      tab.bannerState = normalizeBannerState(res.banner_state, tab.url);
+      tab.bannerCollapsed = false;
+      scheduleSuccessAutoCollapse(tab);
+    }
+    if (res.banner_message !== undefined) {
+      tab.bannerMessage = res.banner_message;
+    }
+    if (res.status) {
+      const st = res.status.toLowerCase();
+      if (st === "ready" || st === "connected" || st === "loaded") tab.status = "ready";
+      else if (st === "suspended") tab.status = "suspended";
+      else if (st === "tofu" || tab.bannerState === "TLS_SELF_SIGNED_FIRST" || tab.bannerState === "TLS_FINGERPRINT_CHANGED") {
+        tab.status = "tofu";
+      } else if (tab.bannerState === "LOGIN_FAILED_AUTH") {
+        tab.status = "auth_failed";
+      } else if (st === "error") {
+        tab.status = "error";
+      }
+    }
+  }
+
+  function setTabBanner(tabId: string, state: SessionBannerState, message?: string, certInfo?: BrowserCertInfo | null): void {
+    const tab = tabs.value.find((t) => t.id === tabId);
+    if (!tab) return;
+    tab.bannerState = state;
+    tab.bannerCollapsed = false;
+    if (message !== undefined) tab.bannerMessage = message;
+    if (certInfo !== undefined) tab.certInfo = certInfo;
+    if (state === "TLS_SELF_SIGNED_FIRST" || state === "TLS_FINGERPRINT_CHANGED") {
+      tab.status = "tofu";
+    } else if (state === "LOGIN_FAILED_AUTH") {
+      tab.status = "auth_failed";
+    } else if (state === "LOGIN_SUCCEEDED" || state === "FILLED_WAIT_CAPTCHA" || state === "IDLE") {
+      tab.status = "ready";
+    }
+    scheduleSuccessAutoCollapse(tab);
+  }
+
+  async function openWebTab(params: OpenWebTabParams): Promise<OpenTabResult> {
+    if (!canEmbeddedWeb.value) {
+      return {
+        ok: false,
+        fallbackExternal: true,
+        reason: "unsupported",
+        message: "当前环境不支持内置浏览器多标签，建议改用外部浏览器打开",
+      };
+    }
+
+    const existing = tabs.value.find(
+      (t) => t.kind === "web" && t.endpointId === params.endpointId && t.assetId === params.assetId,
+    );
+    if (existing) {
+      if (!params.background) await activateTab(existing.id);
+      return { ok: true, tab: existing };
+    }
+
+    const softLimit = caps.limits.value.session_tabs_soft ?? 6;
+    const hardLimit = caps.limits.value.session_tabs_max ?? 8;
+    const minFreeMemMb = caps.limits.value.min_free_memory_mb ?? 1024;
+    let effectiveSoft = softLimit;
+    let effectiveHard = hardLimit;
+    let currentCount = webTabs.value.length;
+
+    try {
+      const status = await sessionHostApi.getBrowserStatus();
+      if (status) {
+        effectiveSoft = status.soft_limit || softLimit;
+        effectiveHard = status.hard_limit || hardLimit;
+        currentCount = Math.max(currentCount, status.tabs_count ?? 0);
+        if (typeof status.free_memory_mb === "number" && status.free_memory_mb < minFreeMemMb) {
+          const msg = `当前系统可用内存不足 ${minFreeMemMb} MB（剩余 ${status.free_memory_mb} MB），已阻止新建内置标签，请改用外部打开`;
+          showToast(msg, "error");
+          return { ok: false, fallbackExternal: true, reason: "low_memory", message: msg };
+        }
+      }
+    } catch {
+      // Fall back to local tab count and capability limits if status probe fails.
+    }
+
+    if (currentCount >= effectiveHard) {
+      const msg = `已达到内置会话标签硬上限（${effectiveHard} 个），请先关闭闲置标签或改用外部打开`;
+      showToast(msg, "error");
+      return { ok: false, fallbackExternal: true, reason: "hard_limit", message: msg };
+    }
+
+    if (currentCount >= effectiveSoft) {
+      showToast(`当前已开启 ${currentCount + 1} 个内置标签（超过推荐软上限 ${effectiveSoft} 个），建议及时关闭闲置会话`);
+    }
+
+    try {
+      const res = await sessionHostApi.createBrowserTab({
+        asset_id: params.assetId,
+        endpoint_id: params.endpointId,
+        url: params.url,
+        title: params.title,
+        adapter: params.adapter ?? undefined,
+        allow_http_autofill: params.allowHttpAutofill,
+        auto_submit: params.autoSubmit ?? false,
+        slot: params.slot,
+      });
+
+      const tabId = res.tab_id || `web-${++localTabSeq}`;
+      const isHttp = params.url.toLowerCase().startsWith("http://");
+      const bannerState = normalizeBannerState(res.banner_state || (isHttp ? "HTTP_PLAINTEXT_WARN" : "LOADING"), params.url);
+      let host = "";
+      let port = isHttp ? 80 : 443;
+      try {
+        const u = new URL(params.url);
+        host = u.hostname;
+        port = u.port ? Number(u.port) : isHttp ? 80 : 443;
+      } catch {
+        host = params.url;
+      }
+
+      const tab: SessionTab = {
+        id: tabId,
+        kind: "web",
+        assetId: params.assetId,
+        endpointId: params.endpointId,
+        title: res.title || params.title,
+        deviceType: params.deviceType ?? "other",
+        url: res.url || params.url,
+        host,
+        port,
+        status: bannerState === "TLS_SELF_SIGNED_FIRST" || bannerState === "TLS_FINGERPRINT_CHANGED" ? "tofu" : "ready",
+        profileName: res.profile_name || `isolated-${tabId}`,
+        activeSlot: params.slot ?? "A",
+        bannerState,
+        bannerMessage: res.banner_message || "",
+        bannerCollapsed: false,
+        certInfo: res.cert_info ?? null,
+        allowHttpAutofill: params.allowHttpAutofill,
+        adapter: params.adapter ?? null,
+      };
+      tabs.value = [...tabs.value, tab];
+      scheduleSuccessAutoCollapse(tab);
+
+      if (res.warning) showToast(res.warning);
+      if (!params.background) {
+        activeTabId.value = tab.id;
+        if (splitEnabled.value && !splitRightTabId.value && splitLeftTabId.value !== tab.id) {
+          splitRightTabId.value = tab.id;
+        }
+        syncBrowserLayout({ immediate: true });
+      }
+      return { ok: true, tab };
+    } catch (err) {
+      toastError(err, `打开「${params.title}」内置会话失败`);
+      return { ok: false, fallbackExternal: true, reason: "host_error", message: String(err) };
+    }
+  }
+
+  function openSshTab(params: OpenSshTabParams): OpenTabResult {
+    if (!canEmbeddedSsh.value) {
+      return {
+        ok: false,
+        fallbackExternal: true,
+        reason: "unsupported",
+        message: "当前环境不支持内置 SSH 终端，建议改用外部终端",
+      };
+    }
+
+    const existing = tabs.value.find(
+      (t) => t.kind === "ssh" && t.endpointId === params.endpointId && t.assetId === params.assetId,
+    );
+    if (existing) {
+      if (!params.background) void activateTab(existing.id);
+      return { ok: true, tab: existing };
+    }
+
+    const tabId = `ssh-tab-${++localTabSeq}`;
+    const port = params.port && params.port > 0 ? Math.trunc(params.port) : 22;
+    const tab: SessionTab = {
+      id: tabId,
+      kind: "ssh",
+      assetId: params.assetId,
+      endpointId: params.endpointId,
+      title: params.title,
+      deviceType: params.deviceType ?? "switch",
+      url: `ssh://${params.host}:${port}`,
+      host: params.host,
+      port,
+      username: params.username,
+      status: "connecting",
+      activeSlot: params.authSlot === "B" ? "B" : "A",
+      bannerState: "IDLE",
+      bannerMessage: "",
+      bannerCollapsed: false,
+    };
+    tabs.value = [...tabs.value, tab];
+    if (!params.background) {
+      activeTabId.value = tab.id;
+      syncBrowserLayout({ immediate: true, forceVisible: false });
+    }
+    return { ok: true, tab };
+  }
+
+  function requestCloseTab(tabId: string, force = false): boolean {
+    const tab = tabs.value.find((t) => t.id === tabId);
+    if (!tab) return false;
+    if (
+      !force &&
+      tab.kind === "ssh" &&
+      (tab.status === "ready" || tab.status === "connecting" || tab.status === "tofu")
+    ) {
+      pendingSshCloseTabId.value = tab.id;
+      return false;
+    }
+    void closeTab(tabId);
+    return true;
+  }
+
+  async function closeTab(tabId: string): Promise<void> {
+    const idx = tabs.value.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const [removed] = tabs.value.splice(idx, 1);
+    tabs.value = [...tabs.value];
+    clearSuccessTimer(removed.id);
+
+    if (pendingSshCloseTabId.value === removed.id) {
+      pendingSshCloseTabId.value = null;
+    }
+
+    // Save snapshot for Ctrl+Shift+T reopen
+    closedHistory.value = [
+      {
+        kind: removed.kind,
+        assetId: removed.assetId,
+        endpointId: removed.endpointId,
+        title: removed.title,
+        deviceType: removed.deviceType,
+        url: removed.url,
+        host: removed.host,
+        port: removed.port,
+        username: removed.username,
+        allowHttpAutofill: removed.allowHttpAutofill,
+        adapter: removed.adapter,
+      },
+      ...closedHistory.value,
+    ].slice(0, 15);
+
+    if (removed.kind === "web") {
+      sessionHostApi.closeBrowserTab(removed.id).catch(() => undefined);
+    } else if (removed.kind === "ssh" && removed.sshSessionId) {
+      sessionHostApi.deleteSshSession(removed.sshSessionId).catch(() => undefined);
+    }
+
+    if (splitLeftTabId.value === removed.id) splitLeftTabId.value = null;
+    if (splitRightTabId.value === removed.id) splitRightTabId.value = null;
+    if (splitEnabled.value && webTabs.value.length < 2) {
+      splitEnabled.value = false;
+    }
+
+    if (activeTabId.value === removed.id) {
+      const next = tabs.value[idx] ?? tabs.value[idx - 1] ?? null;
+      if (next) {
+        await activateTab(next.id);
+      } else {
+        activateWorkbench();
+      }
+    } else {
+      syncBrowserLayout({ immediate: true });
+    }
+  }
+
+  async function reopenLastClosedTab(): Promise<OpenTabResult | null> {
+    const snap = closedHistory.value.shift();
+    if (!snap) return null;
+    if (snap.kind === "web") {
+      return openWebTab({
+        assetId: snap.assetId,
+        endpointId: snap.endpointId,
+        url: snap.url,
+        title: snap.title,
+        deviceType: snap.deviceType,
+        allowHttpAutofill: snap.allowHttpAutofill,
+        adapter: snap.adapter,
+      });
+    }
+    return openSshTab({
+      assetId: snap.assetId,
+      endpointId: snap.endpointId,
+      host: snap.host,
+      port: snap.port,
+      username: snap.username,
+      title: snap.title,
+      deviceType: snap.deviceType,
+    });
+  }
+
+  function toggleSplit(enable?: boolean): void {
+    if (!canEmbeddedWeb.value) {
+      splitEnabled.value = false;
+      return;
+    }
+    const next = enable !== undefined ? enable : !splitEnabled.value;
+    splitEnabled.value = next;
+    if (next) {
+      // Spec: enabling split view automatically collapses the left device tree to maximize viewport width.
+      deviceTreeCollapsed.value = true;
+      const curWeb = activeTab.value?.kind === "web" ? activeTab.value : webTabs.value[0] ?? null;
+      splitLeftTabId.value = curWeb?.id ?? null;
+      const otherWeb = webTabs.value.find((t) => t.id !== splitLeftTabId.value) ?? null;
+      splitRightTabId.value = otherWeb?.id ?? null;
+    }
+    syncBrowserLayout({ immediate: true });
+  }
+
+  function setSplitTabs(leftId: string | null, rightId: string | null): void {
+    splitLeftTabId.value = leftId;
+    splitRightTabId.value = rightId;
+    syncBrowserLayout({ immediate: true });
+  }
+
+  function beginSplitDrag(): void {
+    if (!canEmbeddedWeb.value || !splitEnabled.value) return;
+    draggingSplit.value = true;
+    // Immediately report dragging: true so host hides both native WebViews during resize drag.
+    syncBrowserLayout({ immediate: true, forceVisible: false });
+  }
+
+  function updateSplitDrag(ratio: number, containerWidth: number): void {
+    splitRatio.value = clampSplitRatio(ratio, containerWidth);
+  }
+
+  function endSplitDrag(ratio?: number, containerWidth?: number): void {
+    if (ratio !== undefined && containerWidth !== undefined) {
+      splitRatio.value = clampSplitRatio(ratio, containerWidth);
+    }
+    draggingSplit.value = false;
+    // Commit final ratio + dragging: false in a single POST.
+    syncBrowserLayout({ immediate: true });
+  }
+
+  function toggleDeviceTree(collapsed?: boolean): void {
+    deviceTreeCollapsed.value = collapsed !== undefined ? collapsed : !deviceTreeCollapsed.value;
+    syncBrowserLayout();
+  }
+
+  function toggleCredDock(open?: boolean): void {
+    credDockOpen.value = open !== undefined ? open : !credDockOpen.value;
+    syncBrowserLayout({ immediate: true });
+  }
+
+  async function closeAllSessions(): Promise<void> {
+    const currentSsh = sshTabs.value.filter((t) => Boolean(t.sshSessionId));
+    const hadWeb = webTabs.value.length > 0;
+    for (const t of successTimers.values()) clearTimeout(t);
+    successTimers.clear();
+    tabs.value = [];
+    activeTabId.value = null;
+    splitEnabled.value = false;
+    splitLeftTabId.value = null;
+    splitRightTabId.value = null;
+    pendingSshCloseTabId.value = null;
+    closeConfirmOpen.value = false;
+
+    if (hadWeb && canEmbeddedWeb.value) {
+      lastReportedVisible.value = true;
+      await pushLayoutNow(false);
+      await sessionHostApi.clearAllBrowserSessions().catch(() => undefined);
+    }
+    await Promise.all(
+      currentSsh.map((t) => sessionHostApi.deleteSshSession(t.sshSessionId!).catch(() => undefined)),
+    );
+  }
+
+  function requestWindowClose(): boolean {
+    if (tabs.value.length > 0) {
+      closeConfirmOpen.value = true;
+      return false;
+    }
+    return true;
+  }
+
+  return {
+    tabs,
+    webTabs,
+    sshTabs,
+    activeTabId,
+    activeTab,
+    closedHistory,
+    splitEnabled,
+    splitRatio,
+    splitLeftTabId,
+    splitRightTabId,
+    deviceTreeCollapsed,
+    credDockOpen,
+    draggingSplit,
+    immersiveRouteActive,
+    closeConfirmOpen,
+    pendingSshCloseTabId,
+    lastBounds,
+    canEmbeddedWeb,
+    canEmbeddedSsh,
+    showTabShell,
+    canSplit,
+    hasActiveSessions,
+    isSessionMode,
+    isWebSessionVisible,
+    activateWorkbench,
+    setImmersiveRoute,
+    activateTab,
+    cycleTab,
+    openWebTab,
+    openSshTab,
+    requestCloseTab,
+    closeTab,
+    reopenLastClosedTab,
+    applyBrowserTabResponse,
+    setTabBanner,
+    toggleSplit,
+    setSplitTabs,
+    beginSplitDrag,
+    updateSplitDrag,
+    endSplitDrag,
+    toggleDeviceTree,
+    toggleCredDock,
+    updateViewportBounds,
+    syncBrowserLayout,
+    closeAllSessions,
+    requestWindowClose,
+  };
+}
