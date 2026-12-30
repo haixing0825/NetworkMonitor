@@ -1,9 +1,19 @@
 <script setup lang="ts">
+import { useSessions } from "../../composables/sessions";
 import { toastState } from "../../composables/toast";
+
+const sessions = useSessions();
 </script>
 
 <template>
-  <div class="nm-toast" :class="{ show: toastState.visible, error: toastState.tone === 'error' }" role="status" aria-live="polite">
+  <!-- When a native WebView2 session is visible, toasts render inline inside the 28px bottom status bar instead -->
+  <div
+    v-if="!sessions.isWebSessionVisible.value"
+    class="nm-toast"
+    :class="{ show: toastState.visible, error: toastState.tone === 'error' }"
+    role="status"
+    aria-live="polite"
+  >
     {{ toastState.message }}
   </div>
 </template>

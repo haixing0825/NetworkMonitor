@@ -97,10 +97,13 @@ table.nm-table { width: 100%; border-collapse: collapse; font-size: 14px; table-
   .sidebar { width: 186px; padding: 12px 10px 12px; }
   .topbar { padding: 0 16px; gap: 10px; }
   .page-body { padding: 16px 16px 24px; }
+  .session-tabbar { padding: 4px 6px 0; }
 }
 @media (max-width: 960px) {
   .sidebar { width: 168px; }
   .kpi-strip { grid-template-columns: 1fr; }
+  .topbar { padding: 0 12px; gap: 8px; }
+  .page-body { padding: 14px 12px 20px; }
 }
 .state-banner.expired { display: flex; background: #FFF8E6; color: #8A4B00; border-bottom-color: rgba(178, 80, 0, 0.2); }
 .live-ping-box { font-family: var(--font-num); white-space: pre-wrap; max-height: 260px; overflow-y: auto; margin: 0; }

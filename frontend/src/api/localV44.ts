@@ -12,6 +12,9 @@ import type {
   LedgerAssetWritePayload,
   LedgerDeviceType,
   LedgerEndpointPayload,
+  LoginAdapterConfig,
+  LoginAdapterTemplate,
+  RoundGroup,
   SessionHostTicket,
 } from "../types/v44";
 
@@ -136,7 +139,65 @@ export const localV44Api = {
   openLauncher(payload: LauncherOpenRequest): Promise<LauncherOpenResponse> {
     const body: LauncherOpenRequest = { endpoint_id: String(payload.endpoint_id) };
     if (payload.asset_id) body.asset_id = String(payload.asset_id);
+    if (payload.mode === "auto" || payload.mode === "embedded" || payload.mode === "external") {
+      body.mode = payload.mode;
+    }
     return api.post<LauncherOpenResponse>("/launcher/open", body);
+  },
+
+  async listRoundGroups(): Promise<RoundGroup[]> {
+    const res = await api.get<{ items?: RoundGroup[] } | RoundGroup[]>("/ledger/round-groups");
+    return Array.isArray(res) ? res : (res.items ?? []);
+  },
+
+  async createRoundGroup(body: { name: string; asset_ids: string[] }): Promise<RoundGroup> {
+    const res = await api.post<{ group?: RoundGroup } | RoundGroup>("/ledger/round-groups", {
+      name: String(body.name).trim(),
+      asset_ids: body.asset_ids.map(String),
+    });
+    return "group" in res && res.group ? res.group : (res as RoundGroup);
+  },
+
+  async updateRoundGroup(
+    groupId: string,
+    body: { name?: string; asset_ids?: string[] },
+  ): Promise<RoundGroup> {
+    const payload: Record<string, unknown> = {};
+    if (body.name !== undefined) payload.name = String(body.name).trim();
+    if (body.asset_ids !== undefined) payload.asset_ids = body.asset_ids.map(String);
+    const res = await api.patch<{ group?: RoundGroup } | RoundGroup>(
+      `/ledger/round-groups/${encodeKey(groupId)}`,
+      payload,
+    );
+    return "group" in res && res.group ? res.group : (res as RoundGroup);
+  },
+
+  deleteRoundGroup(groupId: string): Promise<{ deleted?: boolean }> {
+    return api.delete<{ deleted?: boolean }>(`/ledger/round-groups/${encodeKey(groupId)}`);
+  },
+
+  async listLoginAdapters(): Promise<LoginAdapterTemplate[]> {
+    const res = await api.get<{ items?: LoginAdapterTemplate[] } | LoginAdapterTemplate[]>("/ledger/adapters");
+    return Array.isArray(res) ? res : (res.items ?? []);
+  },
+
+  async putLoginAdapter(
+    adapterId: string,
+    body: { vendor: string; model_pattern: string; config: LoginAdapterConfig },
+  ): Promise<LoginAdapterTemplate> {
+    const res = await api.put<{ adapter?: LoginAdapterTemplate } | LoginAdapterTemplate>(
+      `/ledger/adapters/${encodeKey(adapterId)}`,
+      body,
+    );
+    return "adapter" in res && res.adapter ? res.adapter : (res as LoginAdapterTemplate);
+  },
+
+  deleteLoginAdapter(adapterId: string): Promise<{ deleted?: boolean }> {
+    return api.delete<{ deleted?: boolean }>(`/ledger/adapters/${encodeKey(adapterId)}`);
+  },
+
+  ackLedgerConflicts(body?: { asset_ids?: string[] }): Promise<{ ok?: boolean; acknowledged?: number }> {
+    return api.post<{ ok?: boolean; acknowledged?: number }>("/ledger/conflicts/ack", body ?? {});
   },
 
   precheckImport(importId: string, body?: Record<string, unknown>): Promise<ImportPrecheckResponse> {

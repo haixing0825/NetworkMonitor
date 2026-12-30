@@ -1,12 +1,20 @@
 import { ApiError, extractApiErrorInfo, isReadonlyMode } from "./client";
 import { localV44Api } from "./localV44";
 import type {
+  BrowserLayoutPayload,
+  BrowserStatusResponse,
+  BrowserTabCreateRequest,
+  BrowserTabResponse,
+  CertPinEntry,
   ClipboardCopyResponse,
   CredentialHistoryEntry,
   CredentialSetMeta,
   ExpiringCredentialItem,
   HostImportUploadResponse,
   RevealPasswordResponse,
+  SshSessionCreateRequest,
+  SshSessionInfo,
+  SshSessionResponse,
   VaultRestoreInspectResponse,
   VaultStatusResponse,
 } from "../types/v44";
@@ -402,6 +410,133 @@ export const sessionHostApi = {
     return hostRequest<{ deleted?: boolean }>(
       "DELETE",
       `/api/host/imports/${encodeURIComponent(importId)}`,
+    );
+  },
+
+  /** Returns ws:// or wss:// base URL derived from the active session host URL. */
+  async getHostWsBase(): Promise<string> {
+    const session = await ensureHostSession(false);
+    return session.hostUrl.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
+  },
+
+  // --- V4.4 Phase 2: Native multi-WebView2 browser control ------------------
+  getBrowserStatus(): Promise<BrowserStatusResponse> {
+    return hostRequest<BrowserStatusResponse>("GET", "/api/host/browser/status");
+  },
+
+  createBrowserTab(body: BrowserTabCreateRequest): Promise<BrowserTabResponse> {
+    return hostRequest<BrowserTabResponse>("POST", "/api/host/browser/tabs", { body });
+  },
+
+  async listBrowserTabs(): Promise<BrowserTabResponse[]> {
+    const res = await hostRequest<BrowserTabResponse[] | { items?: BrowserTabResponse[] }>(
+      "GET",
+      "/api/host/browser/tabs",
+    );
+    return Array.isArray(res) ? res : (res.items ?? []);
+  },
+
+  activateBrowserTab(tabId: string): Promise<BrowserTabResponse | { ok?: boolean }> {
+    return hostRequest<BrowserTabResponse | { ok?: boolean }>(
+      "POST",
+      `/api/host/browser/tabs/${encodeURIComponent(tabId)}/activate`,
+      { body: {} },
+    );
+  },
+
+  navigateBrowserTab(
+    tabId: string,
+    action: "back" | "forward" | "reload",
+  ): Promise<BrowserTabResponse | { ok?: boolean }> {
+    return hostRequest<BrowserTabResponse | { ok?: boolean }>(
+      "POST",
+      `/api/host/browser/tabs/${encodeURIComponent(tabId)}/navigate`,
+      { body: { action } },
+    );
+  },
+
+  closeBrowserTab(tabId: string): Promise<{ closed?: boolean; ok?: boolean }> {
+    return hostRequest<{ closed?: boolean; ok?: boolean }>(
+      "POST",
+      `/api/host/browser/tabs/${encodeURIComponent(tabId)}/close`,
+      { body: {} },
+    );
+  },
+
+  autofillBrowserTab(
+    tabId: string,
+    body: { slot?: "A" | "B"; auto_submit?: boolean; user_triggered: true },
+  ): Promise<BrowserTabResponse> {
+    return hostRequest<BrowserTabResponse>(
+      "POST",
+      `/api/host/browser/tabs/${encodeURIComponent(tabId)}/autofill`,
+      {
+        body: {
+          ...(body.slot ? { slot: body.slot } : {}),
+          auto_submit: Boolean(body.auto_submit),
+          user_triggered: true,
+        },
+      },
+    );
+  },
+
+  submitTofuDecision(
+    tabId: string,
+    body: { decision: "trust" | "cancel"; sha256: string },
+  ): Promise<BrowserTabResponse> {
+    return hostRequest<BrowserTabResponse>(
+      "POST",
+      `/api/host/browser/tabs/${encodeURIComponent(tabId)}/tofu-decision`,
+      { body },
+    );
+  },
+
+  updateBrowserLayout(body: BrowserLayoutPayload): Promise<{ ok?: boolean }> {
+    return hostRequest<{ ok?: boolean }>("POST", "/api/host/browser/layout", { body });
+  },
+
+  clearAllBrowserSessions(): Promise<{ cleared?: boolean; ok?: boolean }> {
+    return hostRequest<{ cleared?: boolean; ok?: boolean }>("POST", "/api/host/browser/clear-all", { body: {} });
+  },
+
+  async listCertPins(): Promise<CertPinEntry[]> {
+    const res = await hostRequest<CertPinEntry[] | { items?: CertPinEntry[] }>("GET", "/api/host/certs/pins");
+    return Array.isArray(res) ? res : (res.items ?? []);
+  },
+
+  upsertCertPin(body: { host_port: string; sha256: string; subject?: string }): Promise<CertPinEntry> {
+    return hostRequest<CertPinEntry>("POST", "/api/host/certs/pins", { body });
+  },
+
+  deleteCertPin(hostPort: string): Promise<{ deleted?: boolean }> {
+    return hostRequest<{ deleted?: boolean }>("DELETE", `/api/host/certs/pins/${encodeURIComponent(hostPort)}`);
+  },
+
+  // --- V4.4 Phase 2: Embedded SSH terminal (Windows & Kylin) ----------------
+  createSshSession(body: SshSessionCreateRequest): Promise<SshSessionResponse> {
+    return hostRequest<SshSessionResponse>("POST", "/api/host/ssh/sessions", { body });
+  },
+
+  trustSshHostKey(
+    sessionId: string,
+    body: { fingerprint: string; accept_change?: boolean },
+  ): Promise<SshSessionResponse> {
+    return hostRequest<SshSessionResponse>(
+      "POST",
+      `/api/host/ssh/sessions/${encodeURIComponent(sessionId)}/trust-host-key`,
+      { body: { fingerprint: body.fingerprint, accept_change: Boolean(body.accept_change) } },
+    );
+  },
+
+  async listSshSessions(): Promise<SshSessionInfo[]> {
+    const res = await hostRequest<SshSessionInfo[] | { items?: SshSessionInfo[] }>("GET", "/api/host/ssh/sessions");
+    return Array.isArray(res) ? res : (res.items ?? []);
+  },
+
+  deleteSshSession(sessionId: string): Promise<{ deleted?: boolean; ok?: boolean }> {
+    return hostRequest<{ deleted?: boolean; ok?: boolean }>(
+      "DELETE",
+      `/api/host/ssh/sessions/${encodeURIComponent(sessionId)}`,
     );
   },
 };

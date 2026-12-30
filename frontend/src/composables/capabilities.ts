@@ -76,13 +76,17 @@ export function useCapabilities() {
     return cap.supported ? "" : formatCapabilityReason(cap);
   }
 
-  const limits = computed(() => capabilities.value?.limits ?? {
+  const limits = computed(() => ({
+    session_tabs_soft: 6,
     session_tabs_max: 8,
+    min_free_memory_mb: 1024,
+    round_group_batch_limit: 6,
     clipboard_clear_seconds: 30,
     vault_idle_lock_seconds: 900,
     import_max_bytes: 10 * 1024 * 1024,
     import_max_rows: 5000,
-  });
+    ...(capabilities.value?.limits ?? {}),
+  }));
 
   const platform = computed(() => extractPlatformOs(capabilities.value?.platform));
   const platformInfo = computed<CapabilitiesPlatformInfo | null>(() => {
