@@ -1,10 +1,14 @@
 """Real Windows WebView2, loopback only. No vault, external host or system trust changes."""
 from __future__ import annotations
 
+import base64
+import ctypes
 import datetime as dt
+import hashlib
 import http.server
 import inspect
 import ipaddress
+import json
 import ssl
 import sys
 import tempfile
@@ -14,7 +18,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.session_host import autofill_policy as policy, browser_win as win
 from app.session_host.browser_contract import AutofillRequest, Credential, Layout, TabRequest
@@ -178,7 +182,7 @@ class WebViewTests(unittest.TestCase):
         a, b = self.open(), self.open("b")
         self.assertNotEqual(self.row(a)["profile_name"], self.row(b)["profile_name"])
         for key, label in ((a, "a"), (b, "b")):
-            self.assertTrue(self.b._call(lambda: self.b.tabs[key].profile.IsInPrivateModeEnabled))
+            self.assertTrue(self.b._call(lambda key=key: self.b.tabs[key].profile.IsInPrivateModeEnabled))
             self.js(key, f"document.cookie='id={label}'; localStorage.id='{label}'")
         read = "[document.cookie,localStorage.id]"
         self.assertEqual(self.js(a, read), ["id=a", "a"])
@@ -220,7 +224,7 @@ class WebViewTests(unittest.TestCase):
         self.s.pin = None
         for key in (a, b):
             self.b.navigate(key, "reload", None)
-            self.until(lambda: self.row(key)["banner_state"] == policy.TLS_SELF_SIGNED_FIRST)
+            self.until(lambda key=key: self.row(key)["banner_state"] == policy.TLS_SELF_SIGNED_FIRST)
             self.b.tofu_decision(key, False, None, False)
             self.assertEqual(self.row(key)["banner_state"], policy.TLS_SELF_SIGNED_FIRST)
         self.s.pin = first
@@ -235,6 +239,50 @@ class WebViewTests(unittest.TestCase):
         self.b.tofu_decision(b, True, second, True)
         self.loaded(b)
         self.assertEqual(self.s.pin, second)
+
+    def test_system_trusted_rotation_without_deferral(self):
+        origin = self.origin.replace("http:", "https:")
+        url = origin + "/"
+        place = origin.split("//")[1]
+        self.s.pin = old = "1" * 64
+        leaf = b"synthetic system-trusted leaf"
+        digest = hashlib.sha256(leaf).hexdigest()
+        event = SimpleNamespace(ParameterObjectAsJson=json.dumps({"visibleSecurityState": {
+            "securityState": "secure", "certificateSecurityState": {
+                "subjectName": "localhost", "certificate": [base64.b64encode(leaf).decode()]}}}))
+        core = Mock(Source=url)
+        core.ClearServerCertificateErrorActionsAsync.return_value = self.b.rt.sys.Threading.Tasks.Task.Delay(0)
+
+        def inject():
+            # A CDP event for a trusted leaf has no ServerCertificateErrorDetected deferral.
+            request = TabRequest("cert", "web", "test", url, origin, False, {})
+            tab = win._Tab(request, url, controller=SimpleNamespace(CoreWebView2=core), loading=False)
+            self.b.tabs[tab.id] = tab
+            handlers = {}
+            with patch.object(tab, "bind", lambda _, name, handler: handlers.update({name: handler})):
+                self.b._events(tab)
+            handlers["DevToolsProtocolEventReceived"](event)
+            return tab.id
+
+        key = self.b._call(inject)
+        self.until(lambda: self.row(key)["banner_state"] == policy.TLS_FINGERPRINT_CHANGED)
+        cert = self.row(key)["certificate"]
+        self.assertEqual((cert["state"], cert["expected_sha256"], cert["sha256"]), (policy.CERT_CHANGED, old, digest))
+        self.b.tofu_decision(key, False, None, False)
+        self.assertEqual(self.row(key)["banner_state"], policy.TLS_FINGERPRINT_CHANGED)
+        with self.assertRaisesRegex(HostApiError, "CERT_CHANGED"):
+            self.b.tofu_decision(key, True, digest, False)
+        with self.assertRaisesRegex(HostApiError, "INVALID_INPUT"):
+            self.b.tofu_decision(key, True, old, True)
+        self.assertEqual(self.s.pin, old)
+        self.assertFalse(self.s.requests)
+        core.Reload.assert_not_called()
+        row = self.b.tofu_decision(key, True, digest, True)
+        self.assertEqual((self.s.pin, self.b.pins[place]), (digest, digest))
+        self.assertEqual(row["certificate"]["state"], policy.CERT_PINNED)
+        self.assertEqual(row["banner_state"], policy.DETECTING_FORM)
+        core.ClearServerCertificateErrorActionsAsync.assert_called_once()
+        core.Reload.assert_called_once()
 
     def test_submit(self):
         key = self.open()
@@ -305,7 +353,7 @@ class WebViewTests(unittest.TestCase):
 
     def test_limits(self):
         for total, soft, hard in ((8192, 8, 12), (16384, 12, 20)):
-            self.b.memory_probe = lambda: (total, 1023)
+            self.b.memory_probe = lambda total=total: (total, 1023)
             status = self.b.status()
             self.assertEqual((status["soft_limit"], status["hard_limit"]), (soft, hard))
             with self.assertRaises(HostApiError) as err:
@@ -318,6 +366,108 @@ class WebViewTests(unittest.TestCase):
             with self.assertRaises(HostApiError) as err:
                 self.open("c")
             self.assertEqual((err.exception.status, err.exception.code), (429, "TAB_LIMIT_REACHED"))
+
+    def test_container_destroyed_and_reopened(self):
+        a, b = self.open(), self.open("b")
+
+        def destroy_parent():
+            parent = self.b.rt.forms.Form()
+            self.b.parent = parent.Handle.ToInt64()
+            hwnd = ctypes.c_void_p(self.b.hwnd.ToInt64())
+            owner = ctypes.c_void_p(self.b.parent)
+            user = ctypes.windll.user32
+            try:
+                style = user.GetWindowLongW(hwnd, -16)
+                user.SetWindowLongW(hwnd, -16, (style & 0x7fffffff) | 0x40000000)
+                user.SetParent(hwnd, owner)
+                self.assertTrue(user.IsChild(owner, hwnd))
+            finally:
+                parent.Dispose()
+            self.assertFalse(user.IsWindow(owner))
+            self.assertFalse(user.IsWindow(hwnd))
+
+        self.b._call(destroy_parent)
+        self.b.set_layout(Layout(40, 60, 420, 240))
+        self.assertEqual(self.b.parent, 0)
+        self.loaded(b)
+        self.assertTrue(self.b._call(lambda: self.b.tabs[a].controller is None))
+        self.b.activate(a)
+        self.loaded(a)
+        self.b._call(lambda: setattr(self.b, "parent", -1))
+        self.b._call(self.b._attach)
+        self.assertEqual(self.b.parent, 0)
+
+    def test_clear_disposed_form_without_services(self):
+        self.open()
+        root = self.b.root
+        self.b._call(lambda: self.b.form.Dispose())
+        with patch.object(self.b, "services", Mock()) as services:
+            self.b.clear_all()
+            self.assertEqual(services.mock_calls, [])
+        self.assertIsNone(self.b.env)
+        self.assertIsNone(self.b.root)
+        self.assertFalse(root.exists())
+        self.assertEqual(self.b.list_tabs()["items"], [])
+        self.open("after-lock")
+
+    def test_environment_failure_and_retry(self):
+        self.b.clear_all()
+        web = Mock()
+        web.CoreWebView2Environment.CreateAsync.side_effect = OSError("synthetic failure")
+        with patch.object(self.b.rt, "web", web), self.assertLogs(win._log, "WARNING"):
+            with self.assertRaises(HostApiError) as caught:
+                self.open()
+        self.assertEqual((caught.exception.status, caught.exception.code), (503, "EMBEDDED_BROWSER_UNAVAILABLE"))
+        self.assertIsNone(self.b.root)
+        self.assertEqual(self.b.list_tabs()["items"], [])
+        for error in (win.BrowserUnavailable(), win.FutureTimeoutError()):
+            with self.assertRaises(HostApiError) as caught:
+                self.b._call(Mock(side_effect=error))
+            self.assertEqual((caught.exception.status, caught.exception.code), (503, "EMBEDDED_BROWSER_UNAVAILABLE"))
+        self.open("recovered")
+
+    def test_late_environment_cannot_replace_new_epoch(self):
+        self.b.clear_all()
+
+        def start():
+            job = self.b._environment()
+            next(job)
+            return (job,)
+
+        with patch.object(self.b.rt, "web", Mock()):
+            job, = self.b._call(start)
+        self.b.clear_all()
+        self.open()
+        current = self.b.env
+        with self.assertRaisesRegex(HostApiError, "EMBEDDED_BROWSER_UNAVAILABLE"):
+            self.b._call(job.send, object())
+        self.assertIs(self.b.env, current)
+        self.assertEqual(self.b.creating, 0)
+
+    def test_locked_directory_is_retired_and_retried(self):
+        self.open()
+        old = self.b.root
+        with (old / "held").open("wb"), self.assertLogs(win._log, "WARNING"):
+            self.b.clear_all()
+            self.assertIsNone(self.b.root)
+            self.assertIn(old, self.b._stale_roots)
+        self.open("new")
+        self.assertNotEqual(self.b.root, old)
+        self.assertFalse(old.exists())
+        self.assertNotIn(old, self.b._stale_roots)
+
+    def test_startup_removes_only_orphans(self):
+        with tempfile.TemporaryDirectory() as folder:
+            orphan, busy, other = (Path(folder) / name for name in ("nm-webview-old", "nm-webview-live", "other"))
+            for path in (orphan, busy, other):
+                path.mkdir()
+            with patch.object(tempfile, "gettempdir", return_value=folder), (busy / ".owner").open("xb"):
+                self.b._call(self.b._sweep_orphans)
+                self.assertFalse(orphan.exists())
+                self.assertTrue(busy.exists())
+                self.assertTrue(other.exists())
+            self.b._call(self.b._retry_stale)
+            self.assertFalse(busy.exists())
 
     def test_clear_while_credential_waits(self):
         key = self.open()
@@ -346,6 +496,29 @@ class WebViewTests(unittest.TestCase):
                 worker.result(3)
         self.assertEqual(self.server.posts, 0)
 
+
+    def test_split_ratio_fallback_and_grace(self):
+        a, b = self.open(), self.open("b")
+
+        def widths():
+            left, right = (self.b.tabs[key].controller.Bounds for key in (b, a))
+            return left.Width, right.X, right.Width
+
+        for split, width in ((dict(enabled=True), 262), (dict(enabled=True, tab_id=None, ratio=.6), 315),
+                             (dict(enabled=True, tab_id=a, ratio=.1), 105), (dict(enabled=True, ratio=.9), 420)):
+            self.b.set_layout(Layout(40, 60, 440, 240, scale=1.25, dock_width=20, split=split))
+            self.assertTrue(self.b.status()["split_mode"])
+            self.assertEqual(self.b._call(widths), (width, width, 525 - width))
+
+        before = time.monotonic()
+        self.b._call(lambda: setattr(self.b.tabs[a], "idle", before - 2000))
+        self.b.set_layout(Layout(40, 60, 440, 240, split={"enabled": False, "tab_id": a}))
+        self.assertFalse(self.b.status()["split_mode"])
+        self.assertGreaterEqual(self.b._call(lambda: self.b.tabs[a].idle), before)
+        self.b._call(lambda: self.b._idle(self.b.tabs[a], before + 299))
+        self.assertFalse(self.b._call(lambda: self.b.tabs[a].core.IsSuspended))
+        self.b._call(lambda: self.b._idle(self.b.tabs[a], before + 1799))
+        self.assertTrue(self.b._call(lambda: self.b.tabs[a].core.IsSuspended))
 
     def test_idle_and_split(self):
         a = self.open()
@@ -383,6 +556,50 @@ class WebViewTests(unittest.TestCase):
         key = self.open()
         self.js(key, "location.assign('/download')")
         self.until(lambda: "下载" in (self.row(key)["warning"] or ""))
+        self.until(lambda: not self.b._call(lambda: self.b.tabs[key].downloading))
+        self.assertFalse(self.b._call(lambda: any(name == "StateChanged" for _, name, _ in self.b.tabs[key].handlers)))
+
+    def test_download_exemption_until_last_operation_stops(self):
+        key = self.open()
+        self.open("other")
+
+        class Event(list):
+            def __iadd__(self, handler):
+                self.append(handler)
+                return self
+
+            def __isub__(self, handler):
+                self.remove(handler)
+                return self
+
+        class Operation:
+            def __init__(self, state):
+                self.State = state
+                self.StateChanged = Event()
+
+            def finish(self, state):
+                self.State = state
+                self.StateChanged[0](self, None)
+
+        def exercise():
+            tab = self.b.tabs[key]
+            states = self.b.rt.web.CoreWebView2DownloadState
+            start = next(handler for _, name, handler in tab.handlers if name == "DownloadStarting")
+            a, b = Operation(states.InProgress), Operation(states.InProgress)
+            for op in (a, b):
+                event = SimpleNamespace(DownloadOperation=op, Cancel=False)
+                start(None, event)
+                self.assertTrue(event.Cancel)
+                self.assertTrue(tab.downloading)
+            a.finish(states.Completed)
+            self.assertTrue(tab.downloading)
+            yield from self.b._idle(tab, tab.idle + 1900)
+            self.assertIsNotNone(tab.controller)
+            b.finish(states.Interrupted)
+            self.assertFalse(tab.downloading)
+            self.assertFalse(a.StateChanged or b.StateChanged)
+
+        self.b._call(exercise)
 
     def test_parallel_tabs(self):
         with ThreadPoolExecutor(3) as pool:
@@ -412,7 +629,7 @@ class WebViewTests(unittest.TestCase):
         key = self.open()
         self.b.navigate(key, "goto", self.origin + "/second")
         for action, path in (("back", "/second"), ("forward", "/"), ("reload", "/second")):
-            self.until(lambda: not self.row(key)["loading"] and self.js(key, "location.pathname") == path)
+            self.until(lambda path=path: not self.row(key)["loading"] and self.js(key, "location.pathname") == path)
             self.b.navigate(key, action, None)
         self.loaded(key)
         self.b.navigate(key, "stop", None)

@@ -15,6 +15,7 @@ import logging
 import os
 import platform
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -22,6 +23,8 @@ import time
 import types
 import uuid
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -37,6 +40,10 @@ from .trust_store import clean_sha256, host_port_of
 
 _DLL_HANDLES = []
 _log = logging.getLogger("network_monitor.session_host")
+
+
+def _unavailable():
+    return HostApiError(503, "EMBEDDED_BROWSER_UNAVAILABLE", "内置浏览器暂时不可用，请稍后重试。")
 
 
 def _runtime():
@@ -133,6 +140,7 @@ class _Tab:
         hook = getattr(source, event)
         hook += guarded
         self.handlers.append((source, event, guarded))
+        return guarded
 
     def row(self, active):
         state = self.machine.state
@@ -153,10 +161,13 @@ class _Browser:
         self.memory_probe = memory_probe
         self.suspend_after, self.release_after = suspend_after, release_after
         self.tabs = {}
+        self._visible = set()
         self.active = None
         self.layout = Layout(0, 0, 0, 0, False, 1)
         self.parent = 0
         self.env = self.root = None
+        self._owner = None
+        self._stale_roots = set()
         self.jobs = []
         self.creating = 0
         self.clearing = False
@@ -165,17 +176,21 @@ class _Browser:
         self.next_sweep = 0
         self.ready = Future()
         self.rt = _runtime()
+        self._sweep_orphans()
         threads = self.rt.sys.Threading
         self.thread = threads.Thread(threads.ThreadStart(self._main))
         self.thread.SetApartmentState(threads.ApartmentState.STA)
         self.thread.IsBackground = True
         self.thread.Start()
         self.ready.result(10)
+        # CreateAsync is retryable. Keep the dispatcher alive on a transient
+        # failure so the next open can retry instead of installing a null browser.
         try:
             self._call(self._environment)
-        except Exception:
-            self.shutdown()
-            raise
+        except HostApiError as exc:
+            if exc.code != "EMBEDDED_BROWSER_UNAVAILABLE":
+                self.shutdown()
+                raise
         atexit.register(self.shutdown)
 
     def _main(self):
@@ -185,13 +200,11 @@ class _Browser:
                 user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))  # per-monitor V2
             forms = self.rt.forms
             self.version = self.rt.web.CoreWebView2Environment.GetAvailableBrowserVersionString(None)
-            self.form = forms.Form()
-            self.form.FormBorderStyle = getattr(forms.FormBorderStyle, "None")
-            self.form.AutoScaleMode = getattr(forms.AutoScaleMode, "None")
-            self.form.StartPosition = forms.FormStartPosition.Manual
-            self.form.ShowInTaskbar = False
-            self.form.ControlBox = False
-            self.hwnd = self.form.Handle
+            # Only the presentation form is parented to the desktop process.
+            # Its HWND can disappear at any time, including just before a vault lock.
+            self.dispatcher = forms.Control()
+            self.dispatcher.CreateControl()
+            self._new_form()
             self.timer = forms.Timer()
             self.timer.Interval = 10
             self.tick = self._tick
@@ -203,9 +216,38 @@ class _Browser:
             self.timer.Tick -= self.tick
             self.timer.Dispose()
             self.form.Dispose()
+            self.dispatcher.Dispose()
         except Exception as exc:
             if not self.ready.done():
                 self.ready.set_exception(exc)
+
+    def _new_form(self):
+        forms = self.rt.forms
+        form = forms.Form()
+        form.FormBorderStyle = getattr(forms.FormBorderStyle, "None")
+        form.AutoScaleMode = getattr(forms.AutoScaleMode, "None")
+        form.StartPosition = forms.FormStartPosition.Manual
+        form.ShowInTaskbar = False
+        form.ControlBox = False
+        self.hwnd = form.Handle
+        self.form = form
+
+    def _form_alive(self):
+        return (not self.form.IsDisposed and self.form.IsHandleCreated
+                and ctypes.windll.user32.IsWindow(ctypes.c_void_p(self.hwnd.ToInt64())))
+
+    def _ensure_form(self):
+        if self._form_alive():
+            return
+        self.parent = 0
+        for tab in self.tabs.values():
+            self._dispose(tab)
+        with suppress(Exception):
+            self.form.Dispose()
+        try:
+            self._new_form()
+        except Exception as exc:
+            raise _unavailable() from exc
 
     def _call(self, fn, *args, timeout=15):
         future = Future()
@@ -226,12 +268,15 @@ class _Browser:
             finally:
                 args = ()  # release dispatch arguments, including any short-lived script
 
-        self.form.BeginInvoke(self.rt.sys.Action(invoke))
+        try:
+            self.dispatcher.BeginInvoke(self.rt.sys.Action(invoke))
+        except Exception as exc:
+            raise _unavailable() from exc
         try:
             return future.result(timeout)
-        except TimeoutError:
+        except (FutureTimeoutError, TimeoutError, BrowserUnavailable) as exc:
             future.cancel()
-            raise
+            raise _unavailable() from exc
 
     def _step(self, gen, future, task=None):
         try:
@@ -255,7 +300,7 @@ class _Browser:
     def _tick(self, *_):
         jobs, self.jobs = self.jobs, []
         for task, gen, future in jobs:
-            if task is None or task.IsCompleted:
+            if future.cancelled() or task is None or task.IsCompleted:
                 self._step(gen, future, task)
             else:
                 self.jobs.append((task, gen, future))
@@ -265,22 +310,69 @@ class _Browser:
             for tab in list(self.tabs.values()):
                 self._step(self._idle(tab, now), Future())
 
-    def _environment(self):
-        while self.env is None and self.creating:
-            yield None
-        if self.env is None:
-            if self.clearing:
-                raise tab_not_found()
-            if self.root is not None:
-                raise BrowserUnavailable("浏览器正在初始化，请稍后再试。")
-            self.root = Path(tempfile.mkdtemp(prefix="nm-webview-"))
-            opts = self.rt.web.CoreWebView2EnvironmentOptions()
-            opts.AdditionalBrowserArguments = "--disable-background-networking --disable-sync --no-first-run"
-            self.creating += 1
+    def _sweep_orphans(self):
+        with suppress(OSError):
+            for path in Path(tempfile.gettempdir()).glob("nm-webview-*"):
+                if path.is_dir():
+                    self._stale_roots.add(path)
+        self._retry_stale()
+
+    def _retry_stale(self):
+        for path in self._stale_roots.copy():
             try:
-                self.env = yield self.rt.web.CoreWebView2Environment.CreateAsync(None, str(self.root), opts)
+                # Windows denies deletion while another host holds the marker open.
+                if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    self._stale_roots.discard(path)
+                    continue
+                (path / ".owner").unlink(missing_ok=True)
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                if path.exists():
+                    continue
+            except OSError:
+                continue
+            self._stale_roots.discard(path)
+
+    def _detach_root(self):
+        root, self.root = self.root, None
+        if self._owner:
+            self._owner.close()
+            self._owner = None
+        if root:
+            self._stale_roots.add(root)
+        return root
+
+    def _environment(self):
+        epoch = self.epoch
+        while self.env is None and self.root is not None and self.creating:
+            yield None
+        if self.clearing or epoch != self.epoch:
+            raise _unavailable()
+        if self.env is None:
+            self._retry_stale()
+            if self.root is not None:
+                raise _unavailable()
+            self.creating += 1
+            root = None
+            try:
+                root = self.root = Path(tempfile.mkdtemp(prefix="nm-webview-"))
+                self._owner = (root / ".owner").open("xb")
+                opts = self.rt.web.CoreWebView2EnvironmentOptions()
+                opts.AdditionalBrowserArguments = "--disable-background-networking --disable-sync --no-first-run"
+                env = yield self.rt.web.CoreWebView2Environment.CreateAsync(None, str(root), opts)
+                if epoch != self.epoch or self.clearing or root != self.root or env is None:
+                    raise _unavailable()
+                self.env = env
+            except HostApiError:
+                raise
+            except Exception as exc:
+                _log.warning("浏览器环境初始化失败（%s）", type(exc).__name__)
+                raise _unavailable() from exc
             finally:
                 self.creating -= 1
+                if self.env is None and self.root == root:
+                    self._detach_root()
+                    self._retry_stale()
 
     def _limits(self):
         total, free = self.memory_probe()
@@ -324,17 +416,19 @@ class _Browser:
         try:
             yield from self._environment()
             return (yield from self._activate(tab.id))
-        except Exception:
+        except (Exception, GeneratorExit):
             if self.tabs.pop(tab.id, None):
                 self._dispose(tab)
             raise
 
     def _restore(self, tab, *, navigate=True):
-        while not self.env and self.creating:
-            yield None
         while tab.restoring:
             yield None
         self._tab(tab.id)
+        self._ensure_form()
+        if self.env is None:
+            yield from self._environment()
+            self._tab(tab.id)
         if tab.controller is not None:
             if tab.core.IsSuspended and navigate:
                 tab.core.Resume()
@@ -345,10 +439,14 @@ class _Browser:
             opts = self.env.CreateCoreWebView2ControllerOptions()
             opts.ProfileName = tab.name
             opts.IsInPrivateModeEnabled = True
+            form = self.form
             ctrl = yield self.env.CreateCoreWebView2ControllerAsync(self.hwnd, opts)
             if tab.id not in self.tabs:
                 ctrl.Close()
                 raise tab_not_found()
+            if form is not self.form or not self._form_alive():
+                ctrl.Close()
+                raise _unavailable()
             tab.controller = ctrl
             ctrl.IsVisible = False
             ctrl.AllowExternalDrop = False
@@ -363,6 +461,11 @@ class _Browser:
             if navigate:
                 tab.loading = True
                 tab.core.Navigate(tab.url)
+        except HostApiError:
+            raise
+        except Exception as exc:
+            self._dispose(tab)
+            raise _unavailable() from exc
         finally:
             tab.restoring = False
             self.creating -= 1
@@ -373,9 +476,9 @@ class _Browser:
     def _activate(self, key):
         tab = self._tab(key)
         yield from self._restore(tab)
-        if self.active in self.tabs and self.active != key:
-            self.tabs[self.active].idle = time.monotonic()
         self.active = key
+        for other in self._panes()[1:]:
+            yield from self._restore(other)
         self._arrange()
         return tab.row(self.active)
 
@@ -456,10 +559,26 @@ class _Browser:
             if e.WebMessageAsJson == '"nm-edited"':
                 tab.dirty = True
 
+        downloads = set()
+
         def download(e):
             e.Cancel = True
             tab.url = core.Source
             tab.warning = "已阻止自动下载，请使用系统浏览器下载文件。"
+            operation = e.DownloadOperation
+            in_progress = self.rt.web.CoreWebView2DownloadState.InProgress
+
+            def changed(_):
+                if operation.State != in_progress:
+                    downloads.discard(operation)
+                    tab.downloading = bool(downloads)
+                    operation.StateChanged -= handler
+                    tab.handlers.remove((operation, "StateChanged", handler))
+
+            handler = tab.bind(operation, "StateChanged", changed)
+            downloads.add(operation)
+            tab.downloading = True
+            changed(None)
 
         def security(e):
             # Cached exceptions do not raise ServerCertificateErrorDetected on
@@ -473,11 +592,8 @@ class _Browser:
                 return
             digest = hashlib.sha256(base64.b64decode(chain[0], validate=True)).hexdigest()
             place = _place(tab.url)
-            expected = self.pins.get(place)
             trusted = visible.get("securityState") == "secure" and not details.get("certificateNetworkError")
-            state = policy.classify_certificate(expected, digest, system_trusted=trusted)
-            tab.cert = dict(host_port=place, sha256=digest, cn=details.get("subjectName", ""),
-                            state=state, expected_sha256=expected if state == policy.CERT_CHANGED else None)
+            self._visible_cert(tab, place, digest, details.get("subjectName", ""), trusted)
 
         receiver = core.GetDevToolsProtocolEventReceiver("Security.visibleSecurityStateChanged")
         tab.bind(receiver, "DevToolsProtocolEventReceived", security)
@@ -491,6 +607,39 @@ class _Browser:
         tab.bind(core, "ServerCertificateErrorDetected", lambda e: self._certificate(tab, e))
         tab.bind(tab.controller, "AcceleratorKeyPressed", self._accelerator)
 
+    def _visible_cert(self, tab, place, digest, cn, trusted):
+        if self.clearing or tab.id not in self.tabs or tab.deciding:
+            return
+        epoch = self.epoch
+        cert = tab.cert = dict(host_port=place, sha256=digest, cn=cn, state=policy.CERT_UNKNOWN, expected_sha256=None)
+
+        def apply(expected):
+            if tab.cert is not cert or self.epoch != epoch or tab.id not in self.tabs:
+                return
+            if expected:
+                self.pins[place] = expected
+            state = policy.classify_certificate(expected, digest, system_trusted=trusted)
+            cert["state"] = state
+            if state == policy.CERT_CHANGED:
+                cert["expected_sha256"] = expected
+                tab.machine.apply("tls_changed")
+
+        if place in self.pins:
+            apply(self.pins[place])
+            return
+
+        # After restart or vault lock the persistent pin may not be in memory.
+        # Keep the gate closed until the off-STA lookup has completed.
+        def lookup():
+            try:
+                rows = self.services.pins(place)
+                if self.thread.IsAlive:
+                    self._call(apply, rows[0]["sha256"] if rows else None)
+            except Exception:
+                _log.warning("读取浏览器证书固定记录失败")
+
+        threading.Thread(target=lookup, daemon=True).start()
+
     def _accelerator(self, e):
         user = ctypes.windll.user32
         if e.VirtualKey in (9, 75, 87, 220, *range(49, 58)) and user.GetKeyState(17) & 0x8000:
@@ -503,7 +652,8 @@ class _Browser:
     def _certificate(self, tab, e):
         e.Action = self.rt.web.CoreWebView2ServerCertificateErrorAction.Cancel
         place = _place(e.RequestUri)
-        if (tab.pending or not tab.loading or e.RequestUri.split("#")[0] != tab.url.split("#")[0]
+        if (self.clearing or tab.id not in self.tabs or tab.pending or not tab.loading
+                or e.RequestUri.split("#")[0] != tab.url.split("#")[0]
                 or not tab.url.startswith("https:") or place != _place(tab.url)):
             return  # no prompt or trust expansion for third-party resources
         cert = e.ServerCertificate
@@ -523,9 +673,7 @@ class _Browser:
             try:
                 state = self.services.certificate_state(place, digest, system_trusted=False)
                 if state == policy.CERT_CHANGED:
-                    # The current contract exposes no pin reader. Prefer its future public method.
-                    reader = getattr(self.services, "pins", None) or getattr(getattr(self.services, "_trust", None), "pins", None)
-                    rows = reader(place) if reader else []
+                    rows = self.services.pins(place)
                     expected = rows[0]["sha256"] if rows else None
             except Exception:
                 state = policy.CERT_UNKNOWN
@@ -562,44 +710,53 @@ class _Browser:
                 deferral.Complete()
 
     def tofu_decision(self, tab_id, trust, sha256, accept_change):
-        def snapshot():
+        def claim():
             tab = self._tab(tab_id)
-            if not tab.pending or tab.deciding or tab.cert["state"] not in (policy.CERT_FIRST_VISIT, policy.CERT_CHANGED):
+            state = tab.cert["state"] if tab.cert else None
+            if tab.deciding or not (state == policy.CERT_CHANGED or (tab.pending and state == policy.CERT_FIRST_VISIT)):
                 raise invalid("没有待确认的证书。")
-            return tab.cert.copy(), tab.navigation
+            if trust:
+                if clean_sha256(sha256) != tab.cert["sha256"]:
+                    raise invalid("证书指纹与当前页面不一致。")
+                if state == policy.CERT_CHANGED and not accept_change:
+                    raise HostApiError(409, "CERT_CHANGED", "请确认接受设备的新证书。")
+                tab.deciding = True
+            return tab.cert.copy(), tab.navigation, bool(tab.pending), self.epoch
 
-        cert, nav = self._call(snapshot)
+        cert, nav, pending, epoch = self._call(claim)
         place = cert["host_port"]
-        if trust:
-            if clean_sha256(sha256) != cert["sha256"]:
-                raise invalid("证书指纹与当前页面不一致。")
-            if cert["state"] == policy.CERT_CHANGED and not accept_change:
-                raise HostApiError(409, "CERT_CHANGED", "请确认接受设备的新证书。")
-            if accept_change:
-                self.revoke_cert_pin(place)
-            def claim():
-                if snapshot() != (cert, nav):
-                    raise invalid("当前证书已变化，请重新确认。")
-                self._tab(tab_id).deciding = True
-                return self.epoch
 
-            epoch = self._call(claim)
+        def current():
+            tab = self._tab(tab_id)
+            if bool(tab.pending) != pending or tab.navigation != nav or tab.cert != cert or epoch != self.epoch:
+                raise invalid("当前证书已变化，请重新确认。")
+            return tab
+
+        def replace_pin():
+            nonlocal epoch
+            current()
+            epoch += 1  # _revoke invalidates all other in-flight certificate checks
+            yield from self._revoke(place, preserve=tab_id)
+            current()
 
         def finish():
-            tab = self._tab(tab_id)
-            if not tab.pending or tab.navigation != nav or tab.cert != cert or (trust and epoch != self.epoch):
-                raise invalid("当前证书已变化，请重新确认。")
+            tab = current()
             if trust:
                 self.pins[place] = cert["sha256"]
                 tab.cert["state"] = policy.CERT_PINNED
+                tab.cert["expected_sha256"] = None
                 tab.machine.apply("tls_trusted")
                 tab.loading = True
+                if not pending:
+                    tab.core.Reload()
             self._resolve(tab, trust)
             return tab.row(self.active)
 
         if not trust:
             return self._call(finish)
         try:
+            if accept_change:
+                self._call(replace_pin)
             self.services.pin_certificate(place, cert["sha256"], cert["cn"], accept_change=accept_change)
             return self._call(finish)
         finally:
@@ -612,9 +769,10 @@ class _Browser:
     def _clear_actions(tab):
         return tab.core.ClearServerCertificateErrorActionsAsync()
 
-    def _revoke(self, place):
+    def _revoke(self, place, *, preserve=None):
         self.epoch += 1
-        self.pins.pop(place, None)
+        if preserve is None:
+            self.pins.pop(place, None)
         failed = False
         tasks = []
         for tab in list(self.tabs.values()):
@@ -623,7 +781,7 @@ class _Browser:
                 if parked or tab.restoring:
                     yield from self._restore(tab, navigate=False)
                 tasks.append((tab, parked, self._clear_actions(tab)))
-                if tab.cert and tab.cert["host_port"] == place and not tab.pending:
+                if tab.id != preserve and tab.cert and tab.cert["host_port"] == place and not tab.pending:
                     tab.cert["state"] = policy.CERT_UNKNOWN
             except Exception:
                 failed = True
@@ -719,7 +877,13 @@ class _Browser:
         panes = [self.tabs[self.active]]
         split = getattr(self.layout, "split", None)
         if split:
-            other = split.get("tab_id") if isinstance(split, dict) else split
+            other = split
+            if isinstance(split, dict):
+                if not split.get("enabled", True):
+                    return panes
+                other = split.get("tab_id")
+                if other is None:
+                    other = True
             if other is True:
                 other = next((key for key in self.tabs if key != self.active), None)
             if isinstance(other, str) and other in self.tabs and other != self.active:
@@ -727,6 +891,10 @@ class _Browser:
         return panes
 
     def _attach(self):
+        user = ctypes.windll.user32
+        self._ensure_form()
+        if self.parent and not user.IsWindow(ctypes.c_void_p(self.parent)):
+            self.parent = 0
         if self.parent or "--session-host" not in sys.argv:
             return
         from app.version import APP_EN_NAME, APP_NAME
@@ -739,8 +907,7 @@ class _Browser:
                         or candidate.MainModule.FileName != current.MainModule.FileName):
                     continue
                 parent = candidate.MainWindowHandle.ToInt64()
-                if parent:
-                    user = ctypes.windll.user32
+                if parent and user.IsWindow(ctypes.c_void_p(parent)):
                     hwnd = ctypes.c_void_p(self.hwnd.ToInt64())
                     style = user.GetWindowLongW(hwnd, -16)
                     user.SetWindowLongW(hwnd, -16, (style & 0x7fffffff) | 0x40000000)
@@ -761,11 +928,19 @@ class _Browser:
         self._arrange()
 
     def _arrange(self):
+        self._ensure_form()
         layout, panes = self.layout, self._panes()
+        visible = set(panes)
+        for tab in self._visible - visible:
+            tab.idle = time.monotonic()
+        self._visible = visible
         scale = layout.scale
         x, y = round(layout.x * scale), round(layout.y * scale)
         w = max(0, round((layout.width - getattr(layout, "dock_width", 0)) * scale))
         h = round(layout.height * scale)
+        split = getattr(layout, "split", None)
+        ratio = split.get("ratio", .5) if isinstance(split, dict) else .5
+        left_w = round(w * max(.2, min(.8, ratio))) if len(panes) == 2 else w
         show = bool(panes and w and h and layout.visible and getattr(layout, "overlay_depth", 0) <= 0)
         if show:
             self._attach()
@@ -779,9 +954,8 @@ class _Browser:
                 tab.controller.IsVisible = False
                 self._thaw(tab)
                 continue
-            index = panes.index(tab)
-            left = w * index // len(panes)
-            rect = self.rt.drawing.Rectangle(left, 0, w * (index + 1) // len(panes) - left, h)
+            left, width = (0, left_w) if tab is panes[0] else (left_w, w - left_w)
+            rect = self.rt.drawing.Rectangle(left, 0, width, h)
             if w and h:
                 tab.controller.Bounds = rect
                 tab.controller.NotifyParentWindowPositionChanged()
@@ -845,10 +1019,11 @@ class _Browser:
 
     def _idle(self, tab, now):
         def exempt():
-            return (tab not in self.tabs.values() or tab in self._panes() or not tab.controller
+            return (tab not in self.tabs.values() or tab in self._visible or tab in self._panes() or not tab.controller
+                    or now - tab.idle < self.suspend_after
                     or tab.loading or tab.restoring or tab.pending or tab.busy or tab.dirty or tab.downloading)
 
-        if exempt() or now - tab.idle < self.suspend_after:
+        if exempt():
             return
         if not tab.core.IsSuspended:
             dirty = yield tab.core.ExecuteScriptAsync("""
@@ -868,21 +1043,31 @@ class _Browser:
             self._dispose(tab)
 
     def _dispose(self, tab):
-        self._resolve(tab, False)
-        self._thaw(tab)
+        # Disconnect even if a parent process already destroyed the native window.
+        with suppress(Exception):
+            self._resolve(tab, False)
+        with suppress(Exception):
+            self._thaw(tab)
+        tab.picture = None
         for source, event, handler in tab.handlers:
-            hook = getattr(source, event)
-            hook -= handler
+            with suppress(Exception):
+                hook = getattr(source, event)
+                hook -= handler
         tab.handlers.clear()
         if tab.controller is not None:
-            tab.controller.Close()
+            with suppress(Exception):
+                tab.controller.Close()
             tab.controller = None
+        tab.downloading = False
+        tab.navigation += 1
+        tab.cert = None
         tab.machine.reloaded()
 
     def close_tab(self, tab_id):
         self._call(self._close, tab_id)
 
     def _close(self, key):
+        self._ensure_form()
         tab = self._tab(key)
         del self.tabs[key]
         self._resolve(tab, False)
@@ -932,7 +1117,10 @@ class _Browser:
         self.clearing = True
         self.epoch += 1
         self.pins.clear()
-        self.form.Hide()
+        self._visible.clear()
+        with suppress(Exception):
+            if self._form_alive():
+                self.form.Hide()
         tabs, self.tabs, self.active = list(self.tabs.values()), {}, None
         try:
             deadline = time.monotonic() + 4.7
@@ -947,18 +1135,26 @@ class _Browser:
                         tasks.append(tab.profile.ClearBrowsingDataAsync())
                 except Exception:
                     _log.warning("浏览器清理接口不可用，将销毁整个临时目录")
-            while (self.creating or any(not task.IsCompleted for task in tasks)) and time.monotonic() < deadline - 2:
-                yield None
-            for tab in tabs:
-                try:
+            try:
+                while (self.creating or any(not task.IsCompleted for task in tasks)) and time.monotonic() < deadline - 2:
+                    yield None
+            except Exception:
+                _log.warning("浏览器清理任务已失效，将销毁整个临时目录")
+            finally:
+                for tab in tabs:
                     self._dispose(tab)
-                except Exception:
-                    _log.warning("浏览器控件已失效，继续清理其他会话")
-                tab.profile = None
-            self.env = None
-            if self.root:
-                yield from self._remove_directory(self.root, deadline)
-                self.root = None
+                    tab.profile = None
+                self.env = None
+                root = self._detach_root()
+            if root:
+                try:
+                    yield from self._remove_directory(root, deadline)
+                except OSError:
+                    _log.warning("浏览器临时目录仍被占用，将稍后重试清理")
+                else:
+                    self._stale_roots.discard(root)
+            else:
+                self._retry_stale()
         finally:
             self.clearing = False
 
