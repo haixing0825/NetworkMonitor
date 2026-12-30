@@ -32,7 +32,7 @@ CREATE TABLE login_endpoint (
     label TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, scheme TEXT NOT NULL DEFAULT '', host TEXT NOT NULL,
     port INTEGER, path TEXT NOT NULL DEFAULT '', username_hint TEXT NOT NULL DEFAULT '', is_primary INTEGER NOT NULL DEFAULT 0,
     allow_http_autofill INTEGER NOT NULL DEFAULT 0, adapter_id TEXT, sort_order INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, auto_submit INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX idx_endpoint_asset ON login_endpoint(asset_id, sort_order);
 CREATE TABLE login_adapter (
     adapter_id TEXT PRIMARY KEY, vendor TEXT NOT NULL, model_pattern TEXT NOT NULL DEFAULT '', config_json TEXT NOT NULL DEFAULT '{}',
@@ -60,6 +60,12 @@ def _create_tables(connection: sqlite3.Connection) -> None:
 
 # What makes a file of version n - 1 one of version n, each in one transaction with the new number.
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {1: _create_tables}
+
+
+def _has_auto_submit(connection: sqlite3.Connection) -> bool:
+    """The one column that came after version 1. The number stays: a program that knows only version 1 opens the file as before,
+    names its columns when it writes, and so leaves this one at 0."""
+    return any(row["name"] == "auto_submit" for row in connection.execute("PRAGMA table_info(login_endpoint)"))
 
 
 class LedgerUnavailable(Exception):
@@ -144,6 +150,13 @@ class LedgerDatabase:
                     connection.execute("INSERT INTO migration_log (version, applied_at) VALUES (?, ?)", (number, now))
                     connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
                     connection.execute(f"PRAGMA user_version = {number}")
+            with self.read() as connection:
+                complete = _has_auto_submit(connection)
+            if not complete:
+                before_upgrade()
+                with self.write() as connection:
+                    if not _has_auto_submit(connection):
+                        connection.execute("ALTER TABLE login_endpoint ADD COLUMN auto_submit INTEGER NOT NULL DEFAULT 0")
         except (OSError, sqlite3.Error) as error:
             logger.exception("无法打开台账")
             raise LedgerUnavailable("台账文件无法打开，台账功能已停用，监控不受影响。请检查磁盘，或从 data/ledger-backups 恢复。") from error

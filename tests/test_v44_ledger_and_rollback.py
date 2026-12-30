@@ -174,6 +174,61 @@ class UpgradeTests(Rooted):
             self.assertEqual(path.read_bytes(), before)  # is left for the user to look at
 
 
+class AutoSubmitColumnTests(Rooted):
+    """The one column that came after phase 1. The number of the file stays, so that a program of phase 1 still opens it."""
+
+    def columns(self) -> list[str]:
+        return [row[1] for row in self.sql("PRAGMA table_info(login_endpoint)")]
+
+    def endpoints(self) -> list[tuple]:
+        return self.sql("SELECT endpoint_id, asset_id, kind, host, port, adapter_id, allow_http_autofill, created_at FROM login_endpoint ORDER BY endpoint_id")
+
+    def phase_1(self) -> None:
+        start(self.root)
+        self.sql("ALTER TABLE login_endpoint DROP COLUMN auto_submit")
+        self.sql("UPDATE login_endpoint SET adapter_id = 'huawei_usg', allow_http_autofill = 1 WHERE kind = 'web'")
+        self.assertNotIn("auto_submit", self.columns())
+
+    def test_a_new_file_and_one_of_phase_1_become_the_same(self) -> None:
+        start(self.root)
+        new = self.sql("PRAGMA table_info(login_endpoint)")
+        self.assertIn(("auto_submit", "INTEGER", 1, "0"), [row[1:5] for row in new])
+        self.phase_1()
+        before = self.endpoints()
+        core = start(self.root)
+        self.assertEqual(core.runtime.ledger.problem, "")
+        self.assertEqual(self.sql("PRAGMA table_info(login_endpoint)"), new)
+        self.assertEqual(self.endpoints(), before)
+        self.assertEqual(self.sql("SELECT DISTINCT auto_submit FROM login_endpoint"), [(0,)])
+        self.assertEqual(self.sql("PRAGMA user_version") + self.sql("SELECT version FROM migration_log"), [(1,), (1,)])
+
+    def test_it_is_backed_up_before_and_only_once(self) -> None:
+        self.phase_1()
+        for _ in range(3):
+            start(self.root)
+            self.assertEqual(self.columns().count("auto_submit"), 1)
+        database = LedgerDatabase(self.root / "data" / "ledger.db")
+        made = [path for path in ledger_backup.list_backups(database) if path.name.endswith(ledger_backup.UPGRADE)]
+        self.assertEqual(len(made), 1)
+        copy = sqlite3.connect(made[0] / "ledger.db")
+        self.addCleanup(copy.close)
+        self.assertNotIn("auto_submit", [row[1] for row in copy.execute("PRAGMA table_info(login_endpoint)")])
+
+    def test_without_a_backup_the_file_is_left_as_it_is(self) -> None:
+        self.phase_1()
+        with mock.patch("app.utils.ledger_backup._copy", side_effect=OSError("full")):
+            core = start(self.root)
+        self.assertTrue(core.runtime.ledger.problem)
+        self.assertEqual(len(core.targets), 4)
+        self.assertNotIn("auto_submit", self.columns())
+        self.assertEqual(start(self.root).runtime.ledger.problem, "")
+
+    def test_a_program_of_phase_1_can_go_on_writing(self) -> None:
+        start(self.root)
+        self.sql("INSERT INTO login_endpoint (endpoint_id, asset_id, kind, host, created_at, updated_at) VALUES ('old', ?, 'web', '192.0.2.1', '', '')", SW)
+        self.assertEqual(self.sql("SELECT auto_submit FROM login_endpoint WHERE endpoint_id = 'old'"), [(0,)])
+
+
 class UnavailableApiTests(LedgerApi):
     def boot(self) -> None:
         (self.root / "data" / "ledger.db").write_bytes(b"x" * 9000)
@@ -200,6 +255,8 @@ class RollbackTests(Rooted):
         subprocess.run(["tar", "-x", "-C", str(old)], input=archive, check=True)
         core = start(self.root)
         core.runtime.ledger.update_asset(SW, {"revision": 1, "owner": "乙", "notes": "只在台账"})
+        door = {"kind": "web", "scheme": "https", "host": "192.0.2.1", "adapter_id": "huawei_usg", "auto_submit": True}
+        core.runtime.ledger.update_asset(WEB, {"revision": 1, "endpoints": [door]})
         script = (
             "import sys, json\nfrom app.core.assembly import build_monitor_core\nfrom app.utils.config import ConfigManager\nfrom app.version import APP_VERSION\n"
             f"core = build_monitor_core(ConfigManager(__import__('pathlib').Path({str(self.root)!r})))\n"
@@ -209,7 +266,10 @@ class RollbackTests(Rooted):
         done = subprocess.run([sys.executable, "-B", "-c", script], cwd=old, capture_output=True, text=True, timeout=60, env={**os.environ, "PYTHONPATH": str(old)})
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         self.assertEqual(json.loads(done.stdout.splitlines()[-1]), ["4.3.0", 4, "乙", 5])
-        again = start(self.root).runtime.ledger.get_asset(SW)
+        ledger = start(self.root).runtime.ledger
+        again = ledger.get_asset(SW)
+        self.assertEqual([endpoint["auto_submit"] for endpoint in ledger.get_asset(WEB)["endpoints"]], [True])
+        self.assertEqual(self.sql("PRAGMA user_version"), [(1,)])
         self.assertEqual((again["notes"], again["owner"], again["location"]), ("只在台账", "乙", "A 柜"))
         self.assertEqual([(field["field"], field["ledger"], field["monitor"]) for field in again["conflict"]["fields"]], [("location", "A 柜", "B 柜")])
 
@@ -555,6 +615,17 @@ class ImportTests(LedgerApi):
         self.assertEqual(self.sql("SELECT total_rows, created_count, updated_count, skipped_count, error_count FROM import_batch"), [(8, 2, 1, 3, 2)])
         self.assertTrue(any(path.name.endswith("before-import") for path in ledger_backup.list_backups(self.ledger.db)))
         self.assertNotIn("row-secret", str(self.sql("SELECT plan_json FROM op_log")))
+
+    def test_an_import_neither_turns_auto_submit_on_nor_off(self) -> None:
+        own = self.asset(SW)["endpoints"]
+        self.call("PATCH", f"/assets/{SW}", {"revision": 1, "endpoints": [{**endpoint, "auto_submit": True} for endpoint in own]})
+        added = [{"kind": "ssh", "host": "192.0.2.1", "port": 22}, {"kind": "web", "scheme": "https", "host": "192.0.2.1", "port": 9443}]
+        self.host().rows["imp1"] = [row(2, "全新", "192.0.2.80", endpoints=[{"kind": "web", "host": "192.0.2.80"}]), row(3, "核心", "192.0.2.1", endpoints=added)]
+        done = self.commit(self.precheck()["precheck_digest"], [])
+        self.assertEqual((done["created"], done["updated"]), (1, 1))
+        self.assertEqual([(endpoint["port"], endpoint["auto_submit"]) for endpoint in self.asset(SW)["endpoints"]], [(22, True), (443, True), (9443, False)])
+        created = next(item["asset_id"] for item in done["items"] if item["row_no"] == 2)
+        self.assertEqual([endpoint["auto_submit"] for endpoint in self.asset(created)["endpoints"]], [False])
 
     def test_a_change_after_the_precheck_makes_it_stale(self) -> None:
         host = self.host()

@@ -35,13 +35,17 @@ class SessionHost:
         self.vault = Vault(data_dir, clock, kdf or crypto.KdfParams(), self._forget)
         self.trust = TrustStore(self.vault)
         self.ssh = SshManager(self.vault, self.trust, clock)
-        self.browser_services = BrowserServices(self.vault, self.trust, data_dir)
+        self.browser_services = BrowserServices(self.vault, self.trust, data_dir, self.ensure_browser_clean)
         self.browser: BrowserController = NullBrowserController()  # ``server`` puts the real one here
         self.imports = Imports(clock, lambda: self.vault.lock_generation)
         self._lock = threading.Lock()
         self._sessions: dict[str, tuple[str, float]] = {}
         self._restores: dict[str, tuple[list[dict[str, Any]], float]] = {}
         self._pending_cert_revokes: set[str] = set()  # places where the browser may still trust what is no longer pinned
+        self._browser_dirty = False  # it may still hold what was open when the vault was locked
+        self._browser_clears = 0  # how often that was begun; only the last one can say that all is gone
+        self._browser_retries = 0  # how often it was tried again, to the end
+        self._browser_retry = threading.Lock()  # taken before ``_lock``, and never while the vault is held
         self._wall: float | None = None
 
     # ---- sessions of the page
@@ -79,17 +83,43 @@ class SessionHost:
 
     def _clear_browser(self) -> None:
         """In a thread of its own: a browser that hangs must not keep the vault, which is held here, from anybody."""
+        with self._lock:
+            self._browser_clears += 1
+            number, self._browser_dirty = self._browser_clears, True
+
         def clear() -> None:
             try:
                 self.browser.clear_all()
             except Exception as error:
-                logger.error("锁定时未能清空内置浏览器（%s）", type(error).__name__)
+                logger.error("未能清空内置浏览器（%s），清空前不再打开网页", type(error).__name__)
+                return
+            with self._lock:
+                if number == self._browser_clears:
+                    self._browser_dirty = False
 
         thread = threading.Thread(target=clear, name="nm-browser-clear", daemon=True)
         thread.start()
         thread.join(BROWSER_CLEAR_SECONDS)
         if thread.is_alive():
-            logger.error("锁定时清空内置浏览器超时")
+            logger.error("清空内置浏览器超时，清空前不再打开网页")
+
+    def ensure_browser_clean(self) -> None:
+        """Before a page is shown or filled in. What could not be cleared when the vault was locked is cleared now, or nothing is
+        shown. Those that come while this goes on share its end. Not to be called with the vault held."""
+        with self._lock:
+            dirty, seen = self._browser_dirty, self._browser_retries
+        if not dirty:
+            return
+        with self._browser_retry:
+            with self._lock:
+                again = self._browser_dirty and self._browser_retries == seen
+            if again:
+                self._clear_browser()
+            with self._lock:
+                self._browser_retries += again
+                dirty = self._browser_dirty
+        if dirty:
+            raise HostApiError(503, "BROWSER_CLEANUP_PENDING", "上次锁定时未能清空内置浏览器，已暂停使用；请稍后重试，仍不行请重启网哨。")
 
     def system_locked(self) -> None:
         """The screen was locked, or the computer goes to sleep."""

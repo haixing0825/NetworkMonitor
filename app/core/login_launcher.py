@@ -27,7 +27,8 @@ class LaunchError(Exception):
 def open_login(endpoint: dict[str, Any], asset: dict[str, Any], features: dict[str, Any], adapter: Callable[[], dict[str, Any]], mode: str = "auto") -> dict[str, Any]:
     """Where a login opens. Inside, nothing is started here: the page asks the session host itself, which goes by the ledger
     and not by this answer. ``asset``: as the ledger shows it; ``adapter``: the template for a page."""
-    shown = {"endpoint": next((item for item in asset["endpoints"] if item["endpoint_id"] == endpoint["endpoint_id"]), endpoint),
+    gone = {**endpoint, "auto_submit": bool(endpoint.get("auto_submit")), "auto_submit_eligible": False}  # deleted just now
+    shown = {"endpoint": next((item for item in asset["endpoints"] if item["endpoint_id"] == endpoint["endpoint_id"]), gone),
              "asset_id": asset["asset_id"], "asset_name": asset["name"]}
     why = None
     if mode != "external" and (inside := EMBEDDED.get(endpoint["kind"])):

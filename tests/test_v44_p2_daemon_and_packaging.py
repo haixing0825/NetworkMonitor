@@ -312,6 +312,71 @@ class AdapterTests(LedgerApi):
         self.assertEqual((items["bad"]["config"], items["good"]["builtin"]), ({}, False))
 
 
+class AutoSubmitTests(LedgerApi):
+    """Whether the form of a login page is sent without a click: for each way in, by the user, and never by itself."""
+
+    SIGNAL: ClassVar[dict] = {"vendor": "某厂", "model_pattern": "", "config": {"success": {"text_contains": ["系统概览"]}}}
+
+    def create(self, *endpoints: dict) -> dict:
+        web = {"kind": "web", "scheme": "https", "host": "192.0.2.9"}
+        return self.call("POST", "/assets", {"name": "x", "endpoints": [{**web, **endpoint} for endpoint in endpoints]})["asset"]
+
+    def shown(self, asset: dict) -> list[tuple]:
+        return [(endpoint["auto_submit"], endpoint["auto_submit_eligible"]) for endpoint in asset["endpoints"]]
+
+    def test_it_is_off_until_somebody_turns_it_on(self) -> None:
+        for asset_id in (SW, WEB, WIN):
+            self.assertEqual(set(self.shown(self.asset(asset_id))), {(False, False)})
+        asset = self.create({"adapter_id": "hillstone"}, {"adapter_id": "hillstone", "auto_submit": False}, {"adapter_id": "hillstone", "auto_submit": True})
+        self.assertEqual(self.shown(asset), [(False, False), (False, False), (True, True)])
+        self.assertTrue(all(type(value) is bool for pair in self.shown(asset) for value in pair))
+        self.assertEqual(self.asset(asset["asset_id"]), asset)
+        self.assertEqual(next(item for item in self.call("GET", "/assets")["items"] if item["asset_id"] == asset["asset_id"])["endpoints"], asset["endpoints"])
+
+    def test_a_page_can_change_it_and_send_back_what_it_was_shown(self) -> None:
+        asset = self.create({"adapter_id": "hillstone"})
+        for wanted in (True, True, False):
+            endpoints = [{**asset["endpoints"][0], "auto_submit": wanted}]
+            asset = self.call("PATCH", f"/assets/{asset['asset_id']}", {"revision": asset["revision"], "endpoints": endpoints})["asset"]
+            self.assertEqual(self.shown(asset), [(wanted, wanted)])
+        asset = self.call("PATCH", f"/assets/{asset['asset_id']}", {"revision": asset["revision"], "endpoints": [{**asset["endpoints"][0], "auto_submit_eligible": True}]})["asset"]
+        self.assertEqual(self.shown(asset), [(False, False)])  # what is only shown is not taken from a page
+
+    def test_only_true_or_false(self) -> None:
+        for wrong in (1, 0, "true", None, [], {}):
+            answer = self.call("POST", "/assets", {"name": "x", "endpoints": [{"kind": "web", "host": "192.0.2.9", "auto_submit": wrong}]}, 400)
+            self.assertEqual(answer["code"], "INVALID_INPUT", wrong)
+            answer = self.call("PATCH", f"/assets/{WEB}", {"revision": 1, "endpoints": [{"kind": "web", "host": "192.0.2.9", "auto_submit": wrong}]}, 400)
+            self.assertEqual(answer["code"], "INVALID_INPUT", wrong)
+        for wrong in ("x", ["x"], [None], {"auto_submit": True}):  # is still no list of endpoints
+            self.assertEqual(self.call("PATCH", f"/assets/{WEB}", {"revision": 1, "endpoints": wrong}, 400)["code"], "INVALID_INPUT")
+        self.assertEqual(self.asset(WEB)["revision"], 1)
+
+    def test_the_page_is_told_what_the_session_host_will_allow(self) -> None:
+        from app.session_host.browser_contract import BrowserServices
+
+        self.call("PUT", "/adapters/signal", self.SIGNAL)
+        self.call("PUT", "/adapters/silent", {**self.SIGNAL, "config": {}})
+        self.call("PUT", "/adapters/generic_password", self.SIGNAL)  # a general one, whatever the user puts in it
+        wanted = {"signal": True, "hillstone": True, "silent": False, "generic_password": False, "generic_captcha": False, "gone": False, "": False}
+        asset = self.create(*({"adapter_id": adapter_id, "auto_submit": True} for adapter_id in wanted), {"adapter_id": "signal"}, {"adapter_id": "signal", "auto_submit": True, "scheme": "http"},
+                            {"kind": "ssh", "scheme": "ssh", "adapter_id": "signal", "auto_submit": True})
+        self.assertEqual(self.shown(asset), [*((True, allowed) for allowed in wanted.values()), (False, False), (True, True), (True, False)])
+        services = BrowserServices(mock.Mock(), mock.Mock(), self.root / "data")
+        for endpoint in asset["endpoints"][:-1]:
+            request = services.tab_request({"asset_id": asset["asset_id"], "endpoint_id": endpoint["endpoint_id"]})
+            self.assertEqual((request.auto_submit_allowed, request.adapter_id), (endpoint["auto_submit_eligible"], endpoint["adapter_id"] or ""))
+
+    def test_a_template_that_is_spoilt_or_a_build_without_the_host_allows_nothing(self) -> None:
+        self.call("PUT", "/adapters/signal", self.SIGNAL)
+        asset = self.create({"adapter_id": "signal", "auto_submit": True})
+        self.assertEqual(self.shown(asset), [(True, True)])
+        with mock.patch.dict(sys.modules, {"app.session_host": None, "app.session_host.autofill_policy": None, "app.session_host.ledger_view": None}):
+            self.assertEqual(self.shown(self.asset(asset["asset_id"])), [(True, False)])
+        self.sql("UPDATE login_adapter SET config_json = '{'")
+        self.assertEqual(self.shown(self.asset(asset["asset_id"])), [(True, False)])
+
+
 # ---------------------------------------------------------------------- what this computer can do
 def computer(platform: str, *, webview2: bool = True, browser: bool = True, dotnet: bool = True, modules: bool = True, memory: int | None = 16 * GB, host: bool = True):
     """Any computer, whatever this one is."""
@@ -484,6 +549,23 @@ class LauncherTests(LedgerApi):
         self.on("win32")
         asset = self.call("POST", "/assets", {"name": "x", "endpoints": [{"kind": "web", "scheme": "https", "host": "192.0.2.9", "adapter_id": "hillstone"}]})["asset"]
         self.assertEqual(self.open(asset["asset_id"], "web")["adapter"], BUILTIN_ADAPTERS["hillstone"])
+
+    def test_the_page_is_told_whether_the_form_is_sent_by_itself(self) -> None:
+        self.on("win32")
+        for more, wanted in (({}, (False, False)), ({"auto_submit": True}, (True, False)), ({"auto_submit": True, "adapter_id": "hillstone"}, (True, True))):
+            asset = self.call("POST", "/assets", {"name": "x", "endpoints": [{"kind": "web", "scheme": "https", "host": "192.0.2.9", **more}]})["asset"]
+            for mode in ("embedded", "external"):
+                endpoint = self.open(asset["asset_id"], "web", mode)["endpoint"]
+                self.assertEqual((endpoint["auto_submit"], endpoint["auto_submit_eligible"]), wanted, mode)
+
+    def test_an_endpoint_that_has_just_gone_is_not_sent_by_itself(self) -> None:
+        self.on("win32")
+        asset = self.call("POST", "/assets", {"name": "x", "endpoints": [{"kind": "web", "scheme": "https", "host": "192.0.2.9", "adapter_id": "hillstone", "auto_submit": True}]})["asset"]
+        row, _asset = self.ledger.find_endpoint(asset["endpoints"][0]["endpoint_id"])
+        with mock.patch.object(self.ledger, "find_endpoint", return_value=(row, {**asset, "endpoints": []})):
+            endpoint = self.open(asset["asset_id"], "web")["endpoint"]
+        self.assertIs(endpoint["auto_submit"], True)
+        self.assertIs(endpoint["auto_submit_eligible"], False)
 
     def test_a_terminal_opens_in_a_tab_on_both_systems(self) -> None:
         for platform in ("win32", "linux"):

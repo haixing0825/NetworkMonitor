@@ -815,6 +815,185 @@ class BrowserTests(HostCase):
         self.host.vault.lock()
         self.assertFalse(services.vault_unlocked())
 
+    # ---- sending the form without a click
+    SIGNAL = json.dumps({"id": "signal", "success": {"text_contains": ["系统概览"]}})
+
+    def opened(self, endpoint_id: str) -> browser_contract.TabRequest:
+        self.ledger.commit()
+        return self.host.browser_services.tab_request({"asset_id": ASSET, "endpoint_id": endpoint_id})
+
+    def test_a_form_is_sent_by_itself_only_where_all_of_it_is_so(self) -> None:
+        self.ledger.execute("INSERT INTO login_adapter VALUES ('signal', 'x', '', ?, '')", (self.SIGNAL,))
+        self.ledger.execute("INSERT INTO login_adapter VALUES ('generic_captcha', 'x', '', ?, '')", (self.SIGNAL.replace('"signal"', '"generic_captcha"'),))
+        for number, (auto_submit, adapter_id, scheme, wanted) in enumerate((
+                (1, "huawei_usg", "https", True), (1, "signal", "https", True), (1, "signal", "http", True),
+                (0, "huawei_usg", "https", False),  # nobody has turned it on
+                (2, "huawei_usg", "https", False),
+                (1, None, "https", False), (1, "", "https", False), (1, "generic_password", "https", False),
+                (1, "generic_captcha", "https", False),  # a general one, even if the user has given it a signal
+                (1, "mine", "https", False),  # does not say what a login looks like that went well
+                (1, "gone", "https", False))):  # was deleted: the general one takes its place
+            self.endpoint(f"e{number}", scheme=scheme, auto_submit=auto_submit, adapter_id=adapter_id)
+            request = self.opened(f"e{number}")
+            self.assertIs(request.auto_submit_allowed, wanted, (auto_submit, adapter_id, scheme))
+            self.assertEqual(request.adapter_id, adapter_id or "")
+
+    def test_who_says_nothing_allows_nothing(self) -> None:
+        request = browser_contract.TabRequest(ASSET, "web1", "x", "https://192.0.2.1/", "https://192.0.2.1", False, {})
+        self.assertEqual((request.auto_submit_allowed, request.adapter_id), (False, ""))
+        self.assertIs(browser_contract.AutofillRequest(None, "", True).auto_triggered, False)
+        self.assertIs(self.opened("web1").auto_submit_allowed, False)
+
+    def test_a_ledger_from_before_the_switch_allows_nothing(self) -> None:
+        self.endpoint("old", adapter_id="huawei_usg", auto_submit=1)
+        self.assertIs(self.opened("old").auto_submit_allowed, True)
+        self.ledger.execute("ALTER TABLE login_endpoint DROP COLUMN auto_submit")
+        request = self.opened("old")
+        self.assertEqual((request.auto_submit_allowed, request.adapter_id, request.adapter["id"]), (False, "huawei_usg", "huawei_usg"))
+
+    def test_the_page_says_whether_somebody_has_clicked(self) -> None:
+        browser = self.browser()
+        for body, wanted in (({}, False), ({"auto_triggered": False}, False), ({"auto_triggered": True}, True)):
+            self.ok("POST", "/browser/tabs/t1/autofill", {"auth_slot": "A", "username": "root", "submit": True, **body})
+            self.assertEqual(browser.calls[-1], ("autofill", "t1", browser_contract.AutofillRequest("A", "root", True, auto_triggered=wanted)))
+        count = len(browser.calls)
+        for body in ({"auto_triggered": 1}, {"auto_triggered": "true"}, {"auto_triggered": None}, {"auto_submit_allowed": True}, {"auto_triggered": True, "adapter_id": "huawei_usg"}):
+            self.refused(400, "INVALID_INPUT", "POST", "/browser/tabs/t1/autofill", body)
+        self.refused(400, "INVALID_INPUT", "POST", "/browser/tabs", {"asset_id": ASSET, "endpoint_id": "web1", "auto_submit_allowed": True})
+        self.assertEqual(len(browser.calls), count)
+
+    # ---- which password has worked
+    def slots(self) -> dict[str, tuple]:
+        """Slot: when it was changed, and when it last worked."""
+        return {slot: (changed, worked) for slot, changed, worked in self.sql("SELECT slot, changed_at, last_success_at FROM credential_slot WHERE set_id = 's1' AND state = 'active'")}
+
+    def two_slots(self) -> browser_contract.BrowserServices:
+        self.put("A", "pw-one")
+        self.put("B", "pw-two")
+        self.sql("UPDATE credential_slot SET changed_at = '2020-01-01T00:00:00'")  # so that a new time is seen as one
+        self.assertEqual((self.sets()[0]["active_slot"], self.slots()), ("unknown", {"A": ("2020-01-01T00:00:00", None), "B": ("2020-01-01T00:00:00", None)}))
+        return self.host.browser_services
+
+    def test_a_login_that_went_well_is_noted_and_used_the_next_time(self) -> None:
+        services = self.two_slots()
+        self.assertEqual(services.credential(ASSET, "web1", "admin", None).slot, "A")
+        shown = services.record_login_result("s1", "B")
+        self.assertEqual((shown["set_id"], shown["active_slot"]), ("s1", "B"))
+        found = self.slots()
+        self.assertEqual((found["A"], found["B"][0]), (("2020-01-01T00:00:00", None), "2020-01-01T00:00:00"))  # no password was changed
+        self.assertTrue(found["B"][1])
+        self.ok("POST", "/vault/lock", {})
+        self.ok("POST", "/vault/unlock", {"master_password": MASTER})
+        again = services.credential(ASSET, "web1", "admin", None)
+        self.assertEqual((again.slot, again.password), ("B", "pw-two"))
+
+    def test_a_login_that_failed_or_is_uncertain_changes_nothing(self) -> None:
+        services = self.two_slots()
+        services.credential(ASSET, "web1", "admin", "B")  # filled in, and nobody knows how it went
+        self.assertEqual((self.sets()[0]["active_slot"], self.slots()["B"]), ("unknown", ("2020-01-01T00:00:00", None)))
+        services.record_login_result("s1", "B", True)
+        before = self.slots()
+        services.record_login_result("s1", "A", False)
+        self.assertEqual((self.sets()[0]["active_slot"], self.slots()), ("B", before))
+        self.assertEqual(services.credential(ASSET, "web1", "admin", None).slot, "B")
+
+    def test_the_user_may_say_that_it_went_well(self) -> None:
+        services = self.two_slots()
+        self.assertEqual(self.ok("POST", "/vault/sets/s1/login-result", {"slot": "B", "success": True})["active_slot"], "B")
+        self.assertEqual((self.slots()["B"][0], bool(self.slots()["B"][1]), self.slots()["A"][1]), ("2020-01-01T00:00:00", True, None))
+        self.assertEqual(services.credential(ASSET, "web1", "admin", None).slot, "B")
+
+    def test_a_result_goes_to_the_set_it_is_of_and_not_past_the_lock(self) -> None:
+        services = self.two_slots()
+        self.put("A", "pw-x", set_id="s2", username="other")
+        self.put("B", "pw-y", set_id="s2", username="other")
+        services.record_login_result("s2", "B")
+        self.assertEqual({row["set_id"]: row["active_slot"] for row in self.sets()}, {"s1": "unknown", "s2": "B"})
+        self.assertEqual({worked for _changed, worked in self.slots().values()}, {None})
+        self.host.vault.lock()
+        with self.assertRaises(browser_contract.HostApiError) as refused:
+            services.record_login_result("s1", "B")
+        self.assertEqual(refused.exception.code, "VAULT_LOCKED")
+
+    # ---- a browser that could not be cleared when the vault was locked
+    GUARDED = (("/tabs", {"asset_id": ASSET, "endpoint_id": "web1"}), ("/tabs/t1/activate", {}), ("/tabs/t1/autofill", {}), ("/tabs/t1/navigate", {"action": "reload"}),
+               ("/tabs/t1/tofu-decision", {"decision": "reject"}), ("/layout", PLACE))
+
+    def lock_with(self, browser: FakeBrowser, clear) -> None:
+        with mock.patch.object(browser, "clear_all", clear), mock.patch("app.session_host.host.BROWSER_CLEAR_SECONDS", 0.2):
+            self.ok("POST", "/vault/lock", {})
+        self.ok("POST", "/vault/unlock", {"master_password": MASTER})
+        browser.calls.clear()
+
+    def test_what_was_not_cleared_is_not_shown_until_it_is(self) -> None:
+        browser = self.browser()
+        fails = mock.Mock(side_effect=RuntimeError("x"))
+        self.lock_with(browser, fails)
+        with mock.patch.object(browser, "clear_all", fails):
+            for number, (path, body) in enumerate(self.GUARDED, 2):
+                self.refused(503, "BROWSER_CLEANUP_PENDING", "POST", "/browser" + path, body)
+                self.assertEqual(fails.call_count, number)  # it was tried again
+            self.ok("POST", "/browser/layout", {**self.PLACE, "visible": False})  # to hide it is always right
+            self.ok("POST", "/browser/tabs/t1/close", {})
+        self.assertEqual([call[0] for call in browser.calls], ["layout", "close"])
+        for path, body in self.GUARDED:
+            self.lock_with(browser, fails)
+            self.ok("POST", "/browser" + path, body)
+            self.ok("POST", "/browser" + path, body)
+            self.assertEqual([call[0] for call in browser.calls][0::2][:1] + [len(browser.calls)], ["clear", 3], path)  # once, and before anything else
+
+    def test_a_browser_that_was_too_slow_is_cleared_again(self) -> None:
+        browser, free = self.browser(), threading.Event()
+        self.addCleanup(free.set)
+        self.lock_with(browser, lambda: free.wait(20))
+        with mock.patch.object(browser, "clear_all", lambda: free.wait(20)), mock.patch("app.session_host.host.BROWSER_CLEAR_SECONDS", 0.2):
+            self.refused(503, "BROWSER_CLEANUP_PENDING", "POST", "/browser/tabs", self.GUARDED[0][1])
+        self.ok("POST", "/browser/tabs", self.GUARDED[0][1])
+        self.assertEqual([call[0] for call in browser.calls], ["clear", "open"])
+
+    def test_a_browser_that_was_cleared_is_not_cleared_again(self) -> None:
+        browser = self.browser()
+        self.lock_with(browser, lambda: None)
+        self.ok("POST", "/browser/tabs", self.GUARDED[0][1])
+        self.assertEqual([call[0] for call in browser.calls], ["open"])
+
+    def test_only_the_last_clearing_counts(self) -> None:
+        """One that ends late says nothing of what was opened after it had begun."""
+        browser, free, ended = self.browser(), threading.Event(), threading.Event()
+        self.addCleanup(free.set)
+        self.lock_with(browser, lambda: (free.wait(20), ended.set()))
+        self.lock_with(browser, mock.Mock(side_effect=RuntimeError("x")))
+        free.set()
+        self.assertTrue(ended.wait(5))
+        for thread in threading.enumerate():
+            if thread.name == "nm-browser-clear":
+                thread.join(5)
+        self.ok("POST", "/browser/tabs", self.GUARDED[0][1])
+        self.assertEqual([call[0] for call in browser.calls], ["clear", "open"])
+
+    def test_those_that_wait_for_a_clearing_share_its_end(self) -> None:
+        browser, free = self.browser(), threading.Event()
+        self.addCleanup(free.set)
+        self.lock_with(browser, mock.Mock(side_effect=RuntimeError("x")))
+        fails, codes = mock.Mock(side_effect=lambda: free.wait(20) and 1 / 0), []
+
+        def ask() -> None:
+            try:
+                self.host.ensure_browser_clean()
+            except browser_contract.HostApiError as error:
+                codes.append(error.code)
+
+        with mock.patch.object(browser, "clear_all", fails):
+            threads = [threading.Thread(target=ask) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(0.2)  # all of them wait now
+            free.set()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual((codes, fails.call_count), (["BROWSER_CLEANUP_PENDING"] * 4, 1))
+
     def test_which_browser_is_loaded(self) -> None:
         services, null = self.host.browser_services, browser_contract.NullBrowserController
         name = "app.session_host.browser_win"

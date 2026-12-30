@@ -51,7 +51,7 @@ from app.utils.redaction import redact_text, safe_address
 Row = dict[str, Any]
 ASSET_COLUMNS = ("name", "group_name", "device_type", "mgmt_ip", *LEDGER_FIELDS, "notes", "frequent", "archived")
 ENDPOINT_COLUMNS = ("endpoint_id", "label", "kind", "scheme", "host", "port", "path", "username_hint", "is_primary", "allow_http_autofill",
-                    "adapter_id", "sort_order")
+                    "adapter_id", "sort_order", "auto_submit")
 MAX_PAGE, DEFAULT_PAGE = 1000, 100
 UNDECIDED = ("prepared", "staged", "monitor_written")
 AT_HOST = ("ledger_written", "discarding")  # what is left to do at the host
@@ -264,7 +264,7 @@ class LedgerService:
         connection.execute("DELETE FROM login_endpoint WHERE asset_id = ?", (asset_id,))
         connection.executemany(
             f"INSERT INTO login_endpoint (asset_id, {', '.join(ENDPOINT_COLUMNS)}, created_at, updated_at) VALUES (?{', ?' * (len(ENDPOINT_COLUMNS) + 2)})",
-            [(asset_id, *(endpoint[name] for name in ENDPOINT_COLUMNS), created.get(endpoint["endpoint_id"], now), now) for endpoint in endpoints])
+            [(asset_id, *({"auto_submit": 0, **endpoint}[name] for name in ENDPOINT_COLUMNS), created.get(endpoint["endpoint_id"], now), now) for endpoint in endpoints])
 
     def _apply(self, connection: sqlite3.Connection, plan: Row) -> None:
         """The ledger's part of an operation; also from the log, after a crash."""
@@ -423,12 +423,13 @@ class LedgerService:
         self.set_state(op_id, "done")
 
     # ------------------------------------------------------------------ reading
-    def _view(self, asset: Any, endpoints: list[Any], primary: Row | None, live: Row | None, *, detail: bool = False) -> Row:
+    def _view(self, asset: Any, endpoints: list[Any], primary: Row | None, live: Row | None, sends: set[str], *, detail: bool = False) -> Row:
         shown = {name: asset[name] for name in ("asset_id", *ASSET_COLUMNS, "revision", "created_at", "updated_at") if name != "notes"}
         shown.update(frequent=bool(asset["frequent"]), archived=bool(asset["archived"]), warranty_days_left=warranty_days_left(asset["warranty_until"]))
         shown["endpoints"] = [
             {**{name: row[name] for name in ENDPOINT_COLUMNS}, "is_primary": bool(row["is_primary"]),
-             "allow_http_autofill": bool(row["allow_http_autofill"]), "url": endpoint_url(row)} for row in endpoints]
+             "allow_http_autofill": bool(row["allow_http_autofill"]), "auto_submit": bool(row["auto_submit"]),
+             "auto_submit_eligible": row["endpoint_id"] in sends, "url": endpoint_url(row)} for row in endpoints]
         main = next((row for row in endpoints if row["is_primary"]), None)
         shown["address"] = endpoint_url(main) if main is not None else asset["mgmt_ip"]
         shown["monitor"], shown["conflict"] = None, None
@@ -463,8 +464,9 @@ class LedgerService:
         own = _groups(self.targets())
         primaries = {row["asset_id"]: primary for row in assets if (primary := _linked(row, own.get(row["asset_id"]))) is not None}
         live, key = self._live(list(primaries.values())), self.runtime.database.target_key
+        sends = self._auto_submit_eligible([row for own_ones in endpoints.values() for row in own_ones])
         return [self._view(row, endpoints.get(row["asset_id"], []), (primary := primaries.get(row["asset_id"])),
-                           live.get(key(primary)) if primary else None, detail=detail) for row in assets]
+                           live.get(key(primary)) if primary else None, sends, detail=detail) for row in assets]
 
     @staticmethod
     def endpoints_of(connection: sqlite3.Connection, asset_ids: list[str] | None = None) -> dict[str, list[Any]]:
@@ -551,12 +553,24 @@ class LedgerService:
         except InputError as error:
             raise LedgerError(400, "INVALID_INPUT", str(error)) from None
 
+    def _endpoints_input(self, raw: Any, own: set[str] | frozenset[str] = frozenset()) -> list[Row]:
+        """``clean_endpoints``, and ``auto_submit``, which it does not know. ``auto_submit_eligible`` is only shown: a page may send it
+        back, and it is not looked at."""
+        shown = ("auto_submit", "auto_submit_eligible")
+        plain = [{name: value for name, value in item.items() if name not in shown} if isinstance(item, dict) else item for item in raw] if isinstance(raw, list) else raw
+        found = self._input(clean_endpoints, plain, own)
+        for item, endpoint in zip(raw, found, strict=True):
+            if type(wanted := item.get("auto_submit", False)) is not bool:
+                raise LedgerError(400, "INVALID_INPUT", "自动提交只能是 true 或 false。")
+            endpoint["auto_submit"] = int(wanted)
+        return found
+
     def create_asset(self, body: Row) -> Row:
         self.ready()
         body = dict(body)
         monitor, raw_endpoints = body.pop("monitor", None), body.pop("endpoints", None)
         fields = self._input(clean_asset, body)
-        endpoints = self._input(clean_endpoints, raw_endpoints or [])
+        endpoints = self._endpoints_input(raw_endpoints or [])
         asset_id, item = new_id(), {"fields": fields, "endpoints": endpoints}
         with self.targets_edit_lock:
             before = self.targets()
@@ -597,7 +611,7 @@ class LedgerService:
                 raise LedgerError(409, "REVISION_CONFLICT", "这个资产刚被修改过，请刷新后重试。", revision=asset["revision"])
             item: Row = {"asset_id": asset_id, "fields": changes}
             if raw_endpoints is not None:
-                item["endpoints"] = self._input(clean_endpoints, raw_endpoints, {row["endpoint_id"] for row in own})
+                item["endpoints"] = self._endpoints_input(raw_endpoints, {row["endpoint_id"] for row in own})
             before = self.targets()
             after, planned = self.write_back(item, asset, before, action)
             plan = {"monitor": {"fields": planned}, "assets": [item]}
@@ -751,6 +765,19 @@ class LedgerService:
         """The template for a login endpoint, found as the session host finds it (``BrowserServices``)."""
         found = {item["adapter_id"]: item["config"] for item in self.list_adapters()}
         return found.get(endpoint["adapter_id"] or "", found["generic_password"])
+
+    def _auto_submit_eligible(self, endpoints: list[Any]) -> set[str]:
+        """The ids of those whose form the session host would send without a click. It goes by the ledger itself and not by this."""
+        wanted = [row for row in endpoints if row["auto_submit"]]
+        if not wanted:
+            return set()
+        try:
+            from app.session_host.ledger_view import auto_submit_allowed
+
+            configs = {item["adapter_id"]: item["config"] for item in self.list_adapters()}
+        except (ImportError, LedgerError):  # a build without the host
+            return set()
+        return {row["endpoint_id"] for row in wanted if auto_submit_allowed(row, configs.get(row["adapter_id"] or "", {}))}
 
     def put_adapter(self, adapter_id: str, body: Row) -> Row:
         self.ready()

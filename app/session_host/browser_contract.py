@@ -11,6 +11,11 @@ For a controller:
 * ``revoke_cert_pin`` has to make every open tab and profile forget what it was allowed (``ClearServerCertificateErrorActions``).
 * Tabs belong to one endpoint of the ledger: ``TabRequest`` says what they may do, not the page that has asked for them.
 * To fill in a password: ``autofill_policy.run_autofill`` with ``services.credential``, and nothing beside it.
+* ``AutofillRequest.auto_triggered``: nobody has clicked, the page asks by itself. The form is then sent only if the ``TabRequest`` of the
+  tab has ``auto_submit_allowed``; else it is filled in and *not* sent, whatever ``submit`` says.
+* After a login that is known to have gone well (a signal of the template, never a guess): ``services.record_login_result`` with ``set_id``
+  and ``slot`` of the ``Credential`` that was filled in *in that tab*. If it is not known, nothing. Not within ``clear_all``: it asks the vault.
+* If ``clear_all`` fails or takes too long, no tab is opened, shown or filled in until it was called again and has worked.
 """
 from __future__ import annotations
 
@@ -19,7 +24,6 @@ import json
 import logging
 import math
 import re
-import sqlite3
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
@@ -28,7 +32,7 @@ from typing import Any, Protocol
 
 from app.session_host.autofill_policy import BUILTIN_ADAPTERS, AdapterError, classify_certificate, origin_of, validate_adapter_config
 from app.session_host.errors import HostApiError, invalid
-from app.session_host.ledger_view import endpoint_changed, find_endpoint
+from app.session_host.ledger_view import auto_submit_allowed, endpoint_changed, find_endpoint
 from app.session_host.trust_store import TrustStore, clean_sha256
 from app.session_host.vault import SLOTS, Vault, clean_text, valid_id
 from app.utils.address import format_host_port
@@ -54,6 +58,8 @@ class TabRequest:
     expected_origin: str  # as ``location.origin`` writes it
     allow_http_autofill: bool
     adapter: Row
+    auto_submit_allowed: bool = False  # without a click; see above
+    adapter_id: str = ""  # as the ledger has it
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,7 @@ class AutofillRequest:
     slot: str | None  # None: the one in use, else A
     username: str
     submit: bool
+    auto_triggered: bool = False  # nobody has clicked; see above
 
 
 @dataclass(frozen=True)
@@ -159,8 +166,9 @@ class NullBrowserController:
 class BrowserServices:
     """What a controller may ask of the host. Faults are ``HostApiError``."""
 
-    def __init__(self, vault: Vault, trust: TrustStore, data_dir: Path) -> None:
+    def __init__(self, vault: Vault, trust: TrustStore, data_dir: Path, ensure_clean: Callable[[], None] = lambda: None) -> None:
         self._vault, self._trust, self._data_dir = vault, trust, data_dir
+        self.ensure_clean = ensure_clean  # raises if something from before the vault was locked may still be there
 
     def vault_unlocked(self) -> bool:
         return self._vault.status()["state"] == "unlocked"
@@ -171,6 +179,11 @@ class BrowserServices:
         if not username:  # it would empty the field that the page may have filled itself
             raise HostApiError(409, "USERNAME_MISSING", "这组凭据没有保存登录账号，未填充；请先在密码保险箱中补充账号。")
         return Credential(set_id, slot, username, self._vault.password(set_id, slot))
+
+    def record_login_result(self, set_id: str, slot: str, success: bool = True) -> Row:
+        """The slot becomes the one in use, and has worked now. When its password was changed stays as it was. A login that failed
+        changes neither."""
+        return self._vault.login_result(set_id, slot, success)
 
     def pins(self, host_port: str) -> list[Row]:
         """What the user has trusted there, one or none: ``host_port``, ``sha256``, ``cn``, ``pinned_at``, ``note``."""
@@ -204,10 +217,12 @@ class BrowserServices:
             if clean_url(url)[1] != origin:
                 raise endpoint_changed()
             address = url
-        return TabRequest(asset_id, endpoint_id, row["name"], address, origin, row["allow_http_autofill"] == 1, self._adapter(row))
+        adapter = self._adapter(row)
+        return TabRequest(asset_id, endpoint_id, row["name"], address, origin, row["allow_http_autofill"] == 1, adapter,
+                          auto_submit_allowed(row, adapter), row["adapter_id"] or "")
 
     @staticmethod
-    def _adapter(row: sqlite3.Row) -> Row:
+    def _adapter(row: Row) -> Row:
         if row["config_json"] is None:
             return BUILTIN_ADAPTERS.get(row["adapter_id"] or "", BUILTIN_ADAPTERS["generic_password"])
         try:
@@ -301,11 +316,11 @@ def _navigation(body: Row) -> tuple[str, str | None]:
 
 
 def _autofill(body: Row) -> AutofillRequest:
-    _only(body, "auth_slot", "username", "submit")
+    _only(body, "auth_slot", "username", "submit", "auto_triggered")
     slot = body.get("auth_slot") or None
     if slot not in (None, *SLOTS):
         raise invalid("槽位只能是 A 或 B。")
-    return AutofillRequest(slot, clean_text(body.get("username"), 128, "登录账号"), _flag(body, "submit", False))
+    return AutofillRequest(slot, clean_text(body.get("username"), 128, "登录账号"), _flag(body, "submit", False), _flag(body, "auto_triggered", False))
 
 
 def _decision(body: Row) -> tuple[bool, str | None, bool]:
@@ -327,12 +342,21 @@ def routes(browser: Callable[[], BrowserController], services: BrowserServices) 
             raise HostApiError(501, "EMBEDDED_BROWSER_UNAVAILABLE", status.get("reason") or NOT_HERE)
         return found
 
+    def clean() -> BrowserController:
+        """For what shows a tab or acts in one: nothing of what was open when the vault was locked."""
+        found = there()
+        services.ensure_clean()
+        return found
+
     def close(_body: Row, tab_id: str) -> Row:
         there().close_tab(tab_id)
         return {"closed": True}
 
     def layout(body: Row) -> Row:
-        there().set_layout(_layout(body))
+        found, wanted = there(), _layout(body)
+        if wanted.visible:  # to hide it is always right
+            services.ensure_clean()
+        found.set_layout(wanted)
         return {"ok": True}
 
     def clear(_body: Row) -> Row:
@@ -343,12 +367,12 @@ def routes(browser: Callable[[], BrowserController], services: BrowserServices) 
     return [
         ("GET", "/browser/status", lambda _body: browser().status()),
         ("GET", "/browser/tabs", lambda _body: browser().list_tabs()),
-        ("POST", "/browser/tabs", lambda body: there().open_tab(services.tab_request(body))),
-        ("POST", tab + "/activate", lambda _body, tab_id: there().activate(tab_id)),
-        ("POST", tab + "/navigate", lambda body, tab_id: there().navigate(tab_id, *_navigation(body))),
+        ("POST", "/browser/tabs", lambda body: clean().open_tab(services.tab_request(body))),
+        ("POST", tab + "/activate", lambda _body, tab_id: clean().activate(tab_id)),
+        ("POST", tab + "/navigate", lambda body, tab_id: clean().navigate(tab_id, *_navigation(body))),
         ("POST", tab + "/close", close),
-        ("POST", tab + "/autofill", lambda body, tab_id: there().autofill(tab_id, _autofill(body))),
-        ("POST", tab + "/tofu-decision", lambda body, tab_id: there().tofu_decision(tab_id, *_decision(body))),
+        ("POST", tab + "/autofill", lambda body, tab_id: clean().autofill(tab_id, _autofill(body))),
+        ("POST", tab + "/tofu-decision", lambda body, tab_id: clean().tofu_decision(tab_id, *_decision(body))),
         ("POST", "/browser/layout", layout),
         ("POST", "/browser/clear-all", clear),
     ]
