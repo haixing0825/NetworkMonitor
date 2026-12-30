@@ -29,18 +29,28 @@ const trusting = ref(false);
 const sshResponse = ref<SshSessionResponse | null>(props.tab.sshState ?? null);
 const errorText = ref("");
 const wsConnected = ref(false);
+const vaultLockedClosed = ref(false);
+const normalEnded = ref(false);
 
 let terminal: XTerm | null = null;
 let fitAddon: FitAddon | null = null;
 let ws: WebSocket | null = null;
 let resizeObserver: ResizeObserver | null = null;
+const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 
 const altSlot = computed<"A" | "B">(() => (props.tab.activeSlot === "A" ? "B" : "A"));
 
 const statusBadge = computed(() => {
   const st = props.tab.status;
-  if (st === "ready" && wsConnected.value) return { text: "已连接", cls: "sb-ok" };
-  if (st === "connecting" || connecting.value) return { text: "连接中…", cls: "sb-info" };
+  const connected = wsConnected.value;
+  const isConnecting = connecting.value;
+  const lockedClosed = vaultLockedClosed.value;
+  const endedNormally = normalEnded.value;
+  if (isConnecting) return { text: "连接中…", cls: "sb-info" };
+  if (lockedClosed) return { text: "保险箱已锁定", cls: "sb-warn" };
+  if (endedNormally) return { text: "已正常结束", cls: "sb-muted" };
+  if (st === "ready" && connected) return { text: "已连接", cls: "sb-ok" };
+  if (st === "connecting") return { text: "连接中…", cls: "sb-info" };
   if (st === "tofu") return { text: "等待确认主机密钥", cls: "sb-warn" };
   if (st === "auth_failed") return { text: "认证失败（已停机）", cls: "sb-danger" };
   if (st === "error") return { text: "连接异常", cls: "sb-danger" };
@@ -104,7 +114,7 @@ function initXterm(): void {
     fitTerminal();
     terminal.onData((data) => {
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(data);
+        ws.send(utf8Encoder ? utf8Encoder.encode(data) : data);
       }
     });
   } catch {
@@ -116,6 +126,8 @@ function initXterm(): void {
 
 async function connectWebSocket(res: SshSessionResponse): Promise<void> {
   teardownSocket();
+  vaultLockedClosed.value = false;
+  normalEnded.value = false;
   if (!res.ws_path || !res.ws_ticket) {
     props.tab.status = "ready";
     return;
@@ -125,6 +137,7 @@ async function connectWebSocket(res: SshSessionResponse): Promise<void> {
     const sep = res.ws_path.includes("?") ? "&" : "?";
     const fullUrl = `${wsBase}${res.ws_path}${sep}ticket=${encodeURIComponent(res.ws_ticket)}`;
     ws = new WebSocket(fullUrl);
+    ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       wsConnected.value = true;
       props.tab.status = "ready";
@@ -137,18 +150,57 @@ async function connectWebSocket(res: SshSessionResponse): Promise<void> {
       terminal?.focus();
     };
     ws.onmessage = (event) => {
-      if (typeof event.data === "string") {
-        terminal?.write(event.data);
-      } else if (event.data instanceof ArrayBuffer) {
-        terminal?.write(new Uint8Array(event.data));
+      const payload = event.data;
+      if (typeof payload === "string") {
+        if (payload.startsWith("{")) {
+          try {
+            const ctrl = JSON.parse(payload) as { type?: string };
+            if (ctrl && ctrl.type === "pong") return;
+          } catch {
+            // Not a control frame; write as terminal output
+          }
+        }
+        terminal?.write(payload);
+      } else if (payload instanceof ArrayBuffer) {
+        terminal?.write(new Uint8Array(payload));
+      } else if (ArrayBuffer.isView(payload)) {
+        terminal?.write(new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength));
+      } else if (typeof Blob !== "undefined" && payload instanceof Blob) {
+        if (typeof payload.arrayBuffer === "function") {
+          void payload.arrayBuffer().then((buf) => {
+            terminal?.write(new Uint8Array(buf));
+          });
+        } else if (typeof FileReader !== "undefined") {
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (reader.result instanceof ArrayBuffer) {
+              terminal?.write(new Uint8Array(reader.result));
+            }
+          };
+          reader.readAsArrayBuffer(payload);
+        }
       }
     };
     ws.onerror = () => {
       errorText.value = "终端 WebSocket 连接出现异常";
       props.tab.status = "error";
     };
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       wsConnected.value = false;
+      const code = typeof event?.code === "number" ? event.code : 0;
+      if (code === 4423) {
+        vaultLockedClosed.value = true;
+        props.tab.status = "closed";
+        errorText.value = "保险箱已锁定，SSH 会话已安全断开，请重新解锁保险箱后再连接";
+        terminal?.writeln("\r\n\x1b[33m[保险箱已锁定，SSH 会话已安全断开，请重新解锁保险箱后再连接]\x1b[0m");
+        return;
+      }
+      if (code === 1000) {
+        normalEnded.value = true;
+        props.tab.status = "closed";
+        terminal?.writeln("\r\n\x1b[32m[SSH 会话已正常结束]\x1b[0m");
+        return;
+      }
       if (props.tab.status === "ready") {
         props.tab.status = "closed";
         terminal?.writeln("\r\n\x1b[33m[会话已断开]\x1b[0m");
@@ -165,6 +217,8 @@ async function applySshResponse(res: SshSessionResponse): Promise<void> {
   props.tab.sshState = res;
   props.tab.sshSessionId = res.ssh_session_id;
   errorText.value = "";
+  vaultLockedClosed.value = false;
+  normalEnded.value = false;
 
   if (res.auth_slot_used === "A" || res.auth_slot_used === "B") {
     props.tab.activeSlot = res.auth_slot_used;
@@ -192,6 +246,8 @@ async function startSession(slot: "A" | "B" | "key" = props.tab.activeSlot): Pro
   if (connecting.value) return;
   connecting.value = true;
   errorText.value = "";
+  vaultLockedClosed.value = false;
+  normalEnded.value = false;
   props.tab.status = "connecting";
   teardownSocket();
 
@@ -360,6 +416,27 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Vault Locked (WS 4423) Safe Disconnect Banner -->
+    <div
+      v-else-if="vaultLockedClosed"
+      class="ssh-alert-bar warn"
+      role="alert"
+      data-test="ssh-vault-locked-banner"
+    >
+      <div class="sab-copy">
+        <AlertTriangle :size="15" aria-hidden="true" />
+        <span>保险箱已锁定，SSH 会话已安全断开，请重新解锁保险箱后再连接</span>
+      </div>
+      <div class="sab-actions">
+        <NmButton size="sm" variant="primary" data-test="ssh-unlock-vault-btn" @click="sessions.toggleCredDock(true)">
+          解锁保险箱
+        </NmButton>
+        <NmButton size="sm" data-test="ssh-reconnect-after-unlock-btn" @click="startSession(tab.activeSlot)">
+          重新连接
+        </NmButton>
+      </div>
+    </div>
+
     <!-- Generic error bar -->
     <div v-else-if="errorText" class="ssh-alert-bar warn" role="alert" data-test="ssh-error-bar">
       <div class="sab-copy">
@@ -454,6 +531,14 @@ onBeforeUnmount(() => {
         :asset-name="tab.title"
       />
     </div>
+
+    <!-- Gentle Idle-Lock Notice Status Strip (M2) -->
+    <footer class="ssh-status-bar" data-test="ssh-status-bar">
+      <span class="ssb-notice" data-test="ssh-idle-lock-notice">
+        注：10 分钟无键盘输入将自动锁定保险箱并断开会话
+      </span>
+      <span class="ssb-meta num">凭据槽位 {{ tab.activeSlot }}</span>
+    </footer>
   </div>
 </template>
 
@@ -676,5 +761,31 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.ssh-status-bar {
+  height: 26px;
+  min-height: 26px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.ssb-notice {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ssb-meta {
+  flex-shrink: 0;
+  color: var(--ink-muted, var(--ink-secondary));
 }
 </style>

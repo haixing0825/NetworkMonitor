@@ -1,6 +1,8 @@
 import { ApiError, extractApiErrorInfo, isReadonlyMode } from "./client";
 import { localV44Api } from "./localV44";
 import type {
+  BrowserAutofillRequest,
+  BrowserCertInfo,
   BrowserLayoutPayload,
   BrowserStatusResponse,
   BrowserTabCreateRequest,
@@ -12,6 +14,7 @@ import type {
   ExpiringCredentialItem,
   HostImportUploadResponse,
   RevealPasswordResponse,
+  SessionBannerState,
   SshSessionCreateRequest,
   SshSessionInfo,
   SshSessionResponse,
@@ -219,6 +222,181 @@ async function hostRequest<T>(method: string, path: string, options: HostRequest
   return payload as T;
 }
 
+const KNOWN_BANNER_STATES: ReadonlySet<SessionBannerState> = new Set([
+  "IDLE",
+  "LOADING",
+  "DETECTING_FORM",
+  "TLS_SELF_SIGNED_FIRST",
+  "TLS_FINGERPRINT_CHANGED",
+  "HTTP_PLAINTEXT_WARN",
+  "NO_CREDENTIAL",
+  "VAULT_LOCKED",
+  "FILLED_WAIT_CAPTCHA",
+  "FILLED_WAIT_SUBMIT",
+  "LOGIN_FAILED_AUTH",
+  "LOGIN_SUCCEEDED",
+  "FORM_UNRECOGNIZED",
+  "ADAPTER_NO_MATCH",
+]);
+
+function certStateToBanner(cert?: BrowserCertInfo | null): SessionBannerState | null {
+  if (!cert) return null;
+  const st = String(cert.state ?? "").trim().toUpperCase();
+  if (
+    cert.fingerprint_changed ||
+    st === "CERT_CHANGED" ||
+    st === "CERT_FINGERPRINT_CHANGED" ||
+    st === "TLS_FINGERPRINT_CHANGED" ||
+    st === "FINGERPRINT_CHANGED"
+  ) {
+    return "TLS_FINGERPRINT_CHANGED";
+  }
+  if (
+    cert.self_signed ||
+    st === "FIRST_VISIT" ||
+    st === "CERT_SELF_SIGNED_FIRST" ||
+    st === "TLS_SELF_SIGNED_FIRST"
+  ) {
+    return "TLS_SELF_SIGNED_FIRST";
+  }
+  return null;
+}
+
+export function normalizeBannerState(
+  raw?: string | null,
+  url?: string,
+  cert?: BrowserCertInfo | null,
+): SessionBannerState {
+  const s = String(raw ?? "").trim().toUpperCase();
+  if (s === "CERT_SELF_SIGNED_FIRST" || s === "FIRST_VISIT") return "TLS_SELF_SIGNED_FIRST";
+  if (s === "CERT_FINGERPRINT_CHANGED" || s === "CERT_CHANGED" || s === "FINGERPRINT_CHANGED") {
+    return "TLS_FINGERPRINT_CHANGED";
+  }
+  if (KNOWN_BANNER_STATES.has(s as SessionBannerState)) {
+    if (s === "IDLE") {
+      const fromCert = certStateToBanner(cert);
+      if (fromCert) return fromCert;
+    }
+    return s as SessionBannerState;
+  }
+  const fromCert = certStateToBanner(cert);
+  if (fromCert) return fromCert;
+  if (url && url.toLowerCase().startsWith("http://")) return "HTTP_PLAINTEXT_WARN";
+  return "IDLE";
+}
+
+export function normalizeBrowserCert(raw: unknown): BrowserCertInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const cn = (rec.cn ?? rec.subject ?? null) as string | null;
+  const state = (rec.state ?? null) as string | null;
+  const stUpper = String(state ?? "").trim().toUpperCase();
+  const fingerprintChanged =
+    Boolean(rec.fingerprint_changed) ||
+    stUpper === "CERT_CHANGED" ||
+    stUpper === "CERT_FINGERPRINT_CHANGED" ||
+    stUpper === "TLS_FINGERPRINT_CHANGED" ||
+    stUpper === "FINGERPRINT_CHANGED";
+  const selfSigned =
+    Boolean(rec.self_signed) ||
+    stUpper === "FIRST_VISIT" ||
+    stUpper === "CERT_SELF_SIGNED_FIRST" ||
+    stUpper === "TLS_SELF_SIGNED_FIRST";
+  return {
+    ...(rec.host_port !== undefined ? { host_port: String(rec.host_port) } : {}),
+    cn,
+    subject: cn,
+    ...(rec.issuer !== undefined ? { issuer: String(rec.issuer) } : {}),
+    sha256: String(rec.sha256 ?? ""),
+    expected_sha256: (rec.expected_sha256 ?? null) as string | null,
+    state,
+    ...(rec.valid_from !== undefined ? { valid_from: (rec.valid_from as string | null) ?? null } : {}),
+    ...(rec.valid_to !== undefined ? { valid_to: (rec.valid_to as string | null) ?? null } : {}),
+    self_signed: selfSigned,
+    fingerprint_changed: fingerprintChanged,
+  };
+}
+
+export function normalizeBrowserTab(raw: unknown): BrowserTabResponse {
+  const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const rawBanner =
+    rec.banner && typeof rec.banner === "object" ? (rec.banner as Record<string, unknown>) : null;
+  const hasCertField = "certificate" in rec || "cert_info" in rec;
+  const cert = hasCertField ? normalizeBrowserCert(rec.certificate ?? rec.cert_info) : undefined;
+  const rawState = rawBanner?.state ?? rec.banner_state ?? rec.state;
+  const rawMessage = rawBanner?.message ?? rec.banner_message ?? rec.message;
+  const rawWarnings = Array.isArray(rawBanner?.warnings)
+    ? rawBanner.warnings.map(String)
+    : Array.isArray(rec.warnings)
+      ? rec.warnings.map(String)
+      : Array.isArray(rec.banner_warnings)
+        ? rec.banner_warnings.map(String)
+        : [];
+  const url = typeof rec.url === "string" ? rec.url : undefined;
+
+  let normalizedState: SessionBannerState | undefined;
+  if (rawState !== undefined && rawState !== null && String(rawState).trim() !== "") {
+    normalizedState = normalizeBannerState(String(rawState), url, cert ?? null);
+  } else if (cert) {
+    const derived = certStateToBanner(cert);
+    if (derived) normalizedState = derived;
+  }
+
+  const bannerMessage = rawMessage !== undefined && rawMessage !== null ? String(rawMessage) : undefined;
+
+  const out: BrowserTabResponse = {
+    ...(rec as unknown as BrowserTabResponse),
+    tab_id: String(rec.tab_id ?? ""),
+  };
+
+  if (normalizedState !== undefined) {
+    out.banner_state = normalizedState;
+    out.banner = {
+      ...(rawBanner ?? {}),
+      state: normalizedState,
+      ...(bannerMessage !== undefined ? { message: bannerMessage } : {}),
+      warnings: rawWarnings,
+    };
+  }
+  if (bannerMessage !== undefined) {
+    out.banner_message = bannerMessage;
+  }
+  if (rawBanner?.warnings !== undefined || rec.warnings !== undefined || rec.banner_warnings !== undefined) {
+    out.banner_warnings = rawWarnings;
+    out.warnings = rawWarnings;
+  }
+  if (hasCertField) {
+    out.cert_info = cert ?? null;
+    out.certificate = cert ?? null;
+  }
+  return out;
+}
+
+export function normalizeBrowserStatus(raw: BrowserStatusResponse): BrowserStatusResponse {
+  const version = raw.engine_version ?? raw.runtime_version ?? null;
+  return {
+    ...raw,
+    engine_version: version,
+    runtime_version: version,
+  };
+}
+
+export function normalizeCertPin(raw: unknown): CertPinEntry {
+  const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const inner = rec.pin && typeof rec.pin === "object" ? (rec.pin as Record<string, unknown>) : rec;
+  const cn = (inner.cn ?? inner.subject ?? null) as string | null;
+  const pinnedAt = (inner.pinned_at ?? inner.trusted_at ?? null) as string | null;
+  return {
+    host_port: String(inner.host_port ?? ""),
+    sha256: String(inner.sha256 ?? ""),
+    cn,
+    subject: cn,
+    pinned_at: pinnedAt,
+    trusted_at: pinnedAt,
+    ...(inner.note !== undefined ? { note: (inner.note as string | null) ?? null } : {}),
+  };
+}
+
 export const sessionHostApi = {
   getVaultStatus(): Promise<VaultStatusResponse> {
     return hostRequest<VaultStatusResponse>("GET", "/api/host/vault/status");
@@ -420,12 +598,21 @@ export const sessionHostApi = {
   },
 
   // --- V4.4 Phase 2: Native multi-WebView2 browser control ------------------
-  getBrowserStatus(): Promise<BrowserStatusResponse> {
-    return hostRequest<BrowserStatusResponse>("GET", "/api/host/browser/status");
+  async getBrowserStatus(): Promise<BrowserStatusResponse> {
+    const res = await hostRequest<BrowserStatusResponse>("GET", "/api/host/browser/status");
+    return normalizeBrowserStatus(res);
   },
 
-  createBrowserTab(body: BrowserTabCreateRequest): Promise<BrowserTabResponse> {
-    return hostRequest<BrowserTabResponse>("POST", "/api/host/browser/tabs", { body });
+  async createBrowserTab(body: BrowserTabCreateRequest): Promise<BrowserTabResponse> {
+    const payload: BrowserTabCreateRequest = {
+      asset_id: String(body.asset_id),
+      endpoint_id: String(body.endpoint_id),
+    };
+    if (body.url !== undefined && body.url !== "") {
+      payload.url = String(body.url);
+    }
+    const res = await hostRequest<BrowserTabResponse>("POST", "/api/host/browser/tabs", { body: payload });
+    return normalizeBrowserTab(res);
   },
 
   async listBrowserTabs(): Promise<BrowserTabResponse[]> {
@@ -433,26 +620,35 @@ export const sessionHostApi = {
       "GET",
       "/api/host/browser/tabs",
     );
-    return Array.isArray(res) ? res : (res.items ?? []);
+    const items = Array.isArray(res) ? res : (res.items ?? []);
+    return items.map(normalizeBrowserTab);
   },
 
-  activateBrowserTab(tabId: string): Promise<BrowserTabResponse | { ok?: boolean }> {
-    return hostRequest<BrowserTabResponse | { ok?: boolean }>(
+  async activateBrowserTab(tabId: string): Promise<BrowserTabResponse | { ok?: boolean }> {
+    const res = await hostRequest<BrowserTabResponse | { ok?: boolean }>(
       "POST",
       `/api/host/browser/tabs/${encodeURIComponent(tabId)}/activate`,
       { body: {} },
     );
+    if (res && typeof res === "object" && ("tab_id" in res || "banner" in res || "banner_state" in res)) {
+      return normalizeBrowserTab(res);
+    }
+    return res;
   },
 
-  navigateBrowserTab(
+  async navigateBrowserTab(
     tabId: string,
     action: "back" | "forward" | "reload",
   ): Promise<BrowserTabResponse | { ok?: boolean }> {
-    return hostRequest<BrowserTabResponse | { ok?: boolean }>(
+    const res = await hostRequest<BrowserTabResponse | { ok?: boolean }>(
       "POST",
       `/api/host/browser/tabs/${encodeURIComponent(tabId)}/navigate`,
       { body: { action } },
     );
+    if (res && typeof res === "object" && ("tab_id" in res || "banner" in res || "banner_state" in res)) {
+      return normalizeBrowserTab(res);
+    }
+    return res;
   },
 
   closeBrowserTab(tabId: string): Promise<{ closed?: boolean; ok?: boolean }> {
@@ -463,36 +659,66 @@ export const sessionHostApi = {
     );
   },
 
-  autofillBrowserTab(
+  async autofillBrowserTab(
     tabId: string,
-    body: { slot?: "A" | "B"; auto_submit?: boolean; user_triggered: true },
+    body: BrowserAutofillRequest,
   ): Promise<BrowserTabResponse> {
-    return hostRequest<BrowserTabResponse>(
+    const payload: Record<string, unknown> = {
+      submit: Boolean(body.submit),
+    };
+    if (body.auth_slot === "A" || body.auth_slot === "B") {
+      payload.auth_slot = body.auth_slot;
+    }
+    if (body.username !== undefined && body.username !== "") {
+      payload.username = String(body.username);
+    }
+    const res = await hostRequest<BrowserTabResponse>(
       "POST",
       `/api/host/browser/tabs/${encodeURIComponent(tabId)}/autofill`,
+      { body: payload },
+    );
+    return normalizeBrowserTab(res);
+  },
+
+  async submitTofuDecision(
+    tabId: string,
+    body: { decision: "trust" | "reject"; sha256: string; accept_change: boolean },
+  ): Promise<BrowserTabResponse> {
+    const res = await hostRequest<BrowserTabResponse>(
+      "POST",
+      `/api/host/browser/tabs/${encodeURIComponent(tabId)}/tofu-decision`,
       {
         body: {
-          ...(body.slot ? { slot: body.slot } : {}),
-          auto_submit: Boolean(body.auto_submit),
-          user_triggered: true,
+          decision: body.decision === "trust" ? "trust" : "reject",
+          sha256: String(body.sha256 ?? ""),
+          accept_change: Boolean(body.accept_change),
         },
       },
     );
-  },
-
-  submitTofuDecision(
-    tabId: string,
-    body: { decision: "trust" | "cancel"; sha256: string },
-  ): Promise<BrowserTabResponse> {
-    return hostRequest<BrowserTabResponse>(
-      "POST",
-      `/api/host/browser/tabs/${encodeURIComponent(tabId)}/tofu-decision`,
-      { body },
-    );
+    return normalizeBrowserTab(res);
   },
 
   updateBrowserLayout(body: BrowserLayoutPayload): Promise<{ ok?: boolean }> {
-    return hostRequest<{ ok?: boolean }>("POST", "/api/host/browser/layout", { body });
+    const payload: BrowserLayoutPayload = {
+      x: Number(body.x),
+      y: Number(body.y),
+      width: Number(body.width),
+      height: Number(body.height),
+      visible: Boolean(body.visible),
+      scale: Number.isFinite(body.scale) && body.scale > 0 ? Number(body.scale) : 1,
+      overlay_depth: Math.max(0, Math.trunc(Number(body.overlay_depth) || 0)),
+      dragging: Boolean(body.dragging),
+      dock_width: Math.max(0, Number(body.dock_width) || 0),
+      split:
+        body.split && body.split.enabled && body.split.tab_id
+          ? {
+              enabled: true,
+              tab_id: String(body.split.tab_id),
+              ratio: Number(body.split.ratio),
+            }
+          : null,
+    };
+    return hostRequest<{ ok?: boolean }>("POST", "/api/host/browser/layout", { body: payload });
   },
 
   clearAllBrowserSessions(): Promise<{ cleared?: boolean; ok?: boolean }> {
@@ -501,15 +727,37 @@ export const sessionHostApi = {
 
   async listCertPins(): Promise<CertPinEntry[]> {
     const res = await hostRequest<CertPinEntry[] | { items?: CertPinEntry[] }>("GET", "/api/host/certs/pins");
-    return Array.isArray(res) ? res : (res.items ?? []);
+    const items = Array.isArray(res) ? res : (res.items ?? []);
+    return items.map(normalizeCertPin);
   },
 
-  upsertCertPin(body: { host_port: string; sha256: string; subject?: string }): Promise<CertPinEntry> {
-    return hostRequest<CertPinEntry>("POST", "/api/host/certs/pins", { body });
+  async upsertCertPin(body: {
+    host_port: string;
+    sha256: string;
+    cn?: string;
+    accept_change?: boolean;
+  }): Promise<CertPinEntry> {
+    const payload: Record<string, unknown> = {
+      host_port: String(body.host_port),
+      sha256: String(body.sha256),
+      cn: String(body.cn ?? ""),
+    };
+    if (body.accept_change !== undefined) {
+      payload.accept_change = Boolean(body.accept_change);
+    }
+    const res = await hostRequest<CertPinEntry | { pin?: CertPinEntry }>("POST", "/api/host/certs/pins", {
+      body: payload,
+    });
+    return normalizeCertPin(res);
   },
 
-  deleteCertPin(hostPort: string): Promise<{ deleted?: boolean }> {
-    return hostRequest<{ deleted?: boolean }>("DELETE", `/api/host/certs/pins/${encodeURIComponent(hostPort)}`);
+  async deleteCertPin(hostPort: string): Promise<{ revoked?: boolean; deleted?: boolean }> {
+    const res = await hostRequest<{ revoked?: boolean; deleted?: boolean }>(
+      "DELETE",
+      `/api/host/certs/pins/${encodeURIComponent(hostPort)}`,
+    );
+    const ok = Boolean(res?.revoked ?? res?.deleted);
+    return { ...res, revoked: res?.revoked ?? ok, deleted: res?.deleted ?? ok };
   },
 
   // --- V4.4 Phase 2: Embedded SSH terminal (Windows & Kylin) ----------------
@@ -530,13 +778,22 @@ export const sessionHostApi = {
 
   async listSshSessions(): Promise<SshSessionInfo[]> {
     const res = await hostRequest<SshSessionInfo[] | { items?: SshSessionInfo[] }>("GET", "/api/host/ssh/sessions");
-    return Array.isArray(res) ? res : (res.items ?? []);
+    const items = Array.isArray(res) ? res : (res.items ?? []);
+    return items.map((item) => {
+      const startedAt = item.started_at ?? item.created_at;
+      return {
+        ...item,
+        ...(startedAt !== undefined ? { started_at: startedAt, created_at: startedAt } : {}),
+      };
+    });
   },
 
-  deleteSshSession(sessionId: string): Promise<{ deleted?: boolean; ok?: boolean }> {
-    return hostRequest<{ deleted?: boolean; ok?: boolean }>(
+  async deleteSshSession(sessionId: string): Promise<{ closed?: boolean; deleted?: boolean; ok?: boolean }> {
+    const res = await hostRequest<{ closed?: boolean; deleted?: boolean; ok?: boolean }>(
       "DELETE",
       `/api/host/ssh/sessions/${encodeURIComponent(sessionId)}`,
     );
+    const ok = Boolean(res?.closed ?? res?.deleted ?? res?.ok);
+    return { ...res, closed: res?.closed ?? ok, deleted: res?.deleted ?? ok };
   },
 };

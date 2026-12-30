@@ -197,7 +197,7 @@ export async function launchExternalClient(opts: LaunchOptions): Promise<Launche
   const wantExternal = opts.mode === "external";
 
   const extCapKey = capabilityKeyForProtocol(effectiveProtocol, opts.legacyKind);
-  if ((wantExternal || !canEmbeddedForProto) && !caps.isSupported(extCapKey)) {
+  if ((wantExternal || (!canEmbeddedForProto && opts.mode !== "embedded")) && !caps.isSupported(extCapKey)) {
     const reason = caps.degradedMessage(extCapKey);
     showToast(reason || "当前环境暂不支持该外部启动方式", "error");
     return null;
@@ -263,6 +263,23 @@ export async function launchExternalClient(opts: LaunchOptions): Promise<Launche
             message: tabRes.message || res.message,
           };
         }
+        return res;
+      }
+
+      if (res.mode === "unavailable") {
+        const reason = String(res.degraded_reason || "").trim();
+        let msg = String(res.message || "").trim();
+        if (!msg) {
+          msg = reason ? `${reason}，请改用外部方式打开` : "当前环境暂不支持内置方式打开，请改用外部方式打开";
+        } else {
+          if (reason && !msg.includes(reason)) {
+            msg = `${reason}（${msg}）`;
+          }
+          if (!msg.includes("外部")) {
+            msg = `${msg}，请改用外部方式打开`;
+          }
+        }
+        showToast(msg, "info");
         return res;
       }
 
