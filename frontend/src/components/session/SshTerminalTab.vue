@@ -712,7 +712,7 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 .tofu-danger-sub {
-  color: var(--danger);
+  color: var(--danger-sub-ink, var(--danger));
   font-weight: 600;
 }
 .tofu-ico.warn { color: var(--warn); flex-shrink: 0; }
@@ -731,7 +731,7 @@ onBeforeUnmount(() => {
   margin-bottom: 3px;
 }
 .danger-text {
-  color: var(--danger);
+  color: var(--danger-sub-ink, var(--danger));
   font-weight: 600;
 }
 
@@ -746,22 +746,10 @@ onBeforeUnmount(() => {
   word-break: break-all;
 }
 .danger-fp {
-  background: var(--danger-bg);
-  border-color: var(--danger-border);
-  color: #A8071A;
+  background: var(--danger-fp-bg, var(--danger-bg));
+  border-color: var(--danger-fp-border, var(--danger-border));
+  color: var(--danger-fp-ink, #A8071A);
   font-weight: 600;
-}
-:global(.theme-dark) .tofu-danger-sub,
-:global([data-theme="dark"]) .tofu-danger-sub,
-:global(.theme-dark) .danger-text,
-:global([data-theme="dark"]) .danger-text {
-  color: #FF8A80;
-}
-:global(.theme-dark) .danger-fp,
-:global([data-theme="dark"]) .danger-fp {
-  background: rgba(255, 69, 58, 0.18);
-  border-color: rgba(255, 105, 97, 0.55);
-  color: #FFD0CC;
 }
 
 .tofu-desc {

@@ -613,7 +613,7 @@ function switchToTextImport(): void {
             <thead>
               <tr>
                 <th style="width: 48px">行号</th>
-                <th style="width: 200px; min-width: 180px">设备名称</th>
+                <th style="width: 220px; min-width: 200px">设备名称</th>
                 <th style="width: 156px; min-width: 136px">管理地址 / IP</th>
                 <th style="width: 164px; min-width: 160px">处理策略</th>
                 <th style="min-width: 200px">冲突说明 / 凭据槽位确认</th>

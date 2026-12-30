@@ -23,6 +23,10 @@
   --danger: #D70015;
   --danger-bg: #FFF1F0;
   --danger-border: rgba(215, 0, 21, 0.22);
+  --danger-fp-bg: #FFF1F0;
+  --danger-fp-border: rgba(215, 0, 21, 0.22);
+  --danger-fp-ink: #A8071A;
+  --danger-sub-ink: #D70015;
   --warn: #B25000;
   --warn-bg: #FFF8EB;
   --suppressed: #6E56CF;
@@ -76,6 +80,10 @@
   --danger: #FF453A;
   --danger-bg: rgba(255, 69, 58, 0.11);
   --danger-border: rgba(255, 69, 58, 0.3);
+  --danger-fp-bg: rgba(255, 69, 58, 0.18);
+  --danger-fp-border: rgba(255, 105, 97, 0.55);
+  --danger-fp-ink: #FFD0CC;
+  --danger-sub-ink: #FF8A80;
   --warn: #FF9F0A;
   --warn-bg: rgba(255, 159, 10, 0.1);
   --suppressed: #BF5AF2;

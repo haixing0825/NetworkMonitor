@@ -1165,7 +1165,7 @@ tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px;
 @media (max-width: 1400px) {
   .targets-filter-bar { gap: 6px; }
   .targets-filter-bar .toolbar-right { gap: 6px; }
-  .targets-filter-bar .targets-search-box { flex: 1 1 156px; min-width: 136px; max-width: 204px; }
+  .targets-filter-bar .targets-search-box { flex: 1 1 170px; min-width: 150px; max-width: 224px; }
   .targets-filter-bar .apple-select { padding: 0 22px 0 8px; font-size: 12.5px; max-width: 112px; }
   .targets-filter-bar :deep(.nm-btn) { padding: 0 10px; font-size: 12.5px; }
 }
