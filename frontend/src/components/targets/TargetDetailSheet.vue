@@ -46,7 +46,7 @@ const props = withDefaults(
   { readonlyMode: () => isReadonlyMode(), onSaveQuickMeta: undefined },
 );
 const open = defineModel<boolean>("open", { default: false });
-const emit = defineEmits<{ edit: [target: TargetRow]; replace: [target: TargetRow]; claim: [target: TargetRow]; credentials: [target: TargetRow] }>();
+const emit = defineEmits<{ edit: [target: TargetRow]; endpoints: [target: TargetRow]; replace: [target: TargetRow]; claim: [target: TargetRow]; credentials: [target: TargetRow] }>();
 
 const store = useMonitorStore();
 const hours = ref("24");
@@ -279,6 +279,7 @@ defineExpose({ startDiag: (kind: "ping" | "traceroute") => terminal.value?.start
     <template v-if="!readonlyMode && row" #actions>
       <NmButton size="sm" variant="primary" @click="launchPrimary">一键外部登录</NmButton>
       <NmButton size="sm" @click="emit('credentials', row)">双密码凭据</NmButton>
+      <NmButton size="sm" data-test="detail-edit-endpoints" @click="emit('endpoints', row)">登录入口配置</NmButton>
       <NmButton size="sm" @click="emit('edit', row)">编辑目标</NmButton>
       <NmButton size="sm" @click="launch('ssh')">SSH 终端</NmButton>
       <NmButton size="sm" @click="launch('rdp')">远程桌面</NmButton>

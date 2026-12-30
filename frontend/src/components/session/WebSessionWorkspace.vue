@@ -34,8 +34,10 @@ const stageRowRef = ref<HTMLDivElement | null>(null);
 const viewportRef = ref<HTMLDivElement | null>(null);
 const inlineCredStripOpen = ref(false);
 const busyNav = ref(false);
-const busyAutofill = ref(false);
+const busyAutofillTabIds = ref<Set<string>>(new Set());
 const busyTofu = ref(false);
+
+const busyAutofill = computed(() => Boolean(activeTab.value && busyAutofillTabIds.value.has(activeTab.value.id)));
 
 let resizeObserver: ResizeObserver | null = null;
 let pointerMoveCleanup: (() => void) | null = null;
@@ -137,12 +139,17 @@ function measureAndReportBounds(immediate = false): void {
 }
 
 async function navigate(action: "back" | "forward" | "reload"): Promise<void> {
-  if (!activeTab.value || busyNav.value) return;
+  const current = activeTab.value;
+  if (!current || busyNav.value) return;
+  const targetTabId = current.id;
   busyNav.value = true;
   try {
-    const res = await sessionHostApi.navigateBrowserTab(activeTab.value.id, action);
+    const res = await sessionHostApi.navigateBrowserTab(targetTabId, action);
     if (res && "tab_id" in res) {
-      sessions.applyBrowserTabResponse(activeTab.value, res);
+      const targetTab = sessions.tabs.value.find((t) => t.id === targetTabId);
+      if (targetTab) {
+        sessions.applyBrowserTabResponse(targetTab, res);
+      }
     }
   } catch (err) {
     toastError(err, "页面导航操作失败");
@@ -152,22 +159,35 @@ async function navigate(action: "back" | "forward" | "reload"): Promise<void> {
 }
 
 async function triggerAutofill(slot: "A" | "B"): Promise<void> {
-  if (!activeTab.value || busyAutofill.value) return;
-  busyAutofill.value = true;
+  const current = activeTab.value;
+  if (!current || busyAutofillTabIds.value.has(current.id)) return;
+  const targetTabId = current.id;
+  current.initialAutofillDone = true;
+  sessions.stopInitialAutofillPoll(targetTabId);
+
+  const nextBusy = new Set(busyAutofillTabIds.value);
+  nextBusy.add(targetTabId);
+  busyAutofillTabIds.value = nextBusy;
   try {
-    const res = await sessionHostApi.autofillBrowserTab(activeTab.value.id, {
+    // Strictly manual slot switch / refill: always submit: false and never auto_triggered.
+    const res = await sessionHostApi.autofillBrowserTab(targetTabId, {
       auth_slot: slot,
       submit: false,
     });
-    const usedSlot = res.auth_slot_used === "A" || res.auth_slot_used === "B" ? res.auth_slot_used : slot;
-    activeTab.value.activeSlot = usedSlot;
-    sessions.applyBrowserTabResponse(activeTab.value, res);
-    inlineCredStripOpen.value = false;
+    const updatedTab = sessions.applyAutofillResponse(targetTabId, res, slot);
+    const usedSlot =
+      updatedTab?.activeSlot ??
+      (res.auth_slot_used === "A" || res.auth_slot_used === "B" ? res.auth_slot_used : slot);
+    if (sessions.activeTab.value?.id === targetTabId) {
+      inlineCredStripOpen.value = false;
+    }
     showToast(`已使用槽位 ${usedSlot} 凭据重新填密`);
   } catch (err) {
     toastError(err, `切换槽位 ${slot} 填密失败`);
   } finally {
-    busyAutofill.value = false;
+    const afterBusy = new Set(busyAutofillTabIds.value);
+    afterBusy.delete(targetTabId);
+    busyAutofillTabIds.value = afterBusy;
   }
 }
 
@@ -184,19 +204,25 @@ function isFingerprintChangedCert(tab: SessionTab): boolean {
 }
 
 async function handleTofuDecision(decision: "trust" | "reject", explicitAcceptChange?: boolean): Promise<void> {
-  if (!activeTab.value || busyTofu.value) return;
-  const sha256 = activeTab.value.certInfo?.sha256 || "";
-  const isChanged = isFingerprintChangedCert(activeTab.value);
+  const current = activeTab.value;
+  if (!current || busyTofu.value) return;
+  const targetTabId = current.id;
+  const sha256 = current.certInfo?.sha256 || "";
+  const isChanged = isFingerprintChangedCert(current);
   const acceptChange = decision === "trust" ? Boolean(explicitAcceptChange ?? isChanged) : false;
   busyTofu.value = true;
   try {
-    const res = await sessionHostApi.submitTofuDecision(activeTab.value.id, {
+    const res = await sessionHostApi.submitTofuDecision(targetTabId, {
       decision,
       sha256,
       accept_change: acceptChange,
     });
-    sessions.applyBrowserTabResponse(activeTab.value, res);
+    const targetTab = sessions.tabs.value.find((t) => t.id === targetTabId);
+    if (targetTab) {
+      sessions.applyBrowserTabResponse(targetTab, res);
+    }
     if (decision === "trust") {
+      sessions.resumeInitialAutofillAfterTofu(targetTabId);
       showToast(acceptChange ? "已确认覆盖并固定新设备证书指纹" : "已信任并固定当前设备证书指纹");
     } else {
       showToast("已拒绝访问当前自签名/变更证书页面");

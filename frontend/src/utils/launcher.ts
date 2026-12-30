@@ -68,11 +68,18 @@ async function resolveEndpoint(
 ): Promise<{ endpointId: string; assetId?: string; protocol?: string; endpoint?: AssetEndpoint | null } | null> {
   const directEndpointId = String(opts.endpoint_id ?? "").trim();
   if (directEndpointId) {
-    const matched = findCachedLedgerAsset({ asset_id: opts.asset_id, target_key: opts.target_key });
+    const ledger = useLedgerAssets();
+    let matched = findCachedLedgerAsset({ asset_id: opts.asset_id, target_key: opts.target_key });
+    if (!matched) {
+      matched =
+        ledger.rawAssets.value.find((a) =>
+          (a.endpoints ?? []).some((e) => String(e.endpoint_id ?? "") === directEndpointId),
+        ) ?? null;
+    }
     const ep = matched?.endpoints?.find((e) => String(e.endpoint_id ?? "") === directEndpointId) ?? null;
     return {
       endpointId: directEndpointId,
-      assetId: opts.asset_id ? String(opts.asset_id).trim() || undefined : undefined,
+      assetId: (opts.asset_id ? String(opts.asset_id).trim() : "") || matched?.asset_id || undefined,
       protocol: opts.protocol || (ep ? endpointProtocol(ep) : undefined),
       endpoint: ep,
     };
@@ -231,6 +238,7 @@ export async function launchExternalClient(opts: LaunchOptions): Promise<Launche
           deviceType: opts.deviceType,
           adapter: res.adapter ?? null,
           allowHttpAutofill: Boolean(res.endpoint?.allow_http_autofill ?? resolved.endpoint?.allow_http_autofill),
+          autoSubmit: Boolean(res.endpoint?.auto_submit ?? resolved.endpoint?.auto_submit),
           background: opts.background,
         });
         if (!tabRes.ok) {

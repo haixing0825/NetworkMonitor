@@ -21,6 +21,7 @@ import { isReadonlyMode } from "../../api/client";
 import { HostNotRunningError, HostReloadRequiredError, sessionHostApi, VaultRateLimitError } from "../../api/sessionHost";
 import { useCapabilities } from "../../composables/capabilities";
 import { useLedgerAssets } from "../../composables/ledger";
+import { CREDENTIAL_META_REFRESH_EVENT } from "../../composables/sessions";
 import { showToast, toastError } from "../../composables/toast";
 import { useVault } from "../../composables/vault";
 import type { CredentialHistoryEntry, CredentialSetMeta, VaultRestoreInspectResponse } from "../../types/v44";
@@ -216,6 +217,13 @@ function onVisibilityChange(): void {
 
 function onWindowBlur(): void {
   clearRevealedPlaintext();
+}
+
+function onCredentialMetaRefresh(event: Event): void {
+  if (readonly || !open.value || vault.state.value !== "unlocked" || !props.assetId) return;
+  const detail = (event as CustomEvent<{ assetId?: string }>).detail;
+  if (detail?.assetId && detail.assetId !== props.assetId) return;
+  void loadSets();
 }
 
 async function loadVaultAndSets(): Promise<void> {
@@ -729,6 +737,7 @@ onMounted(() => {
   }
   if (typeof window !== "undefined") {
     window.addEventListener("blur", onWindowBlur);
+    window.addEventListener(CREDENTIAL_META_REFRESH_EVENT, onCredentialMetaRefresh);
   }
   if (open.value) {
     void loadVaultAndSets();
@@ -743,6 +752,7 @@ onBeforeUnmount(() => {
   }
   if (typeof window !== "undefined") {
     window.removeEventListener("blur", onWindowBlur);
+    window.removeEventListener(CREDENTIAL_META_REFRESH_EVENT, onCredentialMetaRefresh);
   }
 });
 </script>

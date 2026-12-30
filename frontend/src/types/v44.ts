@@ -65,6 +65,9 @@ export interface AssetEndpoint {
   username_hint?: string | null;
   is_primary?: boolean | 0 | 1;
   allow_http_autofill?: boolean | 0 | 1;
+  auto_submit?: boolean | 0 | 1;
+  adapter_id?: string | null;
+  auto_submit_eligible?: boolean;
   sort_order?: number;
   /** Compatibility fields (computed or legacy mocks). */
   protocol?: string;
@@ -84,6 +87,8 @@ export interface LedgerEndpointPayload {
   username_hint?: string;
   is_primary?: boolean;
   allow_http_autofill?: boolean;
+  auto_submit?: boolean;
+  adapter_id?: string | null;
   url?: string;
 }
 
@@ -274,6 +279,7 @@ export interface BrowserAutofillRequest {
   auth_slot?: "A" | "B";
   username?: string;
   submit: boolean;
+  auto_triggered?: boolean;
 }
 
 export interface BrowserTabResponse {
@@ -293,6 +299,9 @@ export interface BrowserTabResponse {
   move_focus?: boolean;
   warnings?: string[];
   auth_slot_used?: "A" | "B" | string | null;
+  auto_submit_allowed?: boolean;
+  credential_set_id?: string | null;
+  login_result_recorded?: boolean;
   certificate?: BrowserCertInfo | null;
   cert_info?: BrowserCertInfo | null;
   warning?: string | null;

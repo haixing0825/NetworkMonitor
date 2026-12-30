@@ -48,6 +48,11 @@ function sanitizeEndpointPayload(ep: LedgerEndpointPayload): Record<string, unkn
   if (ep.username_hint !== undefined) out.username_hint = String(ep.username_hint ?? "");
   if (ep.is_primary !== undefined) out.is_primary = Boolean(ep.is_primary);
   if (ep.allow_http_autofill !== undefined) out.allow_http_autofill = Boolean(ep.allow_http_autofill);
+  if (ep.auto_submit !== undefined) out.auto_submit = Boolean(ep.auto_submit);
+  if (ep.adapter_id !== undefined) {
+    const trimmed = ep.adapter_id === null ? "" : String(ep.adapter_id).trim();
+    out.adapter_id = trimmed ? trimmed : null;
+  }
   if (ep.url !== undefined && ep.url !== "") out.url = String(ep.url);
   return out;
 }
