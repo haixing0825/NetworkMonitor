@@ -59,6 +59,7 @@ CONFLICT_ACTIONS = ("use_ledger", "use_monitor")
 TARGET_FIELDS = frozenset(normalize_target({}))
 KEEP_LOG_DAYS = 30
 MAX_GROUP_ASSETS = 1000
+MAX_ROUND_GROUPS = 100
 
 
 def _adapters() -> Any:
@@ -104,6 +105,14 @@ def _groups(targets: list[Row]) -> dict[str, list[Row]]:
         if target.get("asset_id"):
             found.setdefault(str(target["asset_id"]), []).append(target)
     return found
+
+
+def _linked(asset: Any, checks: list[Row] | None) -> Row | None:
+    """Of the checks of an asset, the one it is compared with: wherever a conflict is shown, seen, decided or followed, it
+    must be this one. The first, if the linked one is gone; None: the asset is not monitored."""
+    if not checks:
+        return None
+    return next((check for check in checks if str(check.get("check_id") or "") == asset["monitor_check_id"]), checks[0])
 
 
 class LedgerService:
@@ -168,8 +177,9 @@ class LedgerService:
                 if (asset := present.get(asset_id)) is None:
                     self._insert_from(connection, asset_id, checks)
                     continue
-                link = self._link(asset, checks)
-                same = digest(checks[0]) if digest(checks[0]) == digest(dict(asset)) else asset["sync_digest"]
+                primary = _linked(asset, checks)
+                link = str(primary.get("check_id") or "")
+                same = digest(primary) if digest(primary) == digest(dict(asset)) else asset["sync_digest"]
                 if (link, same) != (asset["monitor_check_id"], asset["sync_digest"]):
                     connection.execute("UPDATE asset SET monitor_check_id = ?, sync_digest = ? WHERE asset_id = ?", (link, same, asset_id))
             for asset_id, asset in present.items():
@@ -179,11 +189,6 @@ class LedgerService:
                 if known.get("retired_at") and known["asset_id"] not in present and known["asset_id"] not in own:
                     self._insert(connection, known["asset_id"], {**derived(known), **four_fields(known), "archived": 1}, [], "", "",
                                  str(known.get("created_at") or now))
-
-    @staticmethod
-    def _link(asset: Any, checks: list[Row]) -> str:
-        ids = [str(check.get("check_id") or "") for check in checks]
-        return asset["monitor_check_id"] if asset["monitor_check_id"] in ids else ids[0]
 
     def targets_saved(self, before: list[Row], after: list[Row]) -> None:
         """After any save of the targets, outside the lock of the runtime. What was the same on both sides follows."""
@@ -205,15 +210,16 @@ class LedgerService:
                     if not checks:
                         connection.execute("UPDATE asset SET monitor_check_id = '' WHERE asset_id = ?", (asset_id,))
                         continue
-                    values: Row = {"monitor_check_id": self._link(asset, checks)}
-                    if digest(checks[0]) == digest(dict(asset)):
+                    primary, previous = _linked(asset, checks), _linked(asset, earlier)
+                    values: Row = {"monitor_check_id": str(primary.get("check_id") or "")}
+                    if digest(primary) == digest(dict(asset)):
                         values["sync_digest"] = digest(dict(asset))
-                    elif earlier is None or digest(earlier[0]) == asset["sync_digest"]:
+                    elif previous is None or digest(previous) == asset["sync_digest"]:
                         # Only what changed: the rest is the same, or was left different by ``acknowledge_conflicts``.
-                        was = four_fields(earlier[0]) if earlier else {}
-                        values.update({name: value for name, value in four_fields(checks[0]).items() if was.get(name) != value}, sync_digest=digest(checks[0]))
-                    if earlier:
-                        was, now = derived(earlier[0]), derived(checks[0])
+                        was = four_fields(previous) if previous else {}
+                        values.update({name: value for name, value in four_fields(primary).items() if was.get(name) != value}, sync_digest=digest(primary))
+                    if previous:
+                        was, now = derived(previous), derived(primary)
                         values.update({name: now[name] for name in was if was[name] != now[name] and asset[name] == was[name]})
                     self._update(connection, asset, values)
         except Exception:
@@ -454,8 +460,8 @@ class LedgerService:
         return found
 
     def _shown(self, assets: list[Any], endpoints: dict[str, list[Any]], *, detail: bool = False) -> list[Row]:
-        checks = {str(target.get("check_id") or ""): target for target in self.targets()}
-        primaries = {row["asset_id"]: checks[row["monitor_check_id"]] for row in assets if row["monitor_check_id"] in checks}
+        own = _groups(self.targets())
+        primaries = {row["asset_id"]: primary for row in assets if (primary := _linked(row, own.get(row["asset_id"]))) is not None}
         live, key = self._live(list(primaries.values())), self.runtime.database.target_key
         return [self._view(row, endpoints.get(row["asset_id"], []), (primary := primaries.get(row["asset_id"])),
                            live.get(key(primary)) if primary else None, detail=detail) for row in assets]
@@ -610,9 +616,10 @@ class LedgerService:
         asset_id, checks = asset["asset_id"], _groups(targets).get(asset["asset_id"])
         if not checks:
             return None, {}
-        there, changes = four_fields(checks[0]), item["fields"]
+        primary, changes = _linked(asset, checks), item["fields"]
+        there = four_fields(primary)
         four = {name: changes[name] for name in LEDGER_FIELDS if name in changes}
-        if digest(checks[0]) != asset["sync_digest"]:
+        if digest(primary) != asset["sync_digest"]:
             if action is None:
                 if four:
                     raise LedgerError(409, "SYNC_CONFLICT", "资产编号、位置、负责人或维保日期在监控目标中被另外修改过，请先选择以哪一边为准。",
@@ -659,10 +666,10 @@ class LedgerService:
         _only(body, "asset_ids")
         chosen, count = _asset_ids(body["asset_ids"]) if "asset_ids" in body else None, 0
         with self.targets_edit_lock:
-            checks = {str(target.get("check_id") or ""): target for target in self.targets()}
+            own = _groups(self.targets())
             with self.db.write() as connection:
-                for asset in connection.execute("SELECT * FROM asset WHERE monitor_check_id != ''").fetchall():
-                    primary = checks.get(asset["monitor_check_id"])
+                for asset in connection.execute("SELECT * FROM asset").fetchall():
+                    primary = _linked(asset, own.get(asset["asset_id"]))
                     if primary is None or digest(primary) == asset["sync_digest"] or (asset["archived"] if chosen is None else asset["asset_id"] not in chosen):
                         continue
                     self._update(connection, asset, {"sync_digest": digest(primary)})
@@ -697,6 +704,8 @@ class LedgerService:
             raise LedgerError(400, "INVALID_INPUT", "请填写巡检组名称并选择资产。")
         row = {"group_id": new_id(), **values, "created_at": now, "updated_at": now}
         with self.db.write() as connection:
+            if connection.execute("SELECT COUNT(*) FROM round_group").fetchone()[0] >= MAX_ROUND_GROUPS:
+                raise LedgerError(400, "INVALID_INPUT", f"巡检组最多 {MAX_ROUND_GROUPS} 个，请先删除不用的巡检组。")
             connection.execute("INSERT INTO round_group (group_id, name, asset_ids_json, created_at, updated_at) VALUES (:group_id, :name, :asset_ids_json, :created_at, :updated_at)", row)
         return self._round_group(row)
 

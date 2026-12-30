@@ -15,6 +15,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from app.core import capabilities, client_launcher
+from app.core.ledger_service import MAX_ROUND_GROUPS
 from app.session_host.autofill_policy import BUILTIN_ADAPTERS
 from app.utils.config import ConfigManager
 from app.web.security_shared import spa_content_security_policy
@@ -92,6 +93,19 @@ class RoundGroupTests(LedgerApi):
         self.call("PATCH", path, {}, 400)
         self.assertEqual(self.call("GET", "/round-groups")["items"], [group])
 
+    def test_there_can_be_only_so_many(self) -> None:
+        for number in range(MAX_ROUND_GROUPS - 1):
+            self.sql("INSERT INTO round_group (group_id, name, asset_ids_json, created_at, updated_at) VALUES (?, 'x', '[]', '2026-01-01', '2026-01-01')", f"{number:032x}")
+        last = self.create(name="最后一个", asset_ids=[SW])
+        answer = self.call("POST", "/round-groups", {"name": "多出的", "asset_ids": []}, 400)
+        self.assertEqual(answer["code"], "INVALID_INPUT")
+        self.assertIn(f"最多 {MAX_ROUND_GROUPS} 个", answer["detail"]["message"])
+        self.assertEqual(len(self.call("GET", "/round-groups")["items"]), MAX_ROUND_GROUPS)
+        path = f"/round-groups/{last['group_id']}"
+        self.assertEqual(self.call("PATCH", path, {"name": "仍可修改"})["group"]["name"], "仍可修改")
+        self.call("DELETE", path)
+        self.create(name="又有位置", asset_ids=[])
+
     def test_the_file_is_still_one_of_phase_1(self) -> None:
         self.create(name="早班", asset_ids=[SW])
         self.assertEqual(self.sql("PRAGMA user_version"), [(1,)])
@@ -158,6 +172,70 @@ class SeenConflictTests(LedgerApi):
         self.call("POST", "/conflicts/ack", {})
         self.rt.update_targets([{**target, "owner": "乙"} if target["asset_id"] == SW else target for target in self.ledger.targets()])
         self.assertEqual([self.asset(SW)[name] for name in ("owner", "location", "conflict")], ["乙", "A 柜", None])
+
+
+class LinkedCheckTests(LedgerApi):
+    """An asset with several checks, the linked one not being the first: what is shown, seen and written is all about that one."""
+    LINKED, OTHER = "1" * 32, "2" * 32
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.outside(lambda targets: [targets[1], targets[0], *targets[2:]])
+        self.assertEqual([target["check_id"] for target in self.config_targets()[:2]], [self.OTHER, self.LINKED])
+        self.assertEqual((self.asset(SW)["monitor"]["check_id"], self.asset(SW)["conflict"]), (self.LINKED, None))
+
+    def outside(self, change) -> None:
+        config = ConfigManager(self.root)
+        config.save_targets(change(config.load_targets()))
+        self.boot()
+
+    def moved(self, check_id: str) -> None:
+        self.outside(lambda targets: [{**target, "location": "外部位置"} if target["check_id"] == check_id else target for target in targets])
+
+    def patch(self, status: int = 200, **change) -> dict:
+        return self.call("PATCH", f"/assets/{SW}", {"revision": self.asset(SW)["revision"], **change}, status)
+
+    def test_after_a_conflict_was_seen_another_field_can_be_changed(self) -> None:
+        self.moved(self.LINKED)
+        self.assertEqual([field["field"] for field in self.asset(SW)["conflict"]["fields"]], ["location"])
+        self.assertEqual(self.patch(409, owner="乙")["code"], "SYNC_CONFLICT")
+        self.assertEqual(self.call("POST", "/conflicts/ack", {"asset_ids": [SW]}), {"ok": True, "acknowledged": 1})
+        self.patch(owner="乙")
+        self.assertEqual([self.asset(SW)[name] for name in ("owner", "location", "conflict")], ["乙", "A 柜", None])
+        self.assertEqual({(target["owner"], target["location"]) for target in self.config_targets()[:2]}, {("乙", "外部位置")})
+
+    def test_what_was_seen_is_not_told_again_after_a_restart(self) -> None:
+        self.moved(self.LINKED)
+        self.call("POST", "/conflicts/ack", {})
+        self.boot()
+        self.assertIsNone(self.asset(SW)["conflict"])
+        self.patch(owner="乙")
+
+    def test_after_a_conflict_was_seen_the_ledger_still_follows_the_monitoring(self) -> None:
+        self.moved(self.LINKED)
+        self.call("POST", "/conflicts/ack", {})
+        self.rt.update_targets([{**target, "owner": "乙"} if target["asset_id"] == SW else target for target in self.ledger.targets()])
+        self.assertEqual([self.asset(SW)[name] for name in ("owner", "location", "conflict")], ["乙", "A 柜", None])
+
+    def test_the_other_check_makes_no_conflict_that_nobody_can_see(self) -> None:
+        self.moved(self.OTHER)
+        self.assertIsNone(self.asset(SW)["conflict"])
+        self.patch(owner="乙")
+        self.assertEqual({(target["owner"], target["location"]) for target in self.config_targets()[:2]}, {("乙", "A 柜")})
+
+    def test_the_conflict_is_settled_with_the_linked_check(self) -> None:
+        self.moved(self.LINKED)
+        self.patch(conflict_action="use_monitor")
+        self.assertEqual((self.asset(SW)["location"], self.asset(SW)["conflict"]), ("外部位置", None))
+        self.assertEqual({target["location"] for target in self.config_targets()[:2]}, {"外部位置"})
+
+    def test_without_the_linked_check_the_first_one_counts(self) -> None:
+        self.moved(self.OTHER)
+        self.sql("UPDATE asset SET monitor_check_id = 'gone' WHERE asset_id = ?", SW)
+        self.assertEqual(self.asset(SW)["monitor"]["check_id"], self.OTHER)
+        self.assertEqual(self.patch(409, owner="乙")["code"], "SYNC_CONFLICT")
+        self.assertEqual(self.call("POST", "/conflicts/ack", {}), {"ok": True, "acknowledged": 1})
+        self.patch(owner="乙")
 
 
 class AdapterTests(LedgerApi):
@@ -235,11 +313,12 @@ class AdapterTests(LedgerApi):
 
 
 # ---------------------------------------------------------------------- what this computer can do
-def computer(platform: str, *, webview2: bool = True, browser: bool = True, modules: bool = True, memory: int | None = 16 * GB, host: bool = True):
+def computer(platform: str, *, webview2: bool = True, browser: bool = True, dotnet: bool = True, modules: bool = True, memory: int | None = 16 * GB, host: bool = True):
     """Any computer, whatever this one is."""
     patches = (mock.patch.object(capabilities.sys, "platform", platform), mock.patch.object(capabilities, "webview2_version", return_value="131.0.1" if webview2 else ""),
                mock.patch.object(capabilities, "browser_component_installed", return_value=browser), mock.patch.object(capabilities, "terminal_modules_missing",
                                                                                                                    return_value=[] if modules else ["wsproto"]),
+               mock.patch.object(capabilities, "browser_modules_missing", return_value=[] if dotnet else ["pythonnet"]),
                mock.patch.object(capabilities, "total_memory_bytes", return_value=memory), mock.patch.object(capabilities, "host_installed", return_value=host))
 
     class Together:
@@ -285,6 +364,24 @@ class CapabilityTests(unittest.TestCase):
         # Else a page would open in no window at all: the host has nothing to show it with.
         self.refused(self.report("win32", browser=False), WEB_FEATURES)
         self.refused(self.report("win32", host=False), (*WEB_FEATURES, "ssh_embedded"))
+
+    def test_windows_without_pythonnet(self) -> None:
+        report = self.report("win32", dotnet=False)
+        self.refused(report, WEB_FEATURES)
+        for name in WEB_FEATURES:
+            self.assertEqual(report["features"][name]["reason"], "not_installed")
+            self.assertIn("pythonnet", report["features"][name]["message"])
+        self.assertTrue(report["features"]["ssh_embedded"]["supported"])
+
+    def test_pythonnet_is_there_only_with_both_its_modules(self) -> None:
+        for there, missing in (({"clr", "pythonnet"}, []), ({"clr"}, ["pythonnet"]), ({"pythonnet"}, ["clr"]), (set(), ["clr", "pythonnet"])):
+            with mock.patch.object(capabilities.importlib.util, "find_spec", side_effect=lambda name, there=there: object() if name in there else None):
+                self.assertEqual(capabilities.browser_modules_missing(), missing)
+
+    def test_pythonnet_in_use_is_not_taken_for_missing(self) -> None:
+        # Once .NET runs, it puts a module of its own in place of "clr", which has no spec: ``find_spec`` raises ValueError.
+        with mock.patch.dict(sys.modules, {"clr": types.ModuleType("clr"), "pythonnet": types.ModuleType("pythonnet")}):
+            self.assertEqual(capabilities.browser_modules_missing(), [])
 
     def test_linux_has_the_terminal_and_no_pages(self) -> None:
         report = self.report("linux")
@@ -442,6 +539,11 @@ class RequirementTests(unittest.TestCase):
         lines = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
         self.assertIn("wsproto>=1.3.2,<2", lines)
         self.assertIn("paramiko>=3.4.0", lines)
+
+    def test_pythonnet_is_the_one_that_was_tried(self) -> None:
+        # pywebview asks for any version at all: without this line a build would take the newest.
+        lines = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line for line in lines if line.startswith("pythonnet")], ['pythonnet==3.2.1; sys_platform == "win32"'])
 
 
 class BuildSpecTests(unittest.TestCase):

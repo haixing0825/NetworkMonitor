@@ -28,6 +28,7 @@ SMALL_TABS, USUAL_TABS = (8, 12), (12, 20)  # from here on the page warns; more 
 _BROWSER = {"embedded_tabs": ("内嵌网页标签", "external_open"), "isolated_session": ("隔离登录会话", "external_open"),
             "web_autofill": ("网页自动填充", "protected_copy"), "cert_pinning": ("设备证书固定", "external_open")}
 _TERMINAL = ("paramiko", "wsproto")
+_DOTNET = ("clr", "pythonnet")  # both from pythonnet; there is another package that is called "clr"
 # Where the WebView2 runtime leaves its version ("pv"), for all users or for this one.
 _WEBVIEW2 = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 _WEBVIEW2_KEYS = (("HKEY_LOCAL_MACHINE", rf"SOFTWARE\WOW6432Node\{_WEBVIEW2}"), ("HKEY_LOCAL_MACHINE", rf"SOFTWARE\{_WEBVIEW2}"),
@@ -37,8 +38,10 @@ _WEBVIEW2_KEYS = (("HKEY_LOCAL_MACHINE", rf"SOFTWARE\WOW6432Node\{_WEBVIEW2}"), 
 def _found(module: str) -> bool:
     try:
         return importlib.util.find_spec(module) is not None
-    except (ImportError, ValueError):
+    except ImportError:
         return False
+    except ValueError:  # loaded, but without a spec: so is "clr" as soon as .NET runs
+        return sys.modules.get(module) is not None
 
 
 def host_installed() -> bool:
@@ -48,6 +51,11 @@ def host_installed() -> bool:
 def browser_component_installed() -> bool:
     """The part of the host that shows pages with WebView2. A build may lack it."""
     return _found("app.session_host.browser_win")
+
+
+def browser_modules_missing() -> list[str]:
+    """What the browser component needs to reach WebView2. Looked up only: loading it would start .NET."""
+    return [module for module in _DOTNET if not _found(module)]
 
 
 def terminal_modules_missing() -> list[str]:
@@ -112,6 +120,8 @@ def _browser(windows: bool, host: bool) -> dict[str, dict[str, Any]]:
         reason, why = "host_not_available", "不可用：此安装不包含登录会话组件；网页登录使用系统浏览器打开。"
     elif not browser_component_installed():
         reason, why = "host_not_available", "不可用：此安装不包含内嵌浏览器组件；网页登录使用系统浏览器打开。"
+    elif missing := browser_modules_missing():
+        reason, why = "not_installed", f"不可用：此安装缺少 pythonnet 组件（{'、'.join(missing)}）；网页登录使用系统浏览器打开。"
     elif not webview2_version():
         reason, why = "not_installed", "不可用：未检测到 Microsoft Edge WebView2 运行时，请安装后重试；网页登录暂用系统浏览器打开。"
     else:
