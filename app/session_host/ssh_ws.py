@@ -3,11 +3,15 @@
 To the device goes every binary message, and every text that is no control message: ``{"type": "resize", "cols", "rows"}``
 or ``{"type": "ping"}``. From it come binary messages; the only text is ``{"type": "pong"}``. Browsers let any page open a
 WebSocket to anywhere, so the origin is checked here, before the ticket is.
+
+A device may stop to read, and then writing to it waits for ever. So the page is listened to in one task and the device is written
+to in another, with a queue between them: that the page has left is heard at once, and a queue that is full ends the login.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import parse_qs
@@ -20,6 +24,7 @@ from app.session_host.ssh_bridge import LOCKED, MAX_COLS, MAX_ROWS, PATH, SshMan
 
 FORBIDDEN_CODE, ENDED_CODE, LOCKED_CODE = 4403, 1000, 4423
 _LONGEST_CONTROL = 256
+MAX_WAITING, MAX_WAITING_BYTES = 1024, 4 * 1024 * 1024  # messages for a device that does not read
 
 
 def _control(text: str) -> dict[str, Any] | None:
@@ -63,13 +68,31 @@ async def serve(scope: Scope, receive: Receive, send: Send, manager: SshManager,
         while data := await loop.run_in_executor(pool, session.read):
             await send({"type": "websocket.send", "bytes": data})
 
+    waiting: asyncio.Queue[tuple[int, Callable[..., None], tuple[Any, ...]]] = asyncio.Queue(MAX_WAITING)
+    size = 0
+
+    def later(action: Callable[..., None], *values: Any, length: int = 0) -> None:
+        nonlocal size
+        if size + length > MAX_WAITING_BYTES:
+            raise asyncio.QueueFull
+        waiting.put_nowait((length, action, values))
+        size += length
+
+    async def written() -> None:
+        nonlocal size
+        while True:
+            length, action, values = await waiting.get()
+            await loop.run_in_executor(pool, action, session, *values)
+            size -= length
+
     async def typed() -> None:
+        """Waits for nothing but the page."""
         while (message := await receive())["type"] == "websocket.receive":
             text = message.get("text")
             control = _control(text) if text is not None else None
             if control is None:
                 if data := text.encode("utf-8", "replace") if text is not None else message.get("bytes"):
-                    await loop.run_in_executor(pool, manager.write, session, data)
+                    later(manager.write, data, length=len(data))
             elif control["type"] == "ping":
                 await send({"type": "websocket.send", "text": '{"type":"pong"}'})
             else:
@@ -77,7 +100,7 @@ async def serve(scope: Scope, receive: Receive, send: Send, manager: SshManager,
                     cols, rows = clean_size(control.get("cols"), MAX_COLS), clean_size(control.get("rows"), MAX_ROWS)
                 except HostApiError:
                     continue
-                await loop.run_in_executor(pool, manager.resize, session, cols, rows)
+                later(manager.resize, cols, rows)
 
     tasks: list[asyncio.Task[Any]] = []
     try:
@@ -86,7 +109,7 @@ async def serve(scope: Scope, receive: Receive, send: Send, manager: SshManager,
         if session.closed:  # before ``on_end`` was there
             ended.set()
         coming, going = asyncio.create_task(output()), asyncio.create_task(typed())
-        tasks = [coming, going, asyncio.create_task(ended.wait())]
+        tasks = [coming, going, asyncio.create_task(written()), asyncio.create_task(ended.wait())]
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         page_left = going.done() and not going.cancelled() and going.exception() is None
         if not page_left:

@@ -1,4 +1,5 @@
 """V4.4 phase 2: the SSH terminal, the keys of hosts and the certificates that the user trusts. The devices are made up."""
+import asyncio
 import base64
 import hashlib
 import importlib.util
@@ -22,7 +23,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app.core.session_host_protocol import DISCOVERY_FILE, issue_ticket
-from app.session_host import ssh_bridge
+from app.session_host import ssh_bridge, ssh_ws
 from app.utils.ledger_db import _create_tables
 from tests._fake_ssh_server import FakeSshServer
 from tests.test_v44_session_host_and_vault import ASSET, MASTER, ORIGIN, PORT, REPO, HostCase
@@ -437,6 +438,73 @@ class TerminalTests(SshCase):
             self.assertEqual(self.host.vault.status()["idle_remaining_seconds"], 600)
 
 
+class DeafServer(FakeSshServer):
+    """Says welcome, and then never reads what is typed: after 2 MB there is no room left on the way to it."""
+
+    def shell(self, channel: paramiko.Channel) -> None:
+        channel.sendall(b"welcome\r\n")
+        self.kept = channel  # else it would be closed
+
+
+class DeafDeviceTests(SshCase):
+    """A device that has stopped to read must not keep a terminal that nobody looks at any more."""
+
+    PASTE = b"x" * 1024 * 1024
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.device = DeafServer()
+        self.addCleanup(self.device.close)
+        self.addCleanup(self.host.ssh.close_all)  # before the device: whatever still waits for it is let go
+
+    def talk(self, pastes: int, *, leave: bool) -> tuple[bool, list[dict]]:
+        """Whether the terminal has ended within a few seconds, and what the page was sent."""
+        ready, sent = self.ready(), []
+
+        async def run() -> bool:
+            coming: asyncio.Queue = asyncio.Queue()
+
+            async def send(message: dict) -> None:
+                sent.append(message)
+
+            coming.put_nowait({"type": "websocket.connect"})
+            scope = {"type": "websocket", "path": ready["ws_path"], "query_string": f"ticket={ready['ws_ticket']}".encode(),
+                     "headers": [(name.lower().encode(), value.encode()) for name, value in WS_HEADERS.items()]}
+            task = asyncio.create_task(ssh_ws.serve(scope, coming.get, send, self.host.ssh, WS_HEADERS["Host"], lambda origin: origin == ORIGIN))
+            for _ in range(pastes):
+                coming.put_nowait({"type": "websocket.receive", "bytes": self.PASTE})
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.5)  # it is stuck now
+            if leave:
+                self.assertFalse(task.done())
+                self.assertEqual(len(self.host.ssh.list()["items"]), 1)
+                coming.put_nowait({"type": "websocket.disconnect", "code": 1001})
+            done, _ = await asyncio.wait({task}, timeout=3)
+            if not done:
+                self.host.ssh.close_all()
+                await asyncio.wait({task}, timeout=5)
+            return bool(done)
+
+        return asyncio.run(run()), sent
+
+    def test_the_page_leaves_while_the_device_does_not_read(self) -> None:
+        ended, _ = self.talk(3, leave=True)
+        self.assertTrue(ended, "the terminal still waits for the device")
+        self.assertEqual(self.items(), [])
+        self.assertTrue(self.device.until_gone())
+
+    def test_what_waits_for_the_device_has_a_limit(self) -> None:
+        ended, sent = self.talk(12, leave=False)
+        self.assertTrue(ended, "it goes on collecting")
+        self.assertEqual((sent[-1]["type"], sent[-1]["code"]), ("websocket.close", 1000))
+        self.assertEqual(self.items(), [])
+
+    def test_no_place_is_lost(self) -> None:
+        with mock.patch.object(ssh_bridge, "MAX_SESSIONS", 1):
+            for _ in range(2):
+                self.assertTrue(self.talk(3, leave=True)[0])
+
+
 class CertificateTests(HostCase):
     SHA = "ab" * 32
 
@@ -489,6 +557,33 @@ class CertificateTests(HostCase):
         self.host.browser.revoke_cert_pin.side_effect = None
         self.assertEqual(self.ok("DELETE", "/certs/pins/192.0.2.1:443"), {"revoked": True})
 
+    def test_a_change_that_the_browser_has_not_heard_of_is_not_a_success_the_second_time(self) -> None:
+        self.pin()
+        revoke = self.host.browser.revoke_cert_pin
+        revoke.side_effect = RuntimeError("x")
+        for more in ({"accept_change": True}, {"accept_change": True}, {}):  # the pin is the new one from the first time on
+            self.assertEqual(self.pin(500, sha256="cd" * 32, **more)["code"], "CERT_REVOKE_INCOMPLETE")
+        self.assertEqual(revoke.call_count, 3)
+        self.pin(host_port="192.0.2.2:443")  # another device has nothing to do with it
+        self.assertEqual(revoke.call_count, 3)
+        revoke.side_effect = None
+        self.pin(sha256="cd" * 32)
+        self.assertEqual(revoke.call_args_list, [mock.call("192.0.2.1:443")] * 4)
+        self.pin(sha256="cd" * 32)  # done with
+        self.assertEqual(revoke.call_count, 4)
+        self.pin(sha256="cd" * 32, accept_change=True)  # whoever says so means it
+        self.assertEqual(revoke.call_count, 5)
+
+    def test_nor_is_a_new_pin_after_one_that_was_not_wholly_revoked(self) -> None:
+        self.pin()
+        revoke = self.host.browser.revoke_cert_pin
+        revoke.side_effect = RuntimeError("x")
+        self.refused(500, "CERT_REVOKE_INCOMPLETE", "DELETE", "/certs/pins/192.0.2.1:443")
+        self.assertEqual(self.pin(500, sha256="cd" * 32)["code"], "CERT_REVOKE_INCOMPLETE")
+        revoke.side_effect = None
+        self.pin(sha256="cd" * 32)
+        self.assertEqual(revoke.call_count, 3)
+
     def test_what_is_refused(self) -> None:
         for wrong in ({"host_port": "192.0.2.1"}, {"host_port": "https://192.0.2.1:443"}, {"host_port": "a b:443"}, {"host_port": ":443"}, {"host_port": "x:0"}, {"host_port": None},
                       {"sha256": "ab"}, {"sha256": "zz" * 32}, {"sha256": None}, {"note": "x" * 201}, {"cn": "a\nb"}):
@@ -520,16 +615,14 @@ class RealProcessTests(unittest.TestCase):
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        self.addCleanup(self.remove, tmp)
         logging.getLogger("test.fake-ssh").setLevel(logging.CRITICAL + 1)
         self.run_dir, self.data = Path(tmp.name) / "run", Path(tmp.name) / "app" / "data"
         self.run_dir.mkdir()
-        self.device = FakeSshServer()
-        self.addCleanup(self.device.close)
+        self.device = self.serve()
         self.process = subprocess.Popen([sys.executable, "-B", "-m", "app.main", "--session-host", "--runtime-dir", str(self.run_dir), "--data-dir", str(self.data)],
                                         cwd=REPO, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(self.process.wait, 10)
-        self.addCleanup(self.process.kill)
+        self.addCleanup(self.kill_tree, self.process)
         end = time.monotonic() + 20
         while not (self.run_dir / DISCOVERY_FILE).exists():
             self.assertLess(time.monotonic(), end)
@@ -541,6 +634,37 @@ class RealProcessTests(unittest.TestCase):
         self.call("POST", "/vault/init", {"master_password": MASTER})
         write_endpoint(self.data, "e1", "127.0.0.1", self.device.port)
         self.call("PUT", "/vault/sets/s1/slots/A", {"asset_id": ASSET, "username": "admin", "password": "pw-one"})
+
+    def serve(self, kind: type[FakeSshServer] = FakeSshServer) -> FakeSshServer:
+        device = kind()
+        self.addCleanup(device.close)
+        return device
+
+    @staticmethod
+    def kill_tree(process: subprocess.Popen) -> None:
+        """In a virtual environment of Windows python.exe only starts the real one, which holds ``session-host.log`` open."""
+        if process.poll() is None:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            else:
+                process.kill()
+        try:
+            process.wait(10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(5)
+
+    @staticmethod
+    def remove(tmp: tempfile.TemporaryDirectory, seconds: float = 10.0) -> None:
+        """``process`` may be only the starter: Windows lets go of the files a moment after the real one has ended."""
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                return tmp.cleanup()
+            except PermissionError:
+                if time.monotonic() >= end:
+                    raise
+                time.sleep(0.1)
 
     def call(self, method: str, path: str, body: dict | None = None) -> dict:
         import requests
@@ -582,6 +706,31 @@ class RealProcessTests(unittest.TestCase):
         self.assertEqual(terminal.closed(), 4423)
         self.assertTrue(self.device.until_gone())
         self.assertEqual(self.call("GET", "/ssh/sessions"), {"items": [], "active_count": 0})
+
+    def test_a_page_that_goes_away_from_a_device_that_does_not_read(self) -> None:
+        self.device = self.serve(DeafServer)
+        write_endpoint(self.data, "e1", "127.0.0.1", self.device.port)
+        terminal = self.dial(self.ready())
+        terminal.read(b"welcome")
+        for _ in range(12):
+            terminal.send(b"x" * 256 * 1024)
+        time.sleep(0.5)
+        self.assertEqual(self.call("GET", "/ssh/sessions")["active_count"], 1)
+        terminal.close()
+        end = time.monotonic() + 5
+        while self.call("GET", "/ssh/sessions")["items"]:
+            self.assertLess(time.monotonic(), end, "the session is still there")
+            time.sleep(0.05)
+        self.assertTrue(self.device.until_gone())
+
+    def test_a_folder_that_is_still_in_use_is_removed_a_moment_later(self) -> None:
+        tmp = mock.Mock()
+        tmp.cleanup.side_effect = [PermissionError(13, "WinError 32"), None]
+        self.remove(tmp)
+        self.assertEqual(tmp.cleanup.call_count, 2)
+        tmp.cleanup.side_effect = PermissionError(13, "WinError 32")
+        with self.assertRaises(PermissionError):  # for ever is not passed over
+            self.remove(tmp, 0.2)
 
     @unittest.skipUnless(os.name == "posix", "SIGTERM")
     def test_the_end_of_the_program_ends_the_logins(self) -> None:

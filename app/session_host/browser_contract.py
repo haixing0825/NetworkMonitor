@@ -18,10 +18,11 @@ import importlib
 import json
 import logging
 import math
+import re
 import sqlite3
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -35,6 +36,7 @@ from app.utils.address import format_host_port
 Row = dict[str, Any]
 WINDOWS_MODULE = "app.session_host.browser_win"
 NOT_HERE = "当前系统或安装不支持内置浏览器，请使用系统浏览器打开。"
+TAB_ID = r"[A-Za-z0-9_.\-]{1,80}"
 ACTIONS = ("goto", "back", "forward", "reload", "stop")
 logger = logging.getLogger("network_monitor.session_host")
 
@@ -63,14 +65,21 @@ class AutofillRequest:
 
 @dataclass(frozen=True)
 class Layout:
-    """Where the page has left room, in CSS pixels of its window. ``scale``: its ``devicePixelRatio``."""
+    """Where the page has left room, in CSS pixels of its window. ``scale``: its ``devicePixelRatio``. ``overlay_depth``: how many
+    dialogs lie over it. ``dragging``: somebody moves the line between two pages. ``dock_width``: of the panel at the right, which is
+    taken off ``width``. ``split``: the second page beside the active one: its ``tab_id``, True for any, or ``{"enabled": True,
+    "tab_id"?, "ratio"?}`` with the share of the first one."""
 
     x: float
     y: float
     width: float
     height: float
-    visible: bool
-    scale: float
+    visible: bool = True
+    scale: float = 1.0
+    overlay_depth: int = 0
+    dragging: bool = False
+    dock_width: float = 0.0
+    split: Row | str | bool | None = None
 
 
 @dataclass(frozen=True)
@@ -85,7 +94,8 @@ class BrowserController(Protocol):
     """A tab is ``{"tab_id", "asset_id", "endpoint_id", "url", "title", "active", "loading", "banner": {"state", "level", "code", "message",
     "warnings"}, "certificate": {"host_port", "sha256", "cn", "state", "expected_sha256"} | None}``. An unknown tab: ``tab_not_found()``."""
 
-    def status(self) -> Row: ...  # {"available", "engine", "engine_version", "reason"}
+    # {"available", "engine", "engine_version", "reason", "tabs_count", "active_tab_id", "split_mode", "free_memory_mb", "soft_limit", "hard_limit"}
+    def status(self) -> Row: ...
     def open_tab(self, request: TabRequest) -> Row: ...
     def list_tabs(self) -> Row: ...  # {"items": [tab], "active_tab_id"}
     def activate(self, tab_id: str) -> Row: ...
@@ -112,7 +122,8 @@ class NullBrowserController:
         return HostApiError(501, "EMBEDDED_BROWSER_UNAVAILABLE", self._reason)
 
     def status(self) -> Row:
-        return {"available": False, "engine": None, "engine_version": None, "reason": self._reason}
+        return {"available": False, "engine": None, "engine_version": None, "reason": self._reason, "tabs_count": 0, "active_tab_id": None, "split_mode": False,
+                "free_memory_mb": None, "soft_limit": 0, "hard_limit": 0}
 
     def open_tab(self, request: TabRequest) -> Row:
         raise self._refuse()
@@ -157,11 +168,17 @@ class BrowserServices:
     def credential(self, asset_id: str, endpoint_id: str, username: str, slot: str | None) -> Credential:
         """With the password: only for ``run_autofill``."""
         set_id, slot, username = self._vault.find_login(asset_id, endpoint_id, username, slot)
+        if not username:  # it would empty the field that the page may have filled itself
+            raise HostApiError(409, "USERNAME_MISSING", "这组凭据没有保存登录账号，未填充；请先在密码保险箱中补充账号。")
         return Credential(set_id, slot, username, self._vault.password(set_id, slot))
+
+    def pins(self, host_port: str) -> list[Row]:
+        """What the user has trusted there, one or none: ``host_port``, ``sha256``, ``cn``, ``pinned_at``, ``note``."""
+        return self._trust.pins(host_port)
 
     def certificate_state(self, host_port: str, sha256: str, *, system_trusted: bool) -> str:
         """``autofill_policy.CERT_*``, for the certificate that the device shows now."""
-        pins = self._trust.pins(host_port)
+        pins = self.pins(host_port)
         return classify_certificate(pins[0]["sha256"] if pins else None, clean_sha256(sha256) if sha256 else "", system_trusted=system_trusted)
 
     def pin_certificate(self, host_port: str, sha256: str, cn: str = "", *, accept_change: bool = False) -> Row:
@@ -172,6 +189,7 @@ class BrowserServices:
     # ---- the ledger, which is only read here
     def tab_request(self, body: Row) -> TabRequest:
         """The address and what may be done there come from the ledger; ``url`` may name another page of the same origin."""
+        _only(body, "asset_id", "endpoint_id", "url")
         asset_id, endpoint_id = valid_id(body.get("asset_id"), "资产编号"), valid_id(body.get("endpoint_id"), "入口编号")
         row = find_endpoint(self._data_dir, asset_id, endpoint_id)
         if row["scheme"] not in ("http", "https"):
@@ -215,6 +233,12 @@ def load_browser(services: BrowserServices) -> BrowserController:
 
 
 # ---------------------------------------------------------------------- what the page sends
+def _only(body: Row, *names: str) -> None:
+    """A field that is passed over in silence may have been the one that says which password."""
+    if set(body) - set(names):
+        raise invalid("请求中有不支持的字段，请确认各组件版本一致。")
+
+
 def clean_url(value: Any) -> tuple[str, str]:
     """The address and its origin."""
     try:
@@ -238,12 +262,38 @@ def _number(body: Row, name: str, least: float, most: float, usual: float | None
     return value
 
 
+def _tab_id(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(TAB_ID, value):
+        raise invalid("标签页编号格式不正确。")
+    return value
+
+
+def _split(value: Any) -> Row | str | bool | None:
+    if value is None or isinstance(value, bool):
+        return value
+    if not isinstance(value, dict):
+        return _tab_id(value)
+    _only(value, "enabled", "tab_id", "ratio")
+    if type(value.get("enabled")) is not bool:
+        raise invalid("split.enabled 只能是 true 或 false。")
+    if value.get("tab_id") is not None:
+        _tab_id(value["tab_id"])
+    if "ratio" in value:
+        _number(value, "ratio", 0.1, 0.9)
+    return dict(value) if value["enabled"] else None
+
+
 def _layout(body: Row) -> Layout:
+    _only(body, *(item.name for item in fields(Layout)))
+    if type(depth := body.get("overlay_depth", 0)) is not int or not 0 <= depth <= 100:
+        raise invalid("overlay_depth 只能是 0 到 100 的整数。")
     return Layout(_number(body, "x", -100000, 100000), _number(body, "y", -100000, 100000), _number(body, "width", 0, 100000), _number(body, "height", 0, 100000),
-                  _flag(body, "visible", True), _number(body, "scale", 0.1, 10, 1.0))
+                  _flag(body, "visible", True), _number(body, "scale", 0.1, 10, 1.0), depth, _flag(body, "dragging", False), _number(body, "dock_width", 0, 10000, 0.0),
+                  _split(body.get("split")))
 
 
 def _navigation(body: Row) -> tuple[str, str | None]:
+    _only(body, "action", "url")
     action = body.get("action", "goto")
     if action not in ACTIONS:
         raise invalid("不支持的浏览操作。")
@@ -251,6 +301,7 @@ def _navigation(body: Row) -> tuple[str, str | None]:
 
 
 def _autofill(body: Row) -> AutofillRequest:
+    _only(body, "auth_slot", "username", "submit")
     slot = body.get("auth_slot") or None
     if slot not in (None, *SLOTS):
         raise invalid("槽位只能是 A 或 B。")
@@ -258,6 +309,7 @@ def _autofill(body: Row) -> AutofillRequest:
 
 
 def _decision(body: Row) -> tuple[bool, str | None, bool]:
+    _only(body, "decision", "sha256", "accept_change")
     decision = body.get("decision")
     if decision not in ("trust", "reject"):
         raise invalid("decision 只能是 trust 或 reject。")
@@ -287,7 +339,7 @@ def routes(browser: Callable[[], BrowserController], services: BrowserServices) 
         browser().clear_all()
         return {"cleared": True}
 
-    tab = r"/browser/tabs/([A-Za-z0-9_.\-]{1,80})"
+    tab = f"/browser/tabs/({TAB_ID})"
     return [
         ("GET", "/browser/status", lambda _body: browser().status()),
         ("GET", "/browser/tabs", lambda _body: browser().list_tabs()),

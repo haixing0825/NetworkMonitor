@@ -99,8 +99,8 @@ def slot_empty(slot: str) -> HostApiError:
     return HostApiError(409, "SLOT_EMPTY", f"槽位 {slot} 还没有保存密码。")
 
 
-def dpapi_failed() -> HostApiError:
-    return HostApiError(500, "DPAPI_FAILED", "Windows 本机快捷解锁加密失败，请检查当前 Windows 账户凭据服务。")
+def dpapi_failed(message: str = "Windows 本机快捷解锁加密失败，请检查当前 Windows 账户凭据服务。") -> HostApiError:
+    return HostApiError(500, "DPAPI_FAILED", message)
 
 
 class Vault:
@@ -237,7 +237,7 @@ class Vault:
                 try:
                     key = bytearray(dpapi.unprotect(head["dpapi_blob"], head["vault_id"].encode()))
                 except OSError:
-                    raise dpapi_failed() from None
+                    raise dpapi_failed("Windows 本机快捷解锁解密失败，请改用主密码解锁。") from None
             else:
                 key = self._check_master(password, self._unlock_tries)
             self._take_key(key)

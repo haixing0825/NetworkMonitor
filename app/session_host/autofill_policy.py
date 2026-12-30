@@ -9,6 +9,8 @@
 4. ``judge_login`` says what became of it. That the page has changed is no success.
 
 A password is sent at most once for one click, never where a captcha is asked for, and no other one is tried after it.
+A captcha is known by its name; and whatever its name, any field beside account and password that wants to be typed in counts as one.
+Only a button that is surely the one for the login is clicked. Without one the user does it.
 Templates for the pages of vendors (``login_adapter``) are data: selectors and texts, compared and never run.
 """
 from __future__ import annotations
@@ -102,15 +104,26 @@ _SELECTORS, _SIGNALS = ("username", "password", "submit", "captcha"), ("selector
 _KEYS = {"id", "name", "selectors", "allow_same_origin_iframe", "success", "failure"}
 _SCRIPT = re.compile(r"<|\\|\beval\b|\bon[a-z]+\s*[*^$~|]?=|\b(?:function|settimeout|setinterval|import|fetch|require)\s*\(")
 _SCRIPT_URL = re.compile(r"(?:java|vb|live)script:|data:(?:text|application|image)/")
+
+
+def _called(word: str) -> str:
+    return f'input:is([name*="{word}" i],[id*="{word}" i],[placeholder*="{word}" i])'
+
+
+# Always added to those of a template, and one selector for each word: a template may have ``MAX_TEXTS`` of them.
 _CAPTCHA = [
-    'input[name*="captcha" i]', 'input[id*="captcha" i]', 'input[name*="verifycode" i]', 'input[id*="verifycode" i]', 'input[name*="vcode" i]', 'input[id*="vcode" i]',
-    'input[name*="checkcode" i]', 'input[id*="checkcode" i]', 'input[name*="validcode" i]', 'input[id*="validcode" i]', 'input[placeholder*="验证码"]',
-    'input[placeholder*="captcha" i]', 'input[autocomplete="one-time-code"]', 'iframe[src*="captcha" i]']
+    *map(_called, ("captcha", "kaptcha", "yzm", "randcode", "validatecode", "validcode", "verifycode", "vcode", "checkcode", "authcode", "seccode")),
+    # These are also in the names of accounts ("usercode").
+    *(_called(word) + ':not([name*="user" i],[id*="user" i],[name*="account" i],[id*="account" i],[placeholder*="用户"],[placeholder*="账号"],[placeholder*="帐号"])'
+      for word in ("code", "sms", "otp", "token")),
+    'input:is([placeholder*="验证码"],[placeholder*="校验码"],[placeholder*="动态"],[placeholder*="口令"],[placeholder*="短信"],[placeholder*="令牌"])',
+    'input[autocomplete="one-time-code"]', 'iframe[src*="captcha" i]']
 _DEFAULTS = {
     "username": ['input[autocomplete="username"]', '#username', 'input[name="username" i]', 'input[name="user" i]', 'input[name="account" i]', 'input[name="loginname" i]',
                  'input[name*="user" i]', 'input[id*="user" i]', 'input[type="text"]', 'input:not([type])'],
     "password": ['input[type="password"]'],
-    "submit": ['button[type="submit"]', 'input[type="submit"]', 'button[id*="login" i]', 'input[type="button"][id*="login" i]', 'button'],
+    # After these comes a button that says so (``_FORM_JS``). Never just any button.
+    "submit": ['button[type="submit"]', 'input[type="submit"]', 'button:is([id*="login" i],[name*="login" i])', 'input[type="button"]:is([id*="login" i],[name*="login" i])'],
     "captcha": _CAPTCHA}
 
 
@@ -162,7 +175,7 @@ def _vendor(adapter_id: str, name: str, username: list[str], password: list[str]
 # The vendors' selectors are from what their pages usually look like; no real device was at hand to try them on.
 BUILTIN_ADAPTERS: dict[str, Row] = {config["id"]: validate_adapter_config(config) for config in (
     {"id": "generic_password", "name": "通用账号密码表单"},
-    {"id": "generic_captcha", "name": "通用验证码表单", "selectors": {"captcha": [*_CAPTCHA, 'input[name="code" i]', 'input[id="code" i]', 'input[name*="yzm" i]']}},
+    {"id": "generic_captcha", "name": "通用验证码表单"},
     _vendor("huawei_usg", "华为 USG 防火墙", ["#user_name"], ["#user_password"], ["#login_button", "#btn_login"]),
     _vendor("h3c_secpath", "华三 SecPath 防火墙", ["#user_name"], ["#password"], ["#login_button"]),
     _vendor("sangfor_af", "深信服 AF 防火墙", ["#user"], ["#password"], ["#button", "#login-btn"]),
@@ -326,17 +339,37 @@ _FORM_JS = r"""
     return null;
   }
   function usable(e) { return !e.disabled && !e.readOnly; }
-  function captcha() {
-    for (var i = 0; i < docs.length; i++) {
-      for (var j = 0; j < c.captcha.length; j++) { var f = find(docs[i], c.captcha[j]); if (f.length) { return f[0]; } }
-    }
-    return null;
-  }
+  function typed(e) { return e.tagName === "INPUT" && !/^(hidden|checkbox|radio|submit|button|reset|image)$/.test((e.getAttribute("type") || "").toLowerCase()); }
+  function fits(e, selectors) { return selectors.some(function (s) { try { return e.matches(s); } catch (x) { return false; } }); }
+  function asks(e) { return fits(e, c.captcha) || (typed(e) || e.tagName === "IFRAME") && fits(e, c.codes); }
+  function owner(e) { return e.form === undefined ? e.closest("form") : e.form; }
   var passwords = [];
   docs.forEach(function (d) { passwords = passwords.concat(find(d, 'input[type="password"]')); });
   var pw = passwords.length === 1 && usable(passwords[0]) && c.password.some(function (s) { try { return passwords[0].matches(s); } catch (e) { return false; } }) ? passwords[0] : null;
   var doc = pw && pw.ownerDocument, form = pw && pw.closest("form"), root = form || doc;
-  var user = pw && one(root, c.username, function (e) { return e !== pw && e.tagName === "INPUT" && /^(text|email|tel|)$/.test((e.getAttribute("type") || "").toLowerCase()) && usable(e); });
+  var user = pw && one(root, c.username, function (e) { return e !== pw && e.tagName === "INPUT" && /^(text|email|tel|)$/.test((e.getAttribute("type") || "").toLowerCase()) && usable(e) && !asks(e); });
+  function challenge() {
+    var named = [], others = [], rest = [];
+    docs.forEach(function (d) {
+      var there = [];
+      ["input,iframe"].concat(c.captcha).forEach(function (s) { there = there.concat(find(d, s)); });
+      there.forEach(function (e) {
+        if (e === pw || e === user) { return; }
+        if (asks(e)) { (typed(e) ? named : rest).push(e); } else if (typed(e) && pw && d === doc && (!form || e.form === form || form.contains(e))) { others.push(e); }
+      });
+    });
+    return named.concat(others, rest)[0] || null;  // the first to be typed in, for the keyboard
+  }
+  function label(e) { return (e.tagName === "INPUT" ? e.value : e.textContent).replace(/\s+/g, " ").trim(); }
+  function clickable(e) {
+    return !e.disabled && owner(e) === form && !/forg[eo]t|reset|regist|cancel|help|忘记|找回|重置|注册|取消|帮助/i.test([e.id, e.getAttribute("name"), label(e)].join(" "));
+  }
+  function button() {
+    var found = one(root, c.button, clickable);
+    if (found) { return found; }
+    found = find(root, 'button,input[type="button"],[role="button"]').filter(function (e) { return clickable(e) && /^((立即|安全)?登 ?[录陆入](系统)?|log ?in|sign ?in|submit)$/i.test(label(e)); });
+    return found.length === 1 ? found[0] : null;
+  }
   var action = !!pw;
   if (form) {
     var to = form.getAttribute("action");
@@ -346,7 +379,7 @@ _FORM_JS = r"""
 """
 _PROBE_JS = r"""
   return out(true, "FORM_FOUND", {password_fields: passwords.length === 1 && !pw ? 0 : passwords.length, username_fields: user ? 1 : 0, same_origin_action: action,
-    captcha: !!captcha(), frame: pw && doc !== document ? "same_origin" : "top"});
+    captcha: !!challenge(), frame: pw && doc !== document ? "same_origin" : "top"});
 """
 _FILL_JS = r"""
   if (!pw || !user || !action) { return out(false, "FORM_UNRECOGNIZED"); }
@@ -360,11 +393,12 @@ _FILL_JS = r"""
   put(user, c.user);
   if (location.origin !== c.origin || !pw.isConnected || pw.ownerDocument !== doc || pw.closest("form") !== form) { return out(false, "PAGE_CHANGED"); }
   put(pw, c.secret);
-  var asked = captcha();
+  var asked = challenge();
   if (asked) { asked.focus(); return out(true, "WAIT_CAPTCHA"); }
   if (!c.submit) { return out(true, "FILLED"); }
-  var button = one(root, c.button, function (e) { return !e.disabled; });
-  if (button) { button.click(); } else if (form) { form.requestSubmit(); } else { return out(true, "FILLED"); }
+  var login = button();
+  if (!login) { return out(true, "FILLED"); }
+  login.click();
   return out(true, "SUBMITTED", {submitted: true});
 """
 _OUTCOME_JS = r"""
@@ -385,7 +419,7 @@ def _script(steps: str, values: Row) -> str:
 def _common(adapter: Row, origin: str, allow_http: bool) -> Row:
     selectors = adapter["selectors"]
     return {"origin": origin, "http": allow_http, "iframes": adapter["allow_same_origin_iframe"], "username": selectors["username"], "password": selectors["password"],
-            "button": selectors["submit"], "captcha": list(dict.fromkeys([*selectors["captcha"], *_CAPTCHA]))}  # no template can switch these off
+            "button": selectors["submit"], "captcha": [selector for selector in selectors["captcha"] if selector not in _CAPTCHA], "codes": _CAPTCHA}  # no template can switch these off
 
 
 def build_probe_js(adapter: Row, expected_origin: str, *, allow_http: bool = False) -> str:

@@ -41,6 +41,7 @@ class SessionHost:
         self._lock = threading.Lock()
         self._sessions: dict[str, tuple[str, float]] = {}
         self._restores: dict[str, tuple[list[dict[str, Any]], float]] = {}
+        self._pending_cert_revokes: set[str] = set()  # places where the browser may still trust what is no longer pinned
         self._wall: float | None = None
 
     # ---- sessions of the page
@@ -132,7 +133,9 @@ class SessionHost:
         if type(accept_change := body.get("accept_change", False)) is not bool:
             raise invalid("accept_change 只能是 true 或 false。")
         pin, changed = self.trust.pin(body.get("host_port"), body.get("sha256"), body.get("cn"), body.get("note"), accept_change=accept_change)
-        if changed:
+        with self._lock:
+            pending = pin["host_port"] in self._pending_cert_revokes
+        if changed or accept_change or pending:  # when it is tried again, nothing changes any more
             self._revoke(pin["host_port"])
         return {"pin": pin}
 
@@ -142,11 +145,15 @@ class SessionHost:
 
     def _revoke(self, host_port: str) -> None:
         """A browser remembers what it was allowed to open: without this it would go on trusting the certificate."""
+        with self._lock:
+            self._pending_cert_revokes.add(host_port)
         try:
             self.browser.revoke_cert_pin(host_port)
         except Exception as error:
             logger.error("撤销证书固定时未能清除浏览器的缓存（%s）", type(error).__name__)
             raise HostApiError(500, "CERT_REVOKE_INCOMPLETE", "证书固定记录已更新，但未能清除内置浏览器的证书缓存；请关闭全部标签页后重试。") from None
+        with self._lock:
+            self._pending_cert_revokes.discard(host_port)
 
     def inspect_restore(self, raw: bytes, password: str) -> dict[str, Any]:
         """Not while the vault is locked: the passwords of the backup would stay in memory."""

@@ -20,6 +20,7 @@ from tests.test_v44_session_host_and_vault import ASSET, MASTER, OTHER, HostCase
 
 CSV = "名称,密码\nx,pw-file\n".encode()
 DPAPI_MESSAGE = "Windows 本机快捷解锁加密失败，请检查当前 Windows 账户凭据服务。"
+DPAPI_UNLOCK_MESSAGE = "Windows 本机快捷解锁解密失败，请改用主密码解锁。"
 
 
 class MinorTests(HostCase):
@@ -115,8 +116,9 @@ class MinorTests(HostCase):
                 self.ok("PATCH", "/vault/settings", {"dpapi_enabled": True, "master_password": MASTER})
             self.ok("POST", "/vault/lock", {})
             with mock.patch("app.session_host.dpapi.unprotect", side_effect=OSError(5, "CryptUnprotectData")):
-                self.assertEqual(self.refused(500, "DPAPI_FAILED", "POST", "/vault/unlock", {})["detail"]["message"], DPAPI_MESSAGE)
-        self.assertEqual(self.ok("GET", "/vault/status")["state"], "locked")
+                self.assertEqual(self.refused(500, "DPAPI_FAILED", "POST", "/vault/unlock", {})["detail"]["message"], DPAPI_UNLOCK_MESSAGE)
+            self.assertEqual(self.ok("GET", "/vault/status")["state"], "locked")
+            self.assertEqual(self.ok("POST", "/vault/unlock", {"master_password": MASTER})["state"], "unlocked")  # as the text says
 
     # ---- 5: what a killed copy left behind
     def test_unfinished_copies_are_removed(self) -> None:
@@ -310,6 +312,10 @@ class AdapterTests(unittest.TestCase):
             self.assertTrue(policy.BUILTIN_ADAPTERS[name]["success"]["selector_present"] and policy.BUILTIN_ADAPTERS[name]["failure"]["text_contains"], name)
         self.assertFalse(any(policy.BUILTIN_ADAPTERS["generic_password"]["success"].values()))  # there only the user can tell
 
+    def test_no_template_that_comes_along_clicks_just_any_button(self) -> None:
+        for name, adapter in policy.BUILTIN_ADAPTERS.items():
+            self.assertFalse({"button", "input", '[type="button"]', 'input[type="button"]'} & set(adapter["selectors"]["submit"]), name)
+
     def test_no_template_can_bring_a_script(self) -> None:
         for text in ("<script>alert(1)</script>", "< SCRIPT", "javascript:alert(1)", "JaVa\tScript:x", "ｊavascript:x", "eval(x)", "Function('x')", "new Function", "x onclick=alert(1)",
                      "img[onerror=x]", "a[onclick*=logout]", "ONLOAD = x", "\\6a avascript:x", "x\x00y", "vbscript:x", "data:text/html,x", "setTimeout(x)", "a" * 301, "", "  "):
@@ -366,6 +372,10 @@ class FlowTests(unittest.TestCase):
         result = self.run_flow([{**self.FOUND, "captcha": True}, {"ok": True, "code": "WAIT_CAPTCHA", "submitted": False}])
         self.assertEqual((result.state, result.submitted, result.move_focus), (policy.FILLED_WAIT_CAPTCHA, False, True))
         self.assertIn('"submit":false', self.scripts[1])
+
+    def test_without_a_button_that_is_surely_the_right_one_the_user_clicks(self) -> None:
+        result = self.run_flow([self.FOUND, {"ok": True, "code": "FILLED", "submitted": False}])
+        self.assertEqual((result.state, result.code, result.submitted), (policy.FILLED_WAIT_SUBMIT, "FILLED", False))
 
     def test_nothing_is_taken_from_the_vault_for_a_page_that_is_not_right(self) -> None:
         for answer in ({**self.FOUND, "password_fields": 2}, {"ok": False, "code": "ORIGIN_MISMATCH"}, None, "x", {}, {"ok": True}, {**self.FOUND, "password_fields": "1"}):
@@ -484,6 +494,84 @@ class RealPageTests(unittest.TestCase):
         answer, _ = self.fill(late + '<input id="v" name="vcode" style="display:none">', submit=True)
         self.assertEqual((answer["code"], self.posts), ("WAIT_CAPTCHA", []))
 
+    def try_all(self, bodies: list[str], *, probe: bool = False, adapter=GENERIC) -> list[dict]:
+        """One page after the other in one browser: the answer, what was clicked by the script, and where the keyboard is."""
+        decision = policy.evaluate_autofill_gate(policy.GateContext(True, self.origin, self.origin + "/", allow_http_autofill=True, user_triggered=True), adapter, FORM)
+        script = policy.build_probe_js(adapter, self.origin, allow_http=True) if probe else policy.build_atomic_fill_js(decision, adapter, "admin", "pw-one", submit=True)
+        pages = json.dumps(bodies).replace("<", "\\u003c")
+        found, _ = self.fill('<div id="stage"></div>', script=(
+            f'{pages}.map(function (body) {{ var clicked = []; document.onclick = function (e) {{ clicked.push(e.target.dataset.is || "?"); }}; document.onsubmit = function () {{ return false; }};'
+            f'document.getElementById("stage").innerHTML = body; var answer = {script}; return {{answer: answer, clicked: clicked, focus: document.activeElement.dataset.is || ""}}; }})'))
+        self.assertEqual((len(found), self.posts), (len(bodies), []))
+        return found
+
+    CODES = ("captcha", "code", "yzm", "randcode", "validatecode", "verifycode", "vcode", "checkcode", "authcode", "kaptcha", "seccode", "smsCode", "sms", "otp", "totp", "token", "LoginToken")
+
+    def test_fields_for_a_code_are_known_by_their_name(self) -> None:
+        # Outside of the form, so that only the name tells.
+        fields = [f'<input {attribute}="{word}">' for word in self.CODES for attribute in ("name", "id", "placeholder")]
+        fields += [f'<input placeholder="{text}">' for text in ("请输入验证码", "校验码", "动态口令", "短信口令")]
+        for field, found in zip(fields, self.try_all([self.LOGIN.format(more="") + field for field in fields], probe=True), strict=True):
+            self.assertEqual((found["answer"]["username_fields"], found["answer"]["captcha"]), (1, True), field)
+
+    def test_an_account_or_a_password_is_not_taken_for_a_code(self) -> None:
+        login = self.LOGIN.format(more="")
+        pages = [login.replace('name="username"', other) for other in ('name="account"', 'name="userAccount"', 'name="usercode"', 'name="accountToken"', 'id="usercode"', 'name="user" placeholder="User code"', 'name="code" placeholder="请输入账号"')]
+        pages += [login.replace('name="pw"', 'name="passcode"'), login.replace('name="pw"', 'id="tokenPassword"'), login + '<input type="hidden" name="csrf_token">',
+                  login + '<input type="checkbox" name="keep_token">']
+        for page, found in zip(pages, self.try_all(pages), strict=True):
+            self.assertEqual((found["answer"]["code"], found["answer"]["submitted"]), ("SUBMITTED", True), page)
+
+    def test_a_code_is_not_taken_for_the_account(self) -> None:
+        pages = [f'<form><input {field}><input type="password"><button type="submit">登录</button></form>' for field in ('name="code"', 'name="randcode"', 'placeholder="验证码"', 'name="userCaptcha"')]
+        for page, found in zip(pages, self.try_all(pages), strict=True):
+            self.assertEqual((found["answer"]["ok"], found["answer"]["code"]), (False, "FORM_UNRECOGNIZED"), page)
+
+    def test_any_other_field_that_wants_to_be_typed_in_stops_it(self) -> None:
+        """Whatever it is called."""
+        asks = [f'<input data-is="more" name="x1"{kind}>' for kind in ("", ' type="text"', ' type="number"', ' type="tel"', ' type="email"', ' type="search"', ' type="whatever"', " readonly")]
+        bare = '<div><input name="username"><input type="password">{more}</div><button type="submit">登录</button>'
+        elsewhere = '<input data-is="more" form="f" name="x1">' + self.LOGIN.format(more="").replace("<form", '<form id="f"')
+        pages = [form.format(more=more) for form in (self.LOGIN, bare) for more in asks] + [elsewhere]
+        for page, found in zip(pages, self.try_all(pages), strict=True):
+            self.assertEqual((found["answer"]["code"], found["answer"]["submitted"], found["clicked"], found["focus"]), ("WAIT_CAPTCHA", False, [], "more"), page)
+        for page, found in zip(pages, self.try_all(pages, probe=True), strict=True):
+            self.assertTrue(found["answer"]["captcha"], page)
+
+    def test_what_a_template_calls_a_captcha_is_one_whatever_it_is(self) -> None:
+        adapter = policy.validate_adapter_config({"id": "mine", "selectors": {"captcha": ["#slide", "[[", "#robot"]}})  # one that is no selector hides no other
+        pages = [self.LOGIN.format(more="") + more for more in ('<div id="slide">&gt;&gt;</div>', '<input type="checkbox" id="robot">', '<input name="yzm">')]
+        for page, found in zip(pages, self.try_all(pages, adapter=adapter), strict=True):
+            self.assertEqual((found["answer"]["code"], found["answer"]["submitted"], found["clicked"]), ("WAIT_CAPTCHA", False, []), page)
+
+    def test_what_is_not_typed_in_does_not_stop_it(self) -> None:
+        pages = [self.LOGIN.format(more=more) for more in ('<input type="hidden" name="x1">', '<input type="checkbox" name="x1">', '<input type="radio" name="x1">', '<input type="reset">',
+                                                           '<input type="button" value="?">', '<input name="x1" style="display:none">')]
+        pages.append(self.LOGIN.format(more="") + '<form><input name="search"></form>')  # of another form
+        for page, found in zip(pages, self.try_all(pages), strict=True):
+            self.assertEqual((found["answer"]["code"], found["answer"]["submitted"]), ("SUBMITTED", True), page)
+
+    FIELDS = '<input name="username"><input type="password">'
+
+    def test_only_a_button_for_the_login_is_clicked(self) -> None:
+        right = ('<button data-is="b" type="submit">Go</button>', '<input data-is="b" type="submit">', '<button data-is="b">登录</button>', '<button data-is="b" type="button">登 录</button>',
+                 '<button data-is="b" type="button">Login</button>', '<button data-is="b" type="button"> Log in </button>', '<button data-is="b" type="button">SIGN IN</button>',
+                 '<button data-is="b" type="button">Submit</button>', '<input data-is="b" type="button" value="登录">', '<button data-is="b" type="button">立即登录</button>', '<button data-is="b" type="button" id="btnLogin">→</button>',
+                 '<button data-is="b" type="button" name="login">→</button>', '<input data-is="b" type="button" name="doLogin" value="→">')
+        beside = '<button type="button" data-is="eye">显示密码</button><button type="button" data-is="lang">EN</button>'
+        pages = [form.format(self.FIELDS + beside + button) for form in ("<form>{}</form>", "<div>{}</div>") for button in right]
+        for page, found in zip(pages, self.try_all(pages), strict=True):
+            self.assertEqual((found["answer"]["code"], found["answer"]["submitted"], found["clicked"]), ("SUBMITTED", True, ["b"]), page)
+
+    def test_no_button_is_clicked_by_guessing(self) -> None:
+        wrong = ("", '<button type="button">显示密码</button>', "<button>EN</button>", '<button type="button">×</button>', '<input type="button" value="刷新">', '<button type="button">短信登录</button>', '<button type="button">扫码登录</button>',
+                 '<button type="button" id="forgotLoginPassword">忘记密码</button>', '<button type="button" id="login-reset">重置</button>',
+                 '<button type="button">登录</button><button type="button">Login</button>')
+        pages = [form.format(self.FIELDS + button) for form in ("<form>{}</form>", "<div>{}</div>") for button in wrong]
+        pages.append(f'<div>{self.FIELDS}</div><form><input name="q"><button type="submit">搜索</button></form>'.replace('<input name="q">', ""))  # the button of another form
+        for page, found in zip(pages, self.try_all(pages), strict=True):
+            self.assertEqual((found["answer"]["ok"], found["answer"]["code"], found["answer"]["submitted"], found["clicked"]), (True, "FILLED", False, []), page)
+
     def test_pages_that_are_not_understood_get_nothing(self) -> None:
         self.pages["/frame"] = "<!DOCTYPE html>" + self.LOGIN.format(more="")
         login = self.LOGIN.format(more="")
@@ -589,8 +677,9 @@ class BrowserTests(HostCase):
     def test_without_webview2(self) -> None:
         self.assertIsInstance(self.host.browser, browser_contract.NullBrowserController)
         status = self.ok("GET", "/browser/status")
-        self.assertEqual((status["available"], status["engine"]), (False, None))
-        self.assertTrue(status["reason"])
+        self.assertTrue(status.pop("reason"))
+        self.assertEqual(status, {"available": False, "engine": None, "engine_version": None, "tabs_count": 0, "active_tab_id": None, "split_mode": False,
+                                  "free_memory_mb": None, "soft_limit": 0, "hard_limit": 0})
         for path, body in (("/tabs", {"asset_id": ASSET, "endpoint_id": "web1"}), ("/tabs", {}), ("/tabs/t1/activate", {}), ("/tabs/t1/navigate", {"action": "reload"}), ("/tabs/t1/close", {}),
                            ("/tabs/t1/autofill", {}), ("/tabs/t1/tofu-decision", {"decision": "trust"}), ("/layout", {})):
             self.refused(501, "EMBEDDED_BROWSER_UNAVAILABLE", "POST", "/browser" + path, body)
@@ -599,7 +688,7 @@ class BrowserTests(HostCase):
 
     def test_what_a_tab_may_do_is_in_the_ledger_not_in_the_request(self) -> None:
         browser = self.browser()
-        self.ok("POST", "/browser/tabs", {"asset_id": ASSET, "endpoint_id": "web1", "allow_http_autofill": True, "url": "https://192.0.2.1:8443/other"})
+        self.ok("POST", "/browser/tabs", {"asset_id": ASSET, "endpoint_id": "web1", "url": "https://192.0.2.1:8443/other"})
         request = browser.calls[-1][1]
         self.assertEqual((request.url, request.expected_origin, request.allow_http_autofill, request.adapter["id"], request.asset_name),
                          ("https://192.0.2.1:8443/other", "https://192.0.2.1:8443", False, "generic_password", "防火墙"))
@@ -637,6 +726,56 @@ class BrowserTests(HostCase):
             self.refused(400, "INVALID_INPUT", "POST", "/browser" + path, body)
         self.assertEqual(len(browser.calls), count)
 
+    def test_a_field_that_is_not_known_is_refused_and_not_passed_over(self) -> None:
+        """Else ``{"slot": "B"}`` would send the password of the slot in use."""
+        browser = self.browser()
+        tab, trust, place = {"asset_id": ASSET, "endpoint_id": "web1"}, {"decision": "trust", "sha256": "ab" * 32}, {"x": 0, "y": 0, "width": 5, "height": 5}
+        for path, body, unknown in (("/tabs", tab, ("allow_http_autofill", "title", "adapter", "slot")), ("/tabs/t1/autofill", {"username": "admin"}, ("slot", "auto_submit", "user_triggered", "password")),
+                                    ("/tabs/t1/tofu-decision", trust, ("acceptChange", "fingerprint")), ("/tabs/t1/navigate", {"action": "reload"}, ("force",)),
+                                    ("/layout", place, ("bounds", "overlayDepth"))):
+            self.ok("POST", "/browser" + path, body)
+            count = len(browser.calls)
+            for name in unknown:
+                answer = self.refused(400, "INVALID_INPUT", "POST", "/browser" + path, {**body, name: "pw-in-the-wrong-place"})
+                self.assertNotIn("pw-in-the-wrong-place", json.dumps(answer))
+            self.assertEqual(len(browser.calls), count, path)
+
+    PLACE = {"x": 0, "y": 0, "width": 800, "height": 600}
+
+    def test_the_whole_layout(self) -> None:
+        browser = self.browser()
+        usual = browser_contract.Layout(0, 0, 800, 600)
+        self.assertEqual((usual.visible, usual.scale, usual.overlay_depth, usual.dragging, usual.dock_width, usual.split), (True, 1.0, 0, False, 0.0, None))
+        for more, wanted in (({}, {}), ({"visible": False, "scale": 1.5, "overlay_depth": 2, "dragging": True, "dock_width": 320.5}, None), ({"overlay_depth": 100, "dock_width": 10000}, None),
+                             ({"split": None}, {}), ({"split": True}, None), ({"split": False}, None), ({"split": "t2"}, None), ({"split": {"enabled": True, "tab_id": "t2", "ratio": 0.4}}, None),
+                             ({"split": {"enabled": True, "tab_id": None}}, None), ({"split": {"enabled": True, "ratio": 0.1}}, None), ({"split": {"enabled": True, "ratio": 0.9}}, None),
+                             ({"split": {"enabled": False, "tab_id": None, "ratio": 0.5}}, {"split": None}), ({"split": {"enabled": False}}, {"split": None})):
+            self.ok("POST", "/browser/layout", {**self.PLACE, **more})
+            self.assertEqual(browser.calls[-1], ("layout", dataclasses.replace(usual, **(more if wanted is None else wanted))), more)
+
+    def test_a_layout_that_is_not_right(self) -> None:
+        browser = self.browser()
+        for more in ({"overlay_depth": -1}, {"overlay_depth": 101}, {"overlay_depth": 1.0}, {"overlay_depth": True}, {"overlay_depth": None}, {"dragging": 1}, {"dragging": None}, {"dock_width": -1},
+                     {"dock_width": 10001}, {"dock_width": "1"}, {"dock_width": True}, {"split": ""}, {"split": 1}, {"split": []}, {"split": "a b"}, {"split": {}}, {"split": {"tab_id": "t2"}},
+                     {"split": {"enabled": 1}}, {"split": {"enabled": True, "tab_id": ""}}, {"split": {"enabled": True, "tab_id": 1}}, {"split": {"enabled": True, "ratio": 0.09}},
+                     {"split": {"enabled": True, "ratio": 0.91}}, {"split": {"enabled": True, "ratio": "0.5"}}, {"split": {"enabled": True, "ratio": True}}, {"split": {"enabled": True, "ratio": None}},
+                     {"split": {"enabled": True, "left_tab_id": "t1"}}, {"split": {"enabled": False, "right_tab_id": "t1"}}, {"split": {"enabled": False, "ratio": 5}}):
+            self.refused(400, "INVALID_INPUT", "POST", "/browser/layout", {**self.PLACE, **more})
+        for text in ("NaN", "Infinity", "-Infinity"):  # which Python's JSON lets through
+            for name in ('"dock_width": %s', '"split": {"enabled": true, "ratio": %s}'):
+                self.refused(400, "INVALID_INPUT", "POST", "/browser/layout", content=('{"x": 0, "y": 0, "width": 1, "height": 1, ' + name % text + "}").encode())
+        self.assertEqual(browser.calls, [])
+
+    def test_a_login_without_an_account_is_not_filled_in(self) -> None:
+        """It would empty the field that the page has filled itself."""
+        self.put("A", "pw-one", username="")
+        services = self.host.browser_services
+        with mock.patch.object(self.host.vault, "password") as password, self.assertRaises(browser_contract.HostApiError) as refused:
+            services.credential(ASSET, "web1", "", "A")
+        password.assert_not_called()
+        self.assertEqual((refused.exception.status, refused.exception.code), (409, "USERNAME_MISSING"))
+        self.assertEqual(services.credential(ASSET, "web1", "root", "A").username, "root")  # the user has said which
+
     def test_locking_and_leaving_clear_the_browser(self) -> None:
         browser = self.browser()
         for lock in (lambda: self.ok("POST", "/vault/lock", {}), self.host.system_locked, self.host.close):
@@ -663,7 +802,10 @@ class BrowserTests(HostCase):
         self.assertEqual(services.credential(ASSET, "web1", "", "B"), browser_contract.Credential("s1", "B", "admin", "pw-two"))
         self.assertNotIn("pw-two", repr(services.credential(ASSET, "web1", "", "B")))
         self.assertEqual(services.certificate_state("192.0.2.1:8443", "ab" * 32, system_trusted=False), policy.CERT_FIRST_VISIT)
+        self.assertEqual(services.pins("192.0.2.1:8443"), [])
         services.pin_certificate("192.0.2.1:8443", "ab" * 32, "fw")
+        self.assertEqual([(row["host_port"], row["sha256"]) for row in services.pins("192.0.2.1:8443")], [("192.0.2.1:8443", "ab" * 32)])
+        self.assertEqual(services.pins("192.0.2.9:8443"), [])
         self.assertEqual(services.certificate_state("192.0.2.1:8443", "ab" * 32, system_trusted=False), policy.CERT_PINNED)
         self.assertEqual(services.certificate_state("192.0.2.1:8443", "cd" * 32, system_trusted=True), policy.CERT_CHANGED)
         with self.assertRaises(browser_contract.HostApiError):  # a changed one only if the user says so
