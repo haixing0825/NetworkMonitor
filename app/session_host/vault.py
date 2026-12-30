@@ -26,7 +26,7 @@ from cryptography.exceptions import InvalidTag
 from app.session_host import backup_file, crypto, dpapi
 from app.session_host.backoff import Backoff
 from app.session_host.errors import HostApiError, invalid, vault_locked
-from app.session_host.vault_db import VAULT_NAME, VaultDatabase, save_copy, unavailable
+from app.session_host.vault_db import VAULT_NAME, VaultDatabase, remove_unfinished, save_copy, unavailable
 from app.version import APP_VERSION
 
 Row = dict[str, Any]
@@ -99,6 +99,10 @@ def slot_empty(slot: str) -> HostApiError:
     return HostApiError(409, "SLOT_EMPTY", f"槽位 {slot} 还没有保存密码。")
 
 
+def dpapi_failed() -> HostApiError:
+    return HostApiError(500, "DPAPI_FAILED", "Windows 本机快捷解锁加密失败，请检查当前 Windows 账户凭据服务。")
+
+
 class Vault:
     def __init__(self, data_dir: Path, clock: Callable[[], float], kdf: crypto.KdfParams, on_lock: Callable[[], None]) -> None:
         self.data_dir = data_dir
@@ -106,10 +110,12 @@ class Vault:
         self._clock, self._kdf, self._on_lock = clock, kdf, on_lock
         self._lock = threading.RLock()
         self._key: bytearray | None = None
+        self.lock_generation = 0  # one more at each locking: what was begun before must not leave anything after it
         self._last_used = 0.0
         self._checked: bool | None = None  # None: the file has not been looked at yet
-        # ``_confirm_tries``: of all that asks for the master password although the vault is open.
-        self._unlock_tries, self._confirm_tries, self._change_tries = Backoff(clock), Backoff(clock), Backoff(clock)
+        # ``_confirm_tries``: of all that asks for the master password although the vault is open. One count for all doors.
+        self._unlock_tries, self._confirm_tries = Backoff(clock), Backoff(clock)
+        remove_unfinished(self.db)
 
     # ------------------------------------------------------------------ the key
     def _there(self) -> bool:
@@ -132,6 +138,11 @@ class Vault:
         if used:
             self._last_used = self._clock()
         return self._key
+
+    def refuse_if_locked(self) -> None:
+        """A vault that is not set up yet is not locked."""
+        if self.status()["state"] == "locked":
+            raise vault_locked()
 
     def _open_with(self, password: str, head: sqlite3.Row) -> bytearray | None:
         """The key of the vault, None for a wrong password."""
@@ -211,7 +222,7 @@ class Vault:
                 try:
                     key = bytearray(dpapi.unprotect(head["dpapi_blob"], head["vault_id"].encode()))
                 except OSError:
-                    raise HostApiError(409, "DPAPI_FAILED", "Windows 快捷解锁不可用，请输入主密码。") from None
+                    raise dpapi_failed() from None
             else:
                 key = self._check_master(password, self._unlock_tries)
             self._take_key(key)
@@ -221,6 +232,7 @@ class Vault:
         with self._lock:
             crypto.wipe(self._key)
             self._key = None
+            self.lock_generation += 1
         self._on_lock()
 
     def expire(self) -> None:
@@ -233,7 +245,8 @@ class Vault:
         """Only the wrapping changes: no password of a device is sealed anew."""
         new = new_master(new)
         with self._lock:
-            key = self._check_master(current, self._change_tries)
+            self.expire()
+            key = self._check_master(current, self._unlock_tries if self._key is None else self._confirm_tries)
             try:
                 wrapped = self._wrap(key, new, self._head()["vault_id"])
             finally:
@@ -253,7 +266,10 @@ class Vault:
             blob, head = None, self._head()
             if enabled:
                 self._confirm(master_password)
-                blob = dpapi.protect(bytes(self._require_key()), head["vault_id"].encode())
+                try:
+                    blob = dpapi.protect(bytes(self._require_key()), head["vault_id"].encode())
+                except OSError:
+                    raise dpapi_failed() from None
             with self._write() as connection:
                 _update(connection, "vault", {"dpapi_enabled": int(enabled), "dpapi_blob": blob}, "id = 1")
             return self.status()

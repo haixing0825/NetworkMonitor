@@ -12,9 +12,10 @@ from typing import Any
 
 from app.session_host import backup_file, crypto
 from app.session_host.clipboard import CLEAR_AFTER_SECONDS, Backend, ClipboardError, ClipboardGuard, system_clipboard
-from app.session_host.errors import HostApiError
+from app.session_host.errors import HostApiError, vault_locked
 from app.session_host.imports import Imports
 from app.session_host.vault import Vault, valid_id
+from app.session_host.vault_db import remove_unfinished
 
 SESSION_SECONDS, MAX_SESSIONS = 3600, 16
 RESTORE_SECONDS = 10 * 60
@@ -27,8 +28,8 @@ class SessionHost:
                  kdf: crypto.KdfParams | None = None) -> None:
         self._clock = clock
         self.clipboard = ClipboardGuard(clipboard if clipboard is not None else system_clipboard())
-        self.imports = Imports(clock)
         self.vault = Vault(data_dir, clock, kdf or crypto.KdfParams(), self._forget)
+        self.imports = Imports(clock, lambda: self.vault.lock_generation)
         self._lock = threading.Lock()
         self._sessions: dict[str, tuple[str, float]] = {}
         self._restores: dict[str, tuple[list[dict[str, Any]], float]] = {}
@@ -81,6 +82,7 @@ class SessionHost:
 
     def close(self) -> None:
         self.vault.lock()
+        remove_unfinished(self.vault.db)
 
     # ---- what needs more than one part
     def copy(self, set_id: str, slot: str) -> dict[str, Any]:
@@ -99,9 +101,14 @@ class SessionHost:
         return {"cleared": True}
 
     def inspect_restore(self, raw: bytes, password: str) -> dict[str, Any]:
+        """Not while the vault is locked: the passwords of the backup would stay in memory."""
+        since = self.vault.lock_generation
+        self.vault.refuse_if_locked()
         sets, shown = self.vault.inspect(backup_file.unpack(raw, password))
         token = secrets.token_urlsafe(24)
         with self._lock:
+            if since != self.vault.lock_generation:  # ``_forget`` of that locking has gone by already
+                raise vault_locked()
             self._restores = {token: (sets, self._clock() + RESTORE_SECONDS)}
         return {"restore_token": token, **shown}
 

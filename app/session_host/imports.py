@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from app.session_host import table_reader
-from app.session_host.errors import HostApiError, import_not_found, invalid
+from app.session_host.errors import HostApiError, import_not_found, invalid, vault_locked
 from app.session_host.table_reader import Table
 from app.utils.address import SCHEME, AddressError, format_host_port, has_login, is_port, parse_address
 from app.utils.netutil import is_safe_host_argument, is_safe_username
@@ -205,8 +205,9 @@ class _Staged:
 
 
 class Imports:
-    def __init__(self, clock: Callable[[], float]) -> None:
-        self._clock = clock
+    def __init__(self, clock: Callable[[], float], lock_generation: Callable[[], int] = lambda: 0) -> None:
+        """``lock_generation``: of the vault. A file that was read while it was locked is not kept."""
+        self._clock, self._lock_generation = clock, lock_generation
         self._lock = threading.Lock()
         self._staged: _Staged | None = None
 
@@ -234,12 +235,15 @@ class Imports:
                 self._staged = None
 
     def upload(self, raw: bytes, filename: str) -> Row:
+        since = self._lock_generation()
         self.clear()  # the one before is of no use any more, whatever becomes of this one
         source = table_reader.open_table(raw, filename)
         sheet, table = source.first()
         staged = _Staged(uuid.uuid4().hex, filename, source, sheet, table, _checked_suggestion(table), self._clock() + KEEP_SECONDS)
         staged.read()
         with self._lock:
+            if self._lock_generation() != since:  # ``clear`` of that locking has gone by already
+                raise vault_locked()
             self._staged = staged
             return _shown(staged)
 

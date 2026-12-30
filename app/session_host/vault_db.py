@@ -18,6 +18,7 @@ from app.utils.private_files import ensure_private_file_permissions, write_priva
 VAULT_NAME = "vault.db"
 APPLICATION_ID = 0x4E4D5654  # "NMVT"
 USER_VERSION = 1
+UNFINISHED = ".vault-tmp-"
 BACKUPS, KEEP = "ledger-backups", 7  # the same folder as the ledger's, under names that the ledger leaves alone
 
 # A pending row came with an import that is not finished; it is of the operation ``op_id`` and not in use yet.
@@ -124,11 +125,21 @@ class VaultDatabase:
             connection.execute(f"PRAGMA user_version = {USER_VERSION}")
 
 
+def remove_unfinished(database: VaultDatabase) -> None:
+    """What a copy left behind that was killed on its way. One host has one vault, and copies under its lock."""
+    try:
+        for left in (database.path.parent / BACKUPS).glob(UNFINISHED + "*"):
+            shutil.rmtree(left, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def save_copy(database: VaultDatabase, app_version: str) -> Path:
     """data/ledger-backups/vault-<time>-before-restore/vault.db, still encrypted. Raises ``OSError`` or ``sqlite3.Error``."""
     folder = database.path.parent / BACKUPS
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    unfinished = folder / f".vault-tmp-{secrets.token_hex(6)}"
+    remove_unfinished(database)
+    unfinished = folder / f"{UNFINISHED}{secrets.token_hex(6)}"
     unfinished.mkdir(mode=0o700)
     try:
         copy = unfinished / VAULT_NAME

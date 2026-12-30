@@ -23,11 +23,15 @@ class ClipboardError(Exception):
     """The text can be shown."""
 
 
+class ClipboardUnavailable(ClipboardError):
+    """There is no clipboard that we can use, nor will there be one in a few seconds."""
+
+
 class Backend:
     warning: str | None = None  # what the user should know about this clipboard
 
     def write(self, text: str) -> None:
-        raise ClipboardError("当前系统不支持由网哨写入剪贴板，请使用“查看密码”后手动输入。")
+        raise ClipboardUnavailable("当前系统不支持由网哨写入剪贴板，请使用“查看密码”后手动输入。")
 
     def clear_if(self, ours: Callable[[str], bool]) -> bool:
         """Empties the clipboard if it holds what ``ours`` accepts."""
@@ -46,7 +50,7 @@ class LinuxClipboard(Backend):
         for name, write, read, clear in self._PROGRAMS:
             if os.environ.get("WAYLAND_DISPLAY" if name == "wl-copy" else "DISPLAY") and shutil.which(name):
                 return write, read, clear
-        raise ClipboardError("当前系统缺少剪贴板工具（xclip、xsel 或 wl-clipboard），无法复制；请使用“查看密码”。")
+        raise ClipboardUnavailable("当前系统缺少剪贴板工具（xclip、xsel 或 wl-clipboard），无法复制；请使用“查看密码”。")
 
     @staticmethod
     def _run(command: tuple[str, ...], text: str = "", *, read: bool = False) -> str:
@@ -181,8 +185,12 @@ class ClipboardGuard:
             try:
                 self._backend.write(text)
                 del self._ours[:-1]
+            except ClipboardUnavailable:
+                self._ours = []
+                raise
             finally:
-                self._start_timer(CLEAR_AFTER_SECONDS)
+                if self._ours:
+                    self._start_timer(CLEAR_AFTER_SECONDS)
             return self._backend.warning
 
     def _start_timer(self, seconds: float) -> None:
@@ -202,6 +210,8 @@ class ClipboardGuard:
                 return
             try:
                 self._clear()
+            except ClipboardUnavailable:
+                pass
             except ClipboardError:  # another program has it open: the password must not stay for that
                 self._start_timer(RETRY_SECONDS)
 
@@ -211,6 +221,8 @@ class ClipboardGuard:
             self._stop_timer()
             try:
                 self._clear()
+            except ClipboardUnavailable:
+                raise
             except ClipboardError:
                 self._start_timer(RETRY_SECONDS)
                 raise
@@ -218,5 +230,9 @@ class ClipboardGuard:
     def _clear(self) -> None:
         if not self._ours:
             return
-        self._backend.clear_if(lambda text: any(hmac.compare_digest(self._hash(text), mark) for mark in self._ours))
+        try:
+            self._backend.clear_if(lambda text: any(hmac.compare_digest(self._hash(text), mark) for mark in self._ours))
+        except ClipboardUnavailable:
+            self._ours = []
+            raise
         self._ours = []
