@@ -3,7 +3,7 @@ import { DOMWrapper, flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { createMemoryHistory, createRouter } from "vue-router";
 import App from "../App.vue";
-import { resetHostSession } from "../api/sessionHost";
+import { normalizeBrowserTab, resetHostSession, sessionHostApi } from "../api/sessionHost";
 import { resetCapabilitiesState, setCapabilitiesForTest } from "../composables/capabilities";
 import { resetLedgerState } from "../composables/ledger";
 import { resetOverlayBus, useOverlayBus } from "../composables/overlayBus";
@@ -18,7 +18,12 @@ import NmDialog from "../components/ui/NmDialog.vue";
 import { installGuards, routes } from "../router";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
-import type { BrowserLayoutPayload, CapabilitiesResponse, SessionBannerState } from "../types/v44";
+import type {
+  BrowserLayoutPayload,
+  CapabilitiesResponse,
+  LoginAdapterConfig,
+  SessionBannerState,
+} from "../types/v44";
 import { launchExternalClient } from "../utils/launcher";
 import TargetsView from "../views/TargetsView.vue";
 
@@ -72,15 +77,24 @@ const makeTarget = (over: Partial<TargetRow> = {}): TargetRow => ({
 });
 
 function installMockWebSocket() {
-  const created: Array<{ url: string; sent: string[]; closed: boolean; triggerOpen: () => void; triggerMessage: (data: string) => void }> = [];
+  const created: Array<{
+    url: string;
+    sent: Array<string | Uint8Array>;
+    closed: boolean;
+    getBinaryType: () => string;
+    triggerOpen: () => void;
+    triggerMessage: (data: unknown) => void;
+    triggerClose: (code?: number, reason?: string) => void;
+  }> = [];
   class MockWS {
     static OPEN = 1;
     readyState = 1;
+    binaryType = "blob";
     onopen: (() => void) | null = null;
-    onmessage: ((ev: { data: string }) => void) | null = null;
+    onmessage: ((ev: { data: unknown }) => void) | null = null;
     onerror: (() => void) | null = null;
-    onclose: (() => void) | null = null;
-    sent: string[] = [];
+    onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+    sent: Array<string | Uint8Array> = [];
     closed = false;
     url: string;
     constructor(url: string) {
@@ -89,14 +103,16 @@ function installMockWebSocket() {
         url,
         sent: this.sent,
         closed: false,
+        getBinaryType: () => this.binaryType,
         triggerOpen: () => this.onopen?.(),
-        triggerMessage: (data: string) => this.onmessage?.({ data }),
+        triggerMessage: (data: unknown) => this.onmessage?.({ data }),
+        triggerClose: (code = 1000, reason = "") => this.onclose?.({ code, reason }),
       };
       created.push(rec);
       queueMicrotask(() => this.onopen?.());
     }
-    send(data: string) {
-      this.sent.push(String(data));
+    send(data: string | Uint8Array) {
+      this.sent.push(data);
     }
     close() {
       this.closed = true;
@@ -518,7 +534,7 @@ describe("V4.4 Phase 2 — 10-state hint banner & 36px inline credential switch 
     expect(wrapper.find("[data-test=inline-cred-strip]").exists()).toBe(true);
     await wrapper.find("[data-test=inline-fill-B]").trigger("click");
     await flushPromises();
-    expect(autofillCalls).toEqual([{ slot: "B", auto_submit: false, user_triggered: true }]);
+    expect(autofillCalls).toEqual([{ auth_slot: "B", submit: false }]);
 
     // 2. TLS_SELF_SIGNED_FIRST shows SHA-256 fingerprint & submits tofu-decision
     sessions.setTabBanner("tab-bn-1", "TLS_SELF_SIGNED_FIRST", "", {
@@ -529,9 +545,13 @@ describe("V4.4 Phase 2 — 10-state hint banner & 36px inline credential switch 
     expect(wrapper.find("[data-test=banner-cert-sha256]").exists()).toBe(true);
     await wrapper.find("[data-test=tofu-trust-btn]").trigger("click");
     await flushPromises();
-    expect(tofuCalls[0]).toEqual({ decision: "trust", sha256: "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99" });
+    expect(tofuCalls[0]).toEqual({
+      decision: "trust",
+      sha256: "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+      accept_change: false,
+    });
 
-    // 3. TLS_FINGERPRINT_CHANGED renders high-severity red diff banner
+    // 3. TLS_FINGERPRINT_CHANGED renders high-severity red diff banner & sends accept_change:true / decision:"reject"
     sessions.setTabBanner("tab-bn-1", "TLS_FINGERPRINT_CHANGED", "", {
       expected_sha256: "11:11:11:11:11:11:11:11:11:11:11:11",
       sha256: "99:99:99:99:99:99:99:99:99:99:99:99",
@@ -540,6 +560,27 @@ describe("V4.4 Phase 2 — 10-state hint banner & 36px inline credential switch 
     await flushPromises();
     expect(wrapper.find("[data-test=session-banner]").classes()).toContain("bn-danger");
     expect(wrapper.find("[data-test=banner-cert-diff]").exists()).toBe(true);
+    await wrapper.find("[data-test=tofu-trust-changed-btn]").trigger("click");
+    await flushPromises();
+    expect(tofuCalls[1]).toEqual({
+      decision: "trust",
+      sha256: "99:99:99:99:99:99:99:99:99:99:99:99",
+      accept_change: true,
+    });
+
+    sessions.setTabBanner("tab-bn-1", "TLS_FINGERPRINT_CHANGED", "", {
+      expected_sha256: "11:11:11:11:11:11:11:11:11:11:11:11",
+      sha256: "99:99:99:99:99:99:99:99:99:99:99:99",
+      fingerprint_changed: true,
+    });
+    await flushPromises();
+    await wrapper.find("[data-test=tofu-cancel-btn]").trigger("click");
+    await flushPromises();
+    expect(tofuCalls[2]).toEqual({
+      decision: "reject",
+      sha256: "99:99:99:99:99:99:99:99:99:99:99:99",
+      accept_change: false,
+    });
 
     // 4. LOGIN_FAILED_AUTH stops retry & provides 1-click switch to standby slot
     sessions.setTabBanner("tab-bn-1", "LOGIN_FAILED_AUTH");
@@ -548,14 +589,17 @@ describe("V4.4 Phase 2 — 10-state hint banner & 36px inline credential switch 
     await wrapper.find("[data-test=banner-retry-alt-slot-btn]").trigger("click");
     await flushPromises();
     expect(autofillCalls).toHaveLength(2);
-    expect(autofillCalls[1]).toEqual({ slot: "A", auto_submit: false, user_triggered: true });
+    expect(autofillCalls[1]).toEqual({ auth_slot: "A", submit: false });
 
-    // 5. Remaining banner states render cleanly
+    // 5. Remaining banner states render cleanly (including DETECTING_FORM, FILLED_WAIT_SUBMIT, FORM_UNRECOGNIZED)
     const remaining: SessionBannerState[] = [
       "LOADING",
+      "DETECTING_FORM",
       "HTTP_PLAINTEXT_WARN",
       "VAULT_LOCKED",
       "NO_CREDENTIAL",
+      "FILLED_WAIT_SUBMIT",
+      "FORM_UNRECOGNIZED",
       "ADAPTER_NO_MATCH",
     ];
     for (const st of remaining) {
@@ -902,5 +946,451 @@ describe("V4.4 Phase 2 — Daily Round Groups (<=6 staggered launch & >6 subset 
     await launchExternalClient({ asset_id: "ast-sw", endpoint_id: "ep-ssh-1", protocol: "SSH", deviceName: "核心交换机" });
     expect(sessions.sshTabs.value).toHaveLength(1);
     expect(sessions.activeTab.value?.kind).toBe("ssh");
+  });
+});
+
+describe("V4.4 Phase 2 Wave 3B — Frozen Contract Alignment (D1~D12 + M2/M6)", () => {
+  it("D8 + D7 + D3: enforces createBrowserTab whitelist, BrowserStatusResponse engine_version/low-memory protection, and flat layout payload with scale & split.tab_id", async () => {
+    setCapabilitiesForTest(phase2Caps());
+    const origDpr = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { value: 1.5, configurable: true });
+
+    const tabCreateBodies: Record<string, unknown>[] = [];
+    const layoutBodies: Record<string, unknown>[] = [];
+    let mockFreeMemory = 4096;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ host_url: "http://127.0.0.1:19876", ticket: "tk-w3", reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-w3" });
+      if (url.includes("/api/host/browser/status")) {
+        return jsonRes({
+          available: true,
+          engine: "webview2",
+          engine_version: "126.0.2592.87",
+          tabs_count: 0,
+          active_tab_id: null,
+          split_mode: false,
+          free_memory_mb: mockFreeMemory,
+          soft_limit: 6,
+          hard_limit: 8,
+        });
+      }
+      if (url.endsWith("/api/host/browser/tabs") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}"));
+        tabCreateBodies.push(body);
+        return jsonRes({
+          tab_id: `tab-${body.endpoint_id}`,
+          asset_id: body.asset_id,
+          endpoint_id: body.endpoint_id,
+          url: body.url,
+          banner: { state: "DETECTING_FORM", message: "正在识别登录表单…", warnings: [] },
+        });
+      }
+      if (url.endsWith("/api/host/browser/layout") && init?.method === "POST") {
+        layoutBodies.push(JSON.parse(String(init.body ?? "{}")));
+        return jsonRes({ ok: true });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    try {
+      // D7: engine_version compatibility
+      const status = await sessionHostApi.getBrowserStatus();
+      expect(status.engine_version).toBe("126.0.2592.87");
+      expect(status.runtime_version).toBe("126.0.2592.87");
+
+      // D7: low-memory protection (< 1024 MB blocks tab creation)
+      mockFreeMemory = 512;
+      const sessions = useSessions();
+      const blocked = await sessions.openWebTab({
+        assetId: "a-low",
+        endpointId: "ep-low",
+        url: "https://10.0.0.99",
+        title: "低内存拦截测试",
+      });
+      expect(blocked.ok).toBe(false);
+      expect(blocked.reason).toBe("low_memory");
+      expect(tabCreateBodies).toHaveLength(0);
+
+      // D8: createBrowserTab strictly whitelists { asset_id, endpoint_id, url? }
+      mockFreeMemory = 4096;
+      const adapterCfg: LoginAdapterConfig = {
+        id: "huawei_usg",
+        name: "华为 USG 防火墙",
+        selectors: {
+          username: ["#user_name"],
+          password: ["#user_password"],
+          submit: ["#login_button"],
+          captcha: ['input[name*="captcha" i]'],
+        },
+        allow_same_origin_iframe: false,
+        success: { selector_present: ['[id*="logout" i]'], text_contains: [] },
+        failure: { selector_present: [], text_contains: ["用户名或密码错误"] },
+      };
+
+      await sessions.openWebTab({
+        assetId: "a-1",
+        endpointId: "ep-1",
+        url: "http://10.0.0.1:8080",
+        title: "设备1",
+        adapter: adapterCfg,
+        allowHttpAutofill: true,
+        autoSubmit: true,
+        slot: "B",
+      });
+      expect(tabCreateBodies).toHaveLength(1);
+      expect(Object.keys(tabCreateBodies[0]).sort()).toEqual(["asset_id", "endpoint_id", "url"]);
+      expect(tabCreateBodies[0]).toEqual({
+        asset_id: "a-1",
+        endpoint_id: "ep-1",
+        url: "http://10.0.0.1:8080",
+      });
+      // D6: DETECTING_FORM must NOT be misclassified as HTTP_PLAINTEXT_WARN on http:// URL
+      expect(sessions.tabs.value[0].bannerState).toBe("DETECTING_FORM");
+
+      // Open a second tab so split view has a secondary tab_id
+      await sessions.openWebTab({
+        assetId: "a-2",
+        endpointId: "ep-2",
+        url: "https://10.0.0.2",
+        title: "设备2",
+      });
+
+      // D3: flat layout payload (no nested `bounds`), scale === 1.5, unsplit sends split: null
+      layoutBodies.length = 0;
+      sessions.updateViewportBounds({ x: 240, y: 78, width: 1000, height: 600 }, true);
+      await flushPromises();
+      expect(layoutBodies).toHaveLength(1);
+      const unsplit = layoutBodies[0];
+      expect("bounds" in unsplit).toBe(false);
+      expect(Object.keys(unsplit).sort()).toEqual([
+        "dock_width",
+        "dragging",
+        "height",
+        "overlay_depth",
+        "scale",
+        "split",
+        "visible",
+        "width",
+        "x",
+        "y",
+      ]);
+      expect(unsplit).toEqual({
+        x: 240,
+        y: 78,
+        width: 1000,
+        height: 600,
+        visible: true,
+        scale: 1.5,
+        overlay_depth: 0,
+        dragging: false,
+        dock_width: 0,
+        split: null,
+      });
+
+      // D3: split enabled sends { enabled: true, tab_id: secondaryTabId, ratio }, and credDockOpen sends dock_width: 360
+      layoutBodies.length = 0;
+      sessions.toggleSplit(true);
+      sessions.toggleCredDock(true);
+      await flushPromises();
+      const splitPayload = layoutBodies[layoutBodies.length - 1];
+      expect(splitPayload.dock_width).toBe(360);
+      expect(splitPayload.split).toEqual({
+        enabled: true,
+        tab_id: "tab-ep-1",
+        ratio: 0.5,
+      });
+      expect("left_tab_id" in (splitPayload.split as Record<string, unknown>)).toBe(false);
+      expect("right_tab_id" in (splitPayload.split as Record<string, unknown>)).toBe(false);
+    } finally {
+      Object.defineProperty(window, "devicePixelRatio", { value: origDpr, configurable: true });
+    }
+  });
+
+  it("D1 + D5 + D6: sends auth_slot/submit whitelist on /autofill, syncs auth_slot_used & nested/flat normalizeBrowserTab states", async () => {
+    setCapabilitiesForTest(phase2Caps());
+    const autofillBodies: Record<string, unknown>[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ host_url: "http://127.0.0.1:19876", ticket: "tk-af", reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-af" });
+      if (url.includes("/api/host/browser/status")) {
+        return jsonRes({ available: true, tabs_count: 0, split_mode: false, free_memory_mb: 4096, soft_limit: 6, hard_limit: 8 });
+      }
+      if (url.endsWith("/api/host/browser/tabs") && init?.method === "POST") {
+        return jsonRes({
+          tab_id: "tab-af-1",
+          url: "https://10.0.0.5",
+          banner: { state: "DETECTING_FORM", message: "正在识别登录表单…", warnings: [] },
+        });
+      }
+      if (url.includes("/autofill") && init?.method === "POST") {
+        autofillBodies.push(JSON.parse(String(init.body ?? "{}")));
+        return jsonRes({
+          state: "FILLED_WAIT_SUBMIT",
+          code: "FILLED",
+          message: "账号和密码已填入，请确认并点击登录",
+          submitted: false,
+          move_focus: false,
+          warnings: ["HTTP_PLAINTEXT_WARN"],
+          tab_id: "tab-af-1",
+          auth_slot_used: "B",
+        });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    const sessions = useSessions();
+    await sessions.openWebTab({ assetId: "a-af", endpointId: "ep-af", url: "https://10.0.0.5", title: "测试防火墙" });
+    const wrapper = mount(WebSessionWorkspace);
+    await flushPromises();
+
+    // Open inline credential strip and trigger slot B autofill
+    await wrapper.find("[data-test=banner-switch-cred-btn]").trigger("click");
+    await wrapper.find("[data-test=inline-fill-B]").trigger("click");
+    await flushPromises();
+
+    expect(autofillBodies).toHaveLength(1);
+    expect(autofillBodies[0]).toEqual({ auth_slot: "B", submit: false });
+    expect("slot" in autofillBodies[0]).toBe(false);
+    expect("auto_submit" in autofillBodies[0]).toBe(false);
+    expect("user_triggered" in autofillBodies[0]).toBe(false);
+
+    // Tab banner & activeSlot reflect autofill response
+    expect(sessions.activeTab.value?.activeSlot).toBe("B");
+    expect(sessions.activeTab.value?.bannerState).toBe("FILLED_WAIT_SUBMIT");
+    expect(sessions.activeTab.value?.bannerMessage).toBe("账号和密码已填入，请确认并点击登录");
+    expect(sessions.activeTab.value?.bannerWarnings).toEqual(["HTTP_PLAINTEXT_WARN"]);
+    expect(toastState.message).toContain("槽位 B");
+
+    // Unit-check normalizeBrowserTab with nested certificate states & FORM_UNRECOGNIZED on http://
+    const certFirst = normalizeBrowserTab({
+      tab_id: "t-cert-1",
+      url: "https://10.0.0.8",
+      certificate: {
+        host_port: "10.0.0.8:443",
+        cn: "FW-EDGE-01",
+        sha256: "a".repeat(64),
+        expected_sha256: null,
+        state: "CERT_SELF_SIGNED_FIRST",
+      },
+    });
+    expect(certFirst.banner_state).toBe("TLS_SELF_SIGNED_FIRST");
+    expect(certFirst.cert_info?.cn).toBe("FW-EDGE-01");
+    expect(certFirst.cert_info?.subject).toBe("FW-EDGE-01");
+    expect(certFirst.cert_info?.self_signed).toBe(true);
+
+    const certChanged = normalizeBrowserTab({
+      tab_id: "t-cert-2",
+      url: "https://10.0.0.9",
+      certificate: {
+        host_port: "10.0.0.9:443",
+        cn: "FW-CORE-02",
+        sha256: "b".repeat(64),
+        expected_sha256: "a".repeat(64),
+        state: "CERT_FINGERPRINT_CHANGED",
+      },
+    });
+    expect(certChanged.banner_state).toBe("TLS_FINGERPRINT_CHANGED");
+    expect(certChanged.cert_info?.fingerprint_changed).toBe(true);
+    expect(certChanged.cert_info?.expected_sha256).toBe("a".repeat(64));
+
+    const unrecognizedHttp = normalizeBrowserTab({
+      tab_id: "t-http-1",
+      url: "http://10.0.0.10",
+      banner: { state: "FORM_UNRECOGNIZED", message: "未能识别登录表单", warnings: ["HTTP_PLAINTEXT_WARN"] },
+    });
+    expect(unrecognizedHttp.banner_state).toBe("FORM_UNRECOGNIZED");
+    expect(unrecognizedHttp.banner_warnings).toEqual(["HTTP_PLAINTEXT_WARN"]);
+
+    wrapper.unmount();
+  });
+
+  it("D2 + M6 + M2: sets WebSocket binaryType='arraybuffer', handles binary/text frames, 4423 vault-locked close, 1000 normal close, and idle-lock notice", async () => {
+    const sockets = installMockWebSocket();
+    setCapabilitiesForTest(phase2Caps());
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ host_url: "http://127.0.0.1:19876", ticket: "tk-ws", reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-ws" });
+      if (url.endsWith("/api/host/ssh/sessions") && init?.method === "POST") {
+        return jsonRes({
+          ssh_session_id: "ssh-ws-1",
+          status: "ready",
+          ws_path: "/api/host/ssh/ws/ssh-ws-1",
+          ws_ticket: "ticket-ws-1",
+        });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    const sessions = useSessions();
+    const res = sessions.openSshTab({
+      assetId: "a-ssh-ws",
+      endpointId: "ep-ssh-ws",
+      host: "10.0.0.20",
+      port: 22,
+      title: "核心汇聚交换机",
+    });
+    const wrapper = mount(SshTerminalTab, { props: { tab: res.tab! } });
+    await flushPromises();
+
+    // D2: binaryType must immediately be "arraybuffer"
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0].getBinaryType()).toBe("arraybuffer");
+
+    // M2: gentle 10-minute idle-lock notice visible in status bar
+    expect(wrapper.find("[data-test=ssh-idle-lock-notice]").text()).toContain(
+      "注：10 分钟无键盘输入将自动锁定保险箱并断开会话",
+    );
+
+    // D2: defensively accept ArrayBuffer, Blob, and string frames without crashing
+    sockets[0].triggerMessage(new TextEncoder().encode("Switch# ").buffer);
+    sockets[0].triggerMessage(new Blob(["show version\r\n"]));
+    sockets[0].triggerMessage('{"type":"pong"}');
+    sockets[0].triggerMessage("plain text output");
+    await flushPromises();
+
+    // M6: close code 4423 shows clear vault-locked disconnect alert + quick unlock & reconnect entry
+    sockets[0].triggerClose(4423, "vault locked");
+    await flushPromises();
+    expect(wrapper.find("[data-test=ssh-vault-locked-banner]").exists()).toBe(true);
+    expect(wrapper.find("[data-test=ssh-vault-locked-banner]").text()).toContain(
+      "保险箱已锁定，SSH 会话已安全断开，请重新解锁保险箱后再连接",
+    );
+    expect(wrapper.find("[data-test=ssh-status-badge]").text()).toBe("保险箱已锁定");
+    await wrapper.find("[data-test=ssh-unlock-vault-btn]").trigger("click");
+    expect(sessions.credDockOpen.value).toBe(true);
+
+    // Reconnect then verify close code 1000 shows normal end
+    await wrapper.find("[data-test=ssh-reconnect-after-unlock-btn]").trigger("click");
+    await flushPromises();
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].getBinaryType()).toBe("arraybuffer");
+    sockets[1].triggerClose(1000, "session ended");
+    await flushPromises();
+    expect(wrapper.find("[data-test=ssh-vault-locked-banner]").exists()).toBe(false);
+    expect(wrapper.find("[data-test=ssh-status-badge]").text()).toBe("已正常结束");
+
+    wrapper.unmount();
+  });
+
+  it("D9 + D10 + D11 + D12: aligns cert pin upsert/revoke, SSH list/delete flags, and launcher mode='unavailable' prompt", async () => {
+    setCapabilitiesForTest(
+      phase2Caps({
+        embedded_tabs: { supported: false, reason: "platform_unsupported", message: "麒麟桌面不支持 WebView2" },
+        external_open: { supported: true },
+      }),
+    );
+
+    const certUpsertBodies: Record<string, unknown>[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ host_url: "http://127.0.0.1:19876", ticket: "tk-misc", reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-misc" });
+      if (url.endsWith("/api/host/certs/pins") && init?.method === "POST") {
+        certUpsertBodies.push(JSON.parse(String(init.body ?? "{}")));
+        return jsonRes({
+          pin: {
+            host_port: "10.0.0.1:443",
+            sha256: "f".repeat(64),
+            cn: "FW-MAIN",
+            pinned_at: "2026-12-30T10:00:00Z",
+          },
+        });
+      }
+      if (url.includes("/api/host/certs/pins/") && init?.method === "DELETE") {
+        return jsonRes({ revoked: true });
+      }
+      if (url.endsWith("/api/host/ssh/sessions") && (!init?.method || init.method === "GET")) {
+        return jsonRes({
+          items: [
+            {
+              ssh_session_id: "ssh-list-1",
+              asset_id: "ast-1",
+              endpoint_id: "ep-1",
+              host: "10.0.0.2",
+              port: 22,
+              username: "admin",
+              status: "ready",
+              started_at: "2026-12-30T09:50:00Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/host/ssh/sessions/") && init?.method === "DELETE") {
+        return jsonRes({ closed: true });
+      }
+      if (url.includes("/api/local/launcher/open") && init?.method === "POST") {
+        return jsonRes({
+          mode: "unavailable",
+          session_id: null,
+          degraded_reason: "麒麟桌面不支持 WebView2",
+          message: "麒麟桌面不支持 WebView2，可改用外部方式打开。",
+          asset_id: "ast-k1",
+          asset_name: "核心防火墙",
+        });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    // D9: upsertCertPin sends cn + accept_change (never subject) and unwraps res.pin
+    const pin = await sessionHostApi.upsertCertPin({
+      host_port: "10.0.0.1:443",
+      sha256: "f".repeat(64),
+      cn: "FW-MAIN",
+      accept_change: true,
+    });
+    expect(certUpsertBodies[0]).toEqual({
+      host_port: "10.0.0.1:443",
+      sha256: "f".repeat(64),
+      cn: "FW-MAIN",
+      accept_change: true,
+    });
+    expect("subject" in certUpsertBodies[0]).toBe(false);
+    expect(pin.cn).toBe("FW-MAIN");
+    expect(pin.subject).toBe("FW-MAIN");
+    expect(pin.pinned_at).toBe("2026-12-30T10:00:00Z");
+    expect(pin.trusted_at).toBe("2026-12-30T10:00:00Z");
+
+    // D10: deleteCertPin supports { revoked: true } and deleteSshSession supports { closed: true }
+    const delPin = await sessionHostApi.deleteCertPin("10.0.0.1:443");
+    expect(delPin.revoked).toBe(true);
+    expect(delPin.deleted).toBe(true);
+
+    const delSsh = await sessionHostApi.deleteSshSession("ssh-list-1");
+    expect(delSsh.closed).toBe(true);
+    expect(delSsh.deleted).toBe(true);
+
+    // D11: listSshSessions maps started_at -> started_at & created_at
+    const sshList = await sessionHostApi.listSshSessions();
+    expect(sshList).toHaveLength(1);
+    expect(sshList[0].started_at).toBe("2026-12-30T09:50:00Z");
+    expect(sshList[0].created_at).toBe("2026-12-30T09:50:00Z");
+
+    // D12: launcher/open returning mode="unavailable" shows clear degraded_reason + external-open guidance
+    const launchRes = await launchExternalClient({
+      asset_id: "ast-k1",
+      endpoint_id: "ep-k1",
+      mode: "embedded",
+      protocol: "HTTPS",
+      deviceName: "核心防火墙",
+    });
+    expect(launchRes?.mode).toBe("unavailable");
+    expect(toastState.visible).toBe(true);
+    expect(toastState.message).toContain("麒麟桌面不支持 WebView2");
+    expect(toastState.message).toContain("外部");
   });
 });

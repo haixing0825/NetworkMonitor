@@ -161,7 +161,14 @@ export interface LauncherOpenRequest {
 }
 
 export interface LauncherOpenResponse {
-  mode: "embedded_tab" | "embedded_ssh" | "external_browser" | "external_ssh" | "external_rdp" | string;
+  mode:
+    | "embedded_tab"
+    | "embedded_ssh"
+    | "external_browser"
+    | "external_ssh"
+    | "external_rdp"
+    | "unavailable"
+    | string;
   endpoint?: AssetEndpoint | null;
   asset_id?: string | null;
   asset_name?: string | null;
@@ -181,13 +188,17 @@ export interface RoundGroup {
 }
 
 export interface LoginAdapterConfig {
-  username_selector?: string;
-  password_selector?: string;
-  submit_selector?: string;
-  captcha_selector?: string;
-  success_indicator?: string;
-  auth_error_patterns?: string[];
-  [key: string]: unknown;
+  id: string;
+  name?: string;
+  selectors?: {
+    username?: string[];
+    password?: string[];
+    submit?: string[];
+    captcha?: string[];
+  };
+  allow_same_origin_iframe?: boolean;
+  success?: { selector_present?: string[]; text_contains?: string[] };
+  failure?: { selector_present?: string[]; text_contains?: string[] };
 }
 
 export interface LoginAdapterTemplate {
@@ -203,22 +214,35 @@ export interface LoginAdapterTemplate {
 export type SessionBannerState =
   | "IDLE"
   | "LOADING"
+  | "DETECTING_FORM"
   | "TLS_SELF_SIGNED_FIRST"
   | "TLS_FINGERPRINT_CHANGED"
   | "HTTP_PLAINTEXT_WARN"
   | "NO_CREDENTIAL"
   | "VAULT_LOCKED"
   | "FILLED_WAIT_CAPTCHA"
+  | "FILLED_WAIT_SUBMIT"
   | "LOGIN_FAILED_AUTH"
   | "LOGIN_SUCCEEDED"
+  | "FORM_UNRECOGNIZED"
   | "ADAPTER_NO_MATCH";
+
+export interface BrowserTabBanner {
+  state?: SessionBannerState | string;
+  level?: string;
+  code?: string;
+  message?: string;
+  warnings?: string[];
+}
 
 export interface BrowserCertInfo {
   host_port?: string;
-  subject?: string;
+  cn?: string | null;
+  subject?: string | null;
   issuer?: string;
   sha256: string;
   expected_sha256?: string | null;
+  state?: string | null;
   valid_from?: string | null;
   valid_to?: string | null;
   self_signed?: boolean;
@@ -227,7 +251,10 @@ export interface BrowserCertInfo {
 
 export interface BrowserStatusResponse {
   available: boolean;
+  engine?: string | null;
+  engine_version?: string | null;
   runtime_version?: string | null;
+  reason?: string | null;
   tabs_count: number;
   active_tab_id?: string | null;
   split_mode: boolean;
@@ -239,20 +266,33 @@ export interface BrowserStatusResponse {
 export interface BrowserTabCreateRequest {
   asset_id: string;
   endpoint_id: string;
-  url: string;
-  title: string;
-  adapter?: LoginAdapterConfig | Record<string, unknown> | null;
-  allow_http_autofill?: boolean;
-  auto_submit?: boolean;
-  slot?: "A" | "B";
+  url?: string;
+}
+
+export interface BrowserAutofillRequest {
+  auth_slot?: "A" | "B";
+  username?: string;
+  submit: boolean;
 }
 
 export interface BrowserTabResponse {
   tab_id: string;
   profile_name?: string;
   status?: string;
+  active?: boolean;
+  loading?: boolean;
+  banner?: BrowserTabBanner | null;
   banner_state?: SessionBannerState | string;
   banner_message?: string;
+  banner_warnings?: string[];
+  state?: SessionBannerState | string;
+  code?: string;
+  message?: string;
+  submitted?: boolean;
+  move_focus?: boolean;
+  warnings?: string[];
+  auth_slot_used?: "A" | "B" | string | null;
+  certificate?: BrowserCertInfo | null;
   cert_info?: BrowserCertInfo | null;
   warning?: string | null;
   url?: string;
@@ -269,26 +309,32 @@ export interface BrowserLayoutBounds {
 }
 
 export interface BrowserLayoutSplit {
-  enabled: boolean;
+  enabled: true;
+  tab_id: string;
   ratio: number;
-  left_tab_id?: string | null;
-  right_tab_id?: string | null;
 }
 
 export interface BrowserLayoutPayload {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
   visible: boolean;
-  bounds: BrowserLayoutBounds;
-  split?: BrowserLayoutSplit;
-  dock_width?: number;
+  scale: number;
   overlay_depth: number;
-  dragging?: boolean;
+  dragging: boolean;
+  dock_width: number;
+  split: BrowserLayoutSplit | null;
 }
 
 export interface CertPinEntry {
   host_port: string;
   sha256: string;
+  cn?: string | null;
   subject?: string | null;
+  pinned_at?: string | null;
   trusted_at?: string | null;
+  note?: string | null;
 }
 
 /** V4.4 Phase 2 — Embedded SSH terminal contracts (Windows & Kylin). */
@@ -325,7 +371,10 @@ export interface SshSessionInfo {
   port: number;
   username?: string | null;
   status: SshSessionStatus | string;
+  auth_slot_used?: "A" | "B" | "key" | string | null;
+  started_at?: string;
   created_at?: string;
+  last_activity_at?: string;
 }
 
 export interface SessionHostTicket {

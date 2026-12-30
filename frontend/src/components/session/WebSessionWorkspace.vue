@@ -30,6 +30,7 @@ const sessions = useSessions();
 const ledger = useLedgerAssets();
 const { overlayDepth } = useOverlayBus();
 
+const stageRowRef = ref<HTMLDivElement | null>(null);
 const viewportRef = ref<HTMLDivElement | null>(null);
 const inlineCredStripOpen = ref(false);
 const busyNav = ref(false);
@@ -81,14 +82,17 @@ interface BannerVisual {
 const BANNER_META: Record<SessionBannerState, BannerVisual> = {
   IDLE: { tone: "info", defaultText: "" },
   LOADING: { tone: "info", defaultText: "正在加载隔离会话并检测设备登录表单…" },
+  DETECTING_FORM: { tone: "info", defaultText: "正在检测设备登录表单…" },
   TLS_SELF_SIGNED_FIRST: { tone: "warn", defaultText: "首次遇到自签名 HTTPS 证书，请核对 SHA-256 指纹后确认信任" },
   TLS_FINGERPRINT_CHANGED: { tone: "danger", defaultText: "高危警告：设备 HTTPS 证书指纹发生变更，可能存在中间人攻击或证书重签" },
   HTTP_PLAINTEXT_WARN: { tone: "warn", defaultText: "当前使用明文 HTTP 连接，默认禁用自动填密以防凭据泄露" },
   VAULT_LOCKED: { tone: "warn", defaultText: "双密码保险箱已锁定，请先在右侧解锁后执行自动填密" },
   NO_CREDENTIAL: { tone: "info", defaultText: "该设备尚未录入登录凭据，可在右侧双密码抽屉中添加" },
-  FILLED_WAIT_CAPTCHA: { tone: "blue", defaultText: "已填入账号和密码，请完成验证码" },
+  FILLED_WAIT_CAPTCHA: { tone: "blue", defaultText: "已填入账号和密码，请完成验证码并登录" },
+  FILLED_WAIT_SUBMIT: { tone: "blue", defaultText: "已填入账号和密码，请确认并点击页面上的登录按钮" },
   LOGIN_FAILED_AUTH: { tone: "danger", defaultText: "自动填密认证失败，已停止自动重试防止锁号" },
   LOGIN_SUCCEEDED: { tone: "ok", defaultText: "登录成功，状态提示将于 4 秒后自动收起" },
+  FORM_UNRECOGNIZED: { tone: "info", defaultText: "未识别到登录表单，请手动复制凭据登录" },
   ADAPTER_NO_MATCH: { tone: "info", defaultText: "未自动匹配到登录表单，可手动触发填密或从右侧双密码复制" },
 };
 
@@ -115,13 +119,18 @@ function measureAndReportBounds(immediate = false): void {
   const el = viewportRef.value;
   if (!el || !activeTab.value) return;
   const rect = el.getBoundingClientRect();
-  const dpr = typeof window !== "undefined" && window.devicePixelRatio ? window.devicePixelRatio : 1;
+  const stageRect = stageRowRef.value?.getBoundingClientRect();
+  // Layout coordinates are reported in CSS pixels; `scale` carries window.devicePixelRatio separately.
+  const width =
+    sessions.credDockOpen.value && stageRect && stageRect.width > rect.width
+      ? stageRect.width
+      : rect.width;
   sessions.updateViewportBounds(
     {
-      x: rect.left * dpr,
-      y: rect.top * dpr,
-      width: rect.width * dpr,
-      height: rect.height * dpr,
+      x: rect.left,
+      y: rect.top,
+      width,
+      height: rect.height,
     },
     immediate,
   );
@@ -147,14 +156,14 @@ async function triggerAutofill(slot: "A" | "B"): Promise<void> {
   busyAutofill.value = true;
   try {
     const res = await sessionHostApi.autofillBrowserTab(activeTab.value.id, {
-      slot,
-      auto_submit: false,
-      user_triggered: true,
+      auth_slot: slot,
+      submit: false,
     });
-    activeTab.value.activeSlot = slot;
+    const usedSlot = res.auth_slot_used === "A" || res.auth_slot_used === "B" ? res.auth_slot_used : slot;
+    activeTab.value.activeSlot = usedSlot;
     sessions.applyBrowserTabResponse(activeTab.value, res);
     inlineCredStripOpen.value = false;
-    showToast(`已使用槽位 ${slot} 凭据重新填密`);
+    showToast(`已使用槽位 ${usedSlot} 凭据重新填密`);
   } catch (err) {
     toastError(err, `切换槽位 ${slot} 填密失败`);
   } finally {
@@ -162,17 +171,35 @@ async function triggerAutofill(slot: "A" | "B"): Promise<void> {
   }
 }
 
-async function handleTofuDecision(decision: "trust" | "cancel"): Promise<void> {
+function isFingerprintChangedCert(tab: SessionTab): boolean {
+  const certState = String(tab.certInfo?.state ?? "").trim().toUpperCase();
+  return (
+    tab.bannerState === "TLS_FINGERPRINT_CHANGED" ||
+    Boolean(tab.certInfo?.fingerprint_changed) ||
+    certState === "CERT_CHANGED" ||
+    certState === "CERT_FINGERPRINT_CHANGED" ||
+    certState === "TLS_FINGERPRINT_CHANGED" ||
+    certState === "FINGERPRINT_CHANGED"
+  );
+}
+
+async function handleTofuDecision(decision: "trust" | "reject", explicitAcceptChange?: boolean): Promise<void> {
   if (!activeTab.value || busyTofu.value) return;
   const sha256 = activeTab.value.certInfo?.sha256 || "";
+  const isChanged = isFingerprintChangedCert(activeTab.value);
+  const acceptChange = decision === "trust" ? Boolean(explicitAcceptChange ?? isChanged) : false;
   busyTofu.value = true;
   try {
-    const res = await sessionHostApi.submitTofuDecision(activeTab.value.id, { decision, sha256 });
+    const res = await sessionHostApi.submitTofuDecision(activeTab.value.id, {
+      decision,
+      sha256,
+      accept_change: acceptChange,
+    });
     sessions.applyBrowserTabResponse(activeTab.value, res);
     if (decision === "trust") {
-      showToast("已信任并固定当前设备证书指纹");
+      showToast(acceptChange ? "已确认覆盖并固定新设备证书指纹" : "已信任并固定当前设备证书指纹");
     } else {
-      showToast("已取消访问当前自签名/变更证书页面");
+      showToast("已拒绝访问当前自签名/变更证书页面");
     }
   } catch (err) {
     toastError(err, "提交证书信任决策失败");
@@ -413,7 +440,12 @@ onBeforeUnmount(() => {
       data-test="session-banner"
     >
       <div class="bn-left">
-        <ShieldCheck v-if="activeTab.bannerState === 'FILLED_WAIT_CAPTCHA'" :size="15" class="bn-ico" aria-hidden="true" />
+        <ShieldCheck
+          v-if="activeTab.bannerState === 'FILLED_WAIT_CAPTCHA' || activeTab.bannerState === 'FILLED_WAIT_SUBMIT'"
+          :size="15"
+          class="bn-ico"
+          aria-hidden="true"
+        />
         <CheckCircle2 v-else-if="activeTab.bannerState === 'LOGIN_SUCCEEDED'" :size="15" class="bn-ico" aria-hidden="true" />
         <ShieldAlert v-else-if="bannerMeta.tone === 'danger'" :size="15" class="bn-ico" aria-hidden="true" />
         <AlertTriangle v-else-if="bannerMeta.tone === 'warn'" :size="15" class="bn-ico" aria-hidden="true" />
@@ -445,21 +477,21 @@ onBeforeUnmount(() => {
       <div class="bn-actions">
         <!-- TOFU First Self-Signed -->
         <template v-if="activeTab.bannerState === 'TLS_SELF_SIGNED_FIRST'">
-          <button type="button" class="bn-btn primary" :disabled="busyTofu" data-test="tofu-trust-btn" @click="handleTofuDecision('trust')">
+          <button type="button" class="bn-btn primary" :disabled="busyTofu" data-test="tofu-trust-btn" @click="handleTofuDecision('trust', false)">
             信任并继续
           </button>
-          <button type="button" class="bn-btn" :disabled="busyTofu" data-test="tofu-cancel-btn" @click="handleTofuDecision('cancel')">
+          <button type="button" class="bn-btn" :disabled="busyTofu" data-test="tofu-cancel-btn" @click="handleTofuDecision('reject', false)">
             取消
           </button>
         </template>
 
         <!-- TOFU Fingerprint Changed (High Danger) -->
         <template v-else-if="activeTab.bannerState === 'TLS_FINGERPRINT_CHANGED'">
-          <button type="button" class="bn-btn danger-solid" :disabled="busyTofu" data-test="tofu-cancel-btn" @click="handleTofuDecision('cancel')">
-            取消连接
+          <button type="button" class="bn-btn danger-solid" :disabled="busyTofu" data-test="tofu-cancel-btn" @click="handleTofuDecision('reject', false)">
+            拒绝连接
           </button>
-          <button type="button" class="bn-btn" :disabled="busyTofu" data-test="tofu-trust-changed-btn" @click="handleTofuDecision('trust')">
-            仍要信任新指纹
+          <button type="button" class="bn-btn" :disabled="busyTofu" data-test="tofu-trust-changed-btn" @click="handleTofuDecision('trust', true)">
+            确认覆盖并信任新指纹
           </button>
         </template>
 
@@ -491,10 +523,19 @@ onBeforeUnmount(() => {
           <button type="button" class="bn-link" @click="activeTab.bannerCollapsed = true">收起</button>
         </template>
 
-        <!-- Filled Wait Captcha / HTTP Plaintext / Adapter No Match / Loading -->
+        <!-- Filled Wait Captcha / Filled Wait Submit / HTTP Plaintext / Form Unrecognized / Adapter No Match / Detecting / Loading -->
         <template v-else>
           <button
-            v-if="activeTab.bannerState === 'ADAPTER_NO_MATCH'"
+            v-if="activeTab.bannerState === 'FORM_UNRECOGNIZED'"
+            type="button"
+            class="bn-btn"
+            data-test="banner-manual-copy-btn"
+            @click="openCredDock"
+          >
+            手动复制凭据
+          </button>
+          <button
+            v-if="activeTab.bannerState === 'ADAPTER_NO_MATCH' || activeTab.bannerState === 'FORM_UNRECOGNIZED'"
             type="button"
             class="bn-btn"
             :disabled="busyAutofill"
@@ -549,7 +590,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Main WebView2 Viewport Container + Optional Split Resizer + Optional 360px Right Squeeze CredentialPanel Dock -->
-    <div class="web-stage-row">
+    <div ref="stageRowRef" class="web-stage-row">
       <div ref="viewportRef" class="webview-viewport" data-test="webview-viewport">
         <!-- Split Mode (Windows WebView2 only; each pane min-width >= 420px) -->
         <template v-if="sessions.canSplit.value && sessions.splitEnabled.value">

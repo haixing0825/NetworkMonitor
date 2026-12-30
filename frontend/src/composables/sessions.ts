@@ -1,6 +1,6 @@
 import { computed, effectScope, ref, watch } from "vue";
 import { isReadonlyMode } from "../api/client";
-import { sessionHostApi } from "../api/sessionHost";
+import { normalizeBannerState, normalizeBrowserTab, sessionHostApi } from "../api/sessionHost";
 import type { DeviceTypeKind } from "../components/targets/DeviceTypeIcon.vue";
 import type {
   BrowserCertInfo,
@@ -34,6 +34,7 @@ export interface SessionTab {
   activeSlot: "A" | "B";
   bannerState: SessionBannerState;
   bannerMessage: string;
+  bannerWarnings?: string[];
   bannerCollapsed: boolean;
   certInfo?: BrowserCertInfo | null;
   sshSessionId?: string;
@@ -114,26 +115,6 @@ let localTabSeq = 0;
 let rafHandle: number | null = null;
 const successTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let overlayWatcherScope: ReturnType<typeof effectScope> | null = null;
-
-function normalizeBannerState(raw?: string | null, url?: string): SessionBannerState {
-  const s = String(raw || "").trim().toUpperCase();
-  const known: SessionBannerState[] = [
-    "IDLE",
-    "LOADING",
-    "TLS_SELF_SIGNED_FIRST",
-    "TLS_FINGERPRINT_CHANGED",
-    "HTTP_PLAINTEXT_WARN",
-    "NO_CREDENTIAL",
-    "VAULT_LOCKED",
-    "FILLED_WAIT_CAPTCHA",
-    "LOGIN_FAILED_AUTH",
-    "LOGIN_SUCCEEDED",
-    "ADAPTER_NO_MATCH",
-  ];
-  if (known.includes(s as SessionBannerState)) return s as SessionBannerState;
-  if (url && url.toLowerCase().startsWith("http://")) return "HTTP_PLAINTEXT_WARN";
-  return "IDLE";
-}
 
 function clearSuccessTimer(tabId: string): void {
   const t = successTimers.get(tabId);
@@ -223,29 +204,42 @@ export function useSessions() {
           overlayDepth.value === 0 &&
           !draggingSplit.value;
 
-    const payload: BrowserLayoutPayload = {
-      visible,
-      bounds: { ...lastBounds.value },
-      dock_width: credDockOpen.value ? DOCK_WIDTH : 0,
-      overlay_depth: overlayDepth.value,
-      dragging: draggingSplit.value,
-    };
+    const scale =
+      typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+
+    let secondaryTabId: string | null = null;
     if (canEmbeddedWeb.value && splitEnabled.value) {
-      payload.split = {
-        enabled: true,
-        ratio: Number(splitRatio.value.toFixed(4)),
-        left_tab_id: splitLeftTabId.value,
-        right_tab_id: splitRightTabId.value,
-      };
-    } else {
-      payload.split = {
-        enabled: false,
-        ratio: Number(splitRatio.value.toFixed(4)),
-        left_tab_id: activeTab.value?.kind === "web" ? activeTab.value.id : null,
-        right_tab_id: null,
-      };
+      const primaryId = activeTab.value?.kind === "web" ? activeTab.value.id : splitLeftTabId.value;
+      if (splitRightTabId.value && splitRightTabId.value !== primaryId) {
+        secondaryTabId = splitRightTabId.value;
+      } else if (splitLeftTabId.value && splitLeftTabId.value !== primaryId) {
+        secondaryTabId = splitLeftTabId.value;
+      } else {
+        secondaryTabId = webTabs.value.find((t) => t.id !== primaryId)?.id ?? null;
+      }
     }
-    return payload;
+
+    return {
+      x: lastBounds.value.x,
+      y: lastBounds.value.y,
+      width: lastBounds.value.width,
+      height: lastBounds.value.height,
+      visible,
+      scale,
+      overlay_depth: Math.max(0, Math.trunc(overlayDepth.value)),
+      dragging: draggingSplit.value,
+      dock_width: credDockOpen.value ? DOCK_WIDTH : 0,
+      split:
+        canEmbeddedWeb.value && splitEnabled.value && secondaryTabId
+          ? {
+              enabled: true,
+              tab_id: secondaryTabId,
+              ratio: Number(splitRatio.value.toFixed(4)),
+            }
+          : null,
+    };
   }
 
   async function pushLayoutNow(forceVisible?: boolean): Promise<void> {
@@ -357,13 +351,18 @@ export function useSessions() {
     else void activateTab(nextId);
   }
 
-  function applyBrowserTabResponse(tab: SessionTab, res: BrowserTabResponse): void {
+  function applyBrowserTabResponse(tab: SessionTab, rawRes: BrowserTabResponse): void {
+    const res = normalizeBrowserTab(rawRes);
     if (res.profile_name) tab.profileName = res.profile_name;
     if (res.url) tab.url = res.url;
     if (res.title) tab.title = res.title;
+    if (res.auth_slot_used === "A" || res.auth_slot_used === "B") {
+      tab.activeSlot = res.auth_slot_used;
+    }
     if (res.cert_info !== undefined) tab.certInfo = res.cert_info;
+    if (res.banner_warnings !== undefined) tab.bannerWarnings = res.banner_warnings;
     if (res.banner_state !== undefined) {
-      tab.bannerState = normalizeBannerState(res.banner_state, tab.url);
+      tab.bannerState = normalizeBannerState(res.banner_state, tab.url, tab.certInfo);
       tab.bannerCollapsed = false;
       scheduleSuccessAutoCollapse(tab);
     }
@@ -381,6 +380,18 @@ export function useSessions() {
       } else if (st === "error") {
         tab.status = "error";
       }
+    } else if (tab.bannerState === "TLS_SELF_SIGNED_FIRST" || tab.bannerState === "TLS_FINGERPRINT_CHANGED") {
+      tab.status = "tofu";
+    } else if (tab.bannerState === "LOGIN_FAILED_AUTH") {
+      tab.status = "auth_failed";
+    } else if (
+      tab.bannerState === "LOGIN_SUCCEEDED" ||
+      tab.bannerState === "FILLED_WAIT_CAPTCHA" ||
+      tab.bannerState === "FILLED_WAIT_SUBMIT" ||
+      tab.bannerState === "DETECTING_FORM" ||
+      tab.bannerState === "IDLE"
+    ) {
+      tab.status = "ready";
     }
   }
 
@@ -395,7 +406,13 @@ export function useSessions() {
       tab.status = "tofu";
     } else if (state === "LOGIN_FAILED_AUTH") {
       tab.status = "auth_failed";
-    } else if (state === "LOGIN_SUCCEEDED" || state === "FILLED_WAIT_CAPTCHA" || state === "IDLE") {
+    } else if (
+      state === "LOGIN_SUCCEEDED" ||
+      state === "FILLED_WAIT_CAPTCHA" ||
+      state === "FILLED_WAIT_SUBMIT" ||
+      state === "DETECTING_FORM" ||
+      state === "IDLE"
+    ) {
       tab.status = "ready";
     }
     scheduleSuccessAutoCollapse(tab);
@@ -429,8 +446,13 @@ export function useSessions() {
     try {
       const status = await sessionHostApi.getBrowserStatus();
       if (status) {
-        effectiveSoft = status.soft_limit || softLimit;
-        effectiveHard = status.hard_limit || hardLimit;
+        if (status.available === false) {
+          const msg = status.reason || "内置浏览器当前不可用，请改用外部浏览器打开";
+          showToast(msg, "error");
+          return { ok: false, fallbackExternal: true, reason: "unsupported", message: msg };
+        }
+        effectiveSoft = typeof status.soft_limit === "number" && status.soft_limit > 0 ? status.soft_limit : softLimit;
+        effectiveHard = typeof status.hard_limit === "number" && status.hard_limit > 0 ? status.hard_limit : hardLimit;
         currentCount = Math.max(currentCount, status.tabs_count ?? 0);
         if (typeof status.free_memory_mb === "number" && status.free_memory_mb < minFreeMemMb) {
           const msg = `当前系统可用内存不足 ${minFreeMemMb} MB（剩余 ${status.free_memory_mb} MB），已阻止新建内置标签，请改用外部打开`;
@@ -456,25 +478,27 @@ export function useSessions() {
       const res = await sessionHostApi.createBrowserTab({
         asset_id: params.assetId,
         endpoint_id: params.endpointId,
-        url: params.url,
-        title: params.title,
-        adapter: params.adapter ?? undefined,
-        allow_http_autofill: params.allowHttpAutofill,
-        auto_submit: params.autoSubmit ?? false,
-        slot: params.slot,
+        ...(params.url ? { url: params.url } : {}),
       });
 
       const tabId = res.tab_id || `web-${++localTabSeq}`;
-      const isHttp = params.url.toLowerCase().startsWith("http://");
-      const bannerState = normalizeBannerState(res.banner_state || (isHttp ? "HTTP_PLAINTEXT_WARN" : "LOADING"), params.url);
+      const resolvedUrl = res.url || params.url;
+      const isHttp = resolvedUrl.toLowerCase().startsWith("http://");
+      const certInfo = res.cert_info ?? res.certificate ?? null;
+      const rawBannerState = res.banner?.state ?? res.banner_state ?? res.state;
+      const bannerState = normalizeBannerState(
+        rawBannerState || (certInfo ? undefined : isHttp ? "HTTP_PLAINTEXT_WARN" : "LOADING"),
+        resolvedUrl,
+        certInfo,
+      );
       let host = "";
       let port = isHttp ? 80 : 443;
       try {
-        const u = new URL(params.url);
+        const u = new URL(resolvedUrl);
         host = u.hostname;
         port = u.port ? Number(u.port) : isHttp ? 80 : 443;
       } catch {
-        host = params.url;
+        host = resolvedUrl;
       }
 
       const tab: SessionTab = {
@@ -484,31 +508,33 @@ export function useSessions() {
         endpointId: params.endpointId,
         title: res.title || params.title,
         deviceType: params.deviceType ?? "other",
-        url: res.url || params.url,
+        url: resolvedUrl,
         host,
         port,
         status: bannerState === "TLS_SELF_SIGNED_FIRST" || bannerState === "TLS_FINGERPRINT_CHANGED" ? "tofu" : "ready",
         profileName: res.profile_name || `isolated-${tabId}`,
-        activeSlot: params.slot ?? "A",
+        activeSlot: res.auth_slot_used === "B" ? "B" : (params.slot ?? "A"),
         bannerState,
-        bannerMessage: res.banner_message || "",
+        bannerMessage: res.banner_message || res.banner?.message || "",
+        bannerWarnings: res.banner_warnings ?? res.banner?.warnings ?? res.warnings ?? [],
         bannerCollapsed: false,
-        certInfo: res.cert_info ?? null,
+        certInfo,
         allowHttpAutofill: params.allowHttpAutofill,
         adapter: params.adapter ?? null,
       };
       tabs.value = [...tabs.value, tab];
-      scheduleSuccessAutoCollapse(tab);
+      const reactiveTab = tabs.value[tabs.value.length - 1];
+      scheduleSuccessAutoCollapse(reactiveTab);
 
       if (res.warning) showToast(res.warning);
       if (!params.background) {
-        activeTabId.value = tab.id;
-        if (splitEnabled.value && !splitRightTabId.value && splitLeftTabId.value !== tab.id) {
-          splitRightTabId.value = tab.id;
+        activeTabId.value = reactiveTab.id;
+        if (splitEnabled.value && !splitRightTabId.value && splitLeftTabId.value !== reactiveTab.id) {
+          splitRightTabId.value = reactiveTab.id;
         }
         syncBrowserLayout({ immediate: true });
       }
-      return { ok: true, tab };
+      return { ok: true, tab: reactiveTab };
     } catch (err) {
       toastError(err, `打开「${params.title}」内置会话失败`);
       return { ok: false, fallbackExternal: true, reason: "host_error", message: String(err) };
@@ -553,11 +579,12 @@ export function useSessions() {
       bannerCollapsed: false,
     };
     tabs.value = [...tabs.value, tab];
+    const reactiveTab = tabs.value[tabs.value.length - 1];
     if (!params.background) {
-      activeTabId.value = tab.id;
+      activeTabId.value = reactiveTab.id;
       syncBrowserLayout({ immediate: true, forceVisible: false });
     }
-    return { ok: true, tab };
+    return { ok: true, tab: reactiveTab };
   }
 
   function requestCloseTab(tabId: string, force = false): boolean {
