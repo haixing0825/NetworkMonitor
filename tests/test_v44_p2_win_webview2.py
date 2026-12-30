@@ -59,6 +59,12 @@ class Page(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.posts += 1
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/wait":
+            self.server.received.set()
+            self.server.release.wait(5)
+        if self.path == "/ambiguous":
+            self.send_page("<title>Inside</title><p>Next page</p>")
+            return
         if body == b"username=test&password=synthetic":
             self.send_page('<title>Inside</title><a id="logout">Sign out</a>')
         else:
@@ -103,6 +109,7 @@ class Services:
         self.pin = None
         self.checks = []
         self.requests = []
+        self.record_login_result = Mock()
         self.lock = threading.Lock()
         self.bad = False
 
@@ -113,7 +120,7 @@ class Services:
     def credential(self, asset_id, endpoint_id, username, slot):
         with self.lock:
             self.requests.append((asset_id, endpoint_id, username, slot))
-            return Credential("test", slot or "A", username, "wrong" if self.bad else "synthetic")
+            return Credential("set-" + asset_id, slot or "A", username, "wrong" if self.bad else "synthetic")
 
     def certificate_state(self, place, digest, *, system_trusted):
         self.checks.append((place, digest, system_trusted))
@@ -132,6 +139,9 @@ class Services:
 class WebViewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # The startup orphan sweep must never touch another session host's data.
+        folder = cls.enterClassContext(tempfile.TemporaryDirectory())
+        cls.enterClassContext(patch.object(tempfile, "tempdir", folder))
         cls.b = win.create_controller(Services())
         cls.addClassCleanup(cls.b.shutdown)
 
@@ -143,7 +153,9 @@ class WebViewTests(unittest.TestCase):
         self.addCleanup(self.b.clear_all)
         self.origin = f"http://127.0.0.1:{self.server.server_port}"
         self.s = self.b.services = Services()
-        self.b.memory_probe = win._memory_mb
+        # Keep real controllers even when the test host is below the soft
+        # memory floor. Runtime and limit tests cover the probe and gate.
+        self.b.memory_probe = lambda: (16384, 2048)
         self.b.set_layout(Layout(40, 60, 420, 240, True, 1))
 
     def until(self, fn, timeout=6):
@@ -157,9 +169,12 @@ class WebViewTests(unittest.TestCase):
     def row(self, key):
         return next(t for t in self.b.list_tabs()["items"] if t["tab_id"] == key)
 
-    def open(self, label="a", path="/", wait=True):
-        key = self.b.open_tab(TabRequest(label, "web", label, self.origin + path, self.origin, True,
-                                         policy.BUILTIN_ADAPTERS["huawei_usg"]))["tab_id"]
+    def open(self, label="a", path="/", wait=True, *, auto_submit_allowed=None):
+        request = TabRequest(label, "web", label, self.origin + path, self.origin, True,
+                             policy.BUILTIN_ADAPTERS["huawei_usg"])
+        if auto_submit_allowed is not None:
+            request = SimpleNamespace(**{**vars(request), "auto_submit_allowed": auto_submit_allowed})
+        key = self.b.open_tab(request)["tab_id"]
         if wait:
             self.loaded(key)
         return key
@@ -171,7 +186,9 @@ class WebViewTests(unittest.TestCase):
         return self.b._call(self.b._script, key, script)
 
     def test_runtime(self):
+        self.b.memory_probe = win._memory_mb
         status = self.b.status()
+        print("WebView2", status["engine_version"], "free MB", status["free_memory_mb"])
         self.assertTrue(status["available"])
         self.assertEqual(status["engine"], "webview2")
         self.assertRegex(status["engine_version"], r"^\d+\.\d+\.")
@@ -292,6 +309,58 @@ class WebViewTests(unittest.TestCase):
         self.assertEqual(result["banner_state"], policy.LOGIN_SUCCEEDED)
         self.assertEqual(result["auth_slot_used"], "A")
         self.assertEqual(self.server.posts, 1)
+        self.assertTrue(result["login_result_recorded"])
+        self.s.record_login_result.assert_called_once_with("set-a", "A", True)
+
+    def test_automatic_fill_default_and_opted_in_switch_during_submit(self):
+        req = SimpleNamespace(auto_triggered=True, submit=True, username="test", slot="B")
+        a = self.open()
+        self.assertFalse(self.row(a)["auto_submit_allowed"])
+        result = self.b.autofill(a, req)
+        self.assertEqual(result["state"], policy.FILLED_WAIT_SUBMIT)
+        self.assertEqual(result["credential_set_id"], "set-a")
+        self.assertFalse(result["submitted"] or result["login_result_recorded"])
+        self.assertTrue(self.js(a, "document.querySelector('input[type=password]').value.length > 0"))
+        self.assertEqual(self.server.posts, 0)
+        self.s.record_login_result.assert_not_called()
+
+        self.server.received, self.server.release = threading.Event(), threading.Event()
+        b = self.open("b", "/wait", auto_submit_allowed=True)
+        self.assertTrue(self.row(b)["auto_submit_allowed"])
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.b.autofill, b, req)
+            try:
+                self.assertTrue(self.server.received.wait(3))
+                self.b.activate(a)
+            finally:
+                self.server.release.set()
+            result = future.result(6)
+        self.assertTrue(self.row(a)["active"])
+        self.assertEqual(result["tab_id"], b)
+        self.assertEqual(result["state"], policy.LOGIN_SUCCEEDED)
+        self.assertTrue(result["submitted"] and result["login_result_recorded"])
+        self.assertEqual((result["credential_set_id"], result["auth_slot_used"]), ("set-b", "B"))
+        self.s.record_login_result.assert_called_once_with("set-b", "B", True)
+        self.assertEqual(self.server.posts, 1)
+
+    def test_no_success_signal_never_records(self):
+        key = self.open(path="/ambiguous")
+        result = self.b.autofill(key, AutofillRequest(None, "test", True))
+        self.assertTrue(result["submitted"])
+        self.assertEqual(self.js(key, "document.title"), "Inside")
+        self.assertNotEqual(result["state"], policy.LOGIN_SUCCEEDED)
+        self.assertFalse(result["login_result_recorded"])
+        self.s.record_login_result.assert_not_called()
+
+    def test_recorder_error_does_not_hide_success(self):
+        key = self.open()
+        self.s.record_login_result.side_effect = RuntimeError("synthetic sensitive detail")
+        with self.assertLogs(win._log, "WARNING") as logs:
+            result = self.b.autofill(key, AutofillRequest(None, "test", True))
+        self.assertEqual(result["state"], policy.LOGIN_SUCCEEDED)
+        self.assertFalse(result["login_result_recorded"])
+        self.assertNotIn("synthetic sensitive detail", str(logs.output))
+        self.s.record_login_result.assert_called_once_with("set-a", "A", True)
 
     def test_captcha_focus(self):
         key = self.open(path="/captcha")
@@ -308,6 +377,8 @@ class WebViewTests(unittest.TestCase):
         self.s.bad = True
         result = self.b.autofill(self.open(), AutofillRequest(None, "test", True))
         self.assertEqual(result["state"], policy.LOGIN_FAILED_AUTH)
+        self.assertFalse(result["login_result_recorded"])
+        self.s.record_login_result.assert_not_called()
         self.assertEqual(self.s.requests, [("a", "web", "test", None)])
         self.assertEqual(self.server.posts, 1)
 
@@ -333,6 +404,10 @@ class WebViewTests(unittest.TestCase):
             self.b.set_layout(Layout(**layout))
         else:
             self.fail("no JPEG before deadline")
+        capture = self.b.status()["last_capture"]
+        self.assertEqual(capture["format"], "jpeg")
+        self.assertFalse(capture["fallback"])
+        print("JPEG", capture)
         self.b.set_layout(Layout(**layout))
         with patch.object(self.b, "_capture", lambda *_: self.b.rt.sys.Threading.Tasks.Task.Delay(350)):
             start = time.monotonic()
@@ -340,8 +415,15 @@ class WebViewTests(unittest.TestCase):
             self.assertLess(time.monotonic() - start, .15)
             self.until(lambda: not self.b._call(geometry)[-1], timeout=.25)
             self.assertGreaterEqual(time.monotonic() - start, .075)
+            fallback = self.b.status()["last_capture"]
+            print("JPEG delayed 350ms", fallback)
+            self.assertTrue(fallback["fallback"])
+            self.assertEqual(fallback["format"], "jpeg")
+            self.assertGreaterEqual(fallback["ms"], 70)
+            self.assertLess(fallback["ms"], 250)
             time.sleep(.38)
             self.assertFalse(image())
+            self.assertEqual(self.b.status()["last_capture"], fallback)
         self.b.set_layout(SimpleNamespace(**layout, overlay_depth=1))
         self.assertFalse(self.b._call(lambda: self.b.form.Visible))
         self.b.set_layout(Layout(0, 0, 0, 0, False, 1))
@@ -406,7 +488,7 @@ class WebViewTests(unittest.TestCase):
             self.assertEqual(services.mock_calls, [])
         self.assertIsNone(self.b.env)
         self.assertIsNone(self.b.root)
-        self.assertFalse(root.exists())
+        self.until(lambda: not root.exists())
         self.assertEqual(self.b.list_tabs()["items"], [])
         self.open("after-lock")
 
@@ -447,14 +529,13 @@ class WebViewTests(unittest.TestCase):
     def test_locked_directory_is_retired_and_retried(self):
         self.open()
         old = self.b.root
-        with (old / "held").open("wb"), self.assertLogs(win._log, "WARNING"):
+        with (old / "held").open("wb"):
             self.b.clear_all()
             self.assertIsNone(self.b.root)
             self.assertIn(old, self.b._stale_roots)
         self.open("new")
         self.assertNotEqual(self.b.root, old)
-        self.assertFalse(old.exists())
-        self.assertNotIn(old, self.b._stale_roots)
+        self.until(lambda: not old.exists() and old not in self.b._stale_roots)
 
     def test_startup_removes_only_orphans(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -463,11 +544,11 @@ class WebViewTests(unittest.TestCase):
                 path.mkdir()
             with patch.object(tempfile, "gettempdir", return_value=folder), (busy / ".owner").open("xb"):
                 self.b._call(self.b._sweep_orphans)
-                self.assertFalse(orphan.exists())
+                self.until(lambda: not orphan.exists())
                 self.assertTrue(busy.exists())
                 self.assertTrue(other.exists())
             self.b._call(self.b._retry_stale)
-            self.assertFalse(busy.exists())
+            self.until(lambda: not busy.exists())
 
     def test_clear_while_credential_waits(self):
         key = self.open()
@@ -490,11 +571,108 @@ class WebViewTests(unittest.TestCase):
                 start = time.monotonic()
                 self.b.clear_all()
                 self.assertLess(time.monotonic() - start, 5)
-                self.assertFalse(root.exists())
+                self.until(lambda: not root.exists())
                 self.assertEqual(self.b.list_tabs(), {"items": [], "active_tab_id": None})
             with self.assertRaisesRegex(HostApiError, "TAB_NOT_FOUND"):
                 worker.result(3)
         self.assertEqual(self.server.posts, 0)
+
+    def test_slow_clear_hides_before_dispatch_coalesces_and_rebuilds(self):
+        key = self.open()
+        self.js(key, "localStorage.id='old'")
+        old = self.b.root
+        hwnd = ctypes.c_void_p(self.b.hwnd.ToInt64())
+        user = ctypes.windll.user32
+        self.assertTrue(user.IsWindowVisible(hwnd) and user.IsWindowEnabled(hwnd))
+        dispatch = self.b._dispatch
+        hide = self.b._hide_native
+        rmtree = win.shutil.rmtree
+        observed, deleting, release = threading.Event(), threading.Event(), threading.Event()
+        timings = {}
+
+        def native():
+            timings["gate"] = (time.perf_counter() - start) * 1000
+            self.assertTrue(self.b._force_hidden.is_set())
+            hide()
+            timings["native"] = (time.perf_counter() - start) * 1000
+
+        def submit(future, fn, args):
+            if fn == self.b._clear:
+                self.assertFalse(user.IsWindowVisible(hwnd) or user.IsWindowEnabled(hwnd))
+                observed.set()
+            dispatch(future, fn, args)
+
+        def slow_delete(path, *args, **kwargs):
+            if path == old:
+                deleting.set()
+                release.wait(5)
+            return rmtree(path, *args, **kwargs)
+
+        def lock():
+            nonlocal start
+            start = time.perf_counter()
+            self.b.clear_all()
+            return time.perf_counter() - start
+
+        start = 0
+        with patch.object(self.b, "_hide_native", native), patch.object(self.b, "_dispatch", submit), \
+                patch.object(self.b, "_clear_actions", return_value=SimpleNamespace(IsCompleted=False)) as clear, \
+                patch.object(win.shutil, "rmtree", slow_delete), ThreadPoolExecutor(8) as pool:
+            try:
+                first = pool.submit(lock)
+                self.assertTrue(observed.wait(1))
+                others = [pool.submit(self.b.clear_all) for _ in range(7)]
+                self.until(lambda: self.b.clearing)
+                self.b.set_layout(Layout(40, 60, 420, 240))
+                self.assertFalse(user.IsWindowVisible(hwnd) or user.IsWindowEnabled(hwnd))
+                with self.assertRaisesRegex(HostApiError, "BROWSER_CLEARING"):
+                    self.b.activate(key)
+                with self.assertRaisesRegex(HostApiError, "BROWSER_CLEARING"):
+                    self.open("blocked")
+                elapsed = first.result(3)
+                for other in others:
+                    other.result(1)
+                clear.assert_called_once()
+                print("lock x8 ms", {k: round(v, 3) for k, v in timings.items()}, "total", round(elapsed * 1000, 2))
+                self.assertLess(timings["gate"], 1)
+                self.assertLess(elapsed, 1.8)
+                self.assertFalse(self.b._force_hidden.is_set())
+                self.assertIsNone(self.b.env)
+                self.assertIsNone(self.b.root)
+                self.assertEqual(self.b.status()["tabs_count"], 0)
+                self.assertTrue(deleting.wait(1))
+                self.assertIn(old, self.b._stale_roots)
+                new = self.open("after")
+                self.assertNotEqual(old, self.b.root)
+                self.assertTrue(user.IsWindowVisible(hwnd) and user.IsWindowEnabled(hwnd))
+                self.assertIsNone(self.js(new, "localStorage.getItem('id')"))
+            finally:
+                release.set()
+            self.until(lambda: old not in self.b._stale_roots and not old.exists())
+
+    def test_timed_out_caller_does_not_cancel_queued_teardown(self):
+        self.open()
+        old = self.b.root
+        queued = []
+
+        def defer(future, fn, args):
+            queued.append((future, fn, args))
+            future.result = Mock(side_effect=win.FutureTimeoutError)
+
+        with patch.object(self.b, "_dispatch", defer), self.assertRaisesRegex(HostApiError, "EMBEDDED_BROWSER_UNAVAILABLE"):
+            self.b.clear_all()
+        future, fn, args = queued[0]
+        del future.result
+        self.assertFalse(future.cancelled())
+        self.assertTrue(self.b._force_hidden.is_set())
+        self.b._call(self.b._arrange)
+        self.assertFalse(ctypes.windll.user32.IsWindowVisible(ctypes.c_void_p(self.b.hwnd.ToInt64())))
+        self.b._dispatch(future, fn, args)
+        future.result(3)
+        self.assertFalse(self.b._force_hidden.is_set())
+        self.assertIsNone(self.b.root)
+        self.until(lambda: not old.exists())
+        self.open("fresh")
 
 
     def test_split_ratio_fallback_and_grace(self):

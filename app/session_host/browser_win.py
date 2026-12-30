@@ -150,6 +150,7 @@ class _Tab:
             banner.update(code=result.code, message=result.message, warnings=list(result.warnings))
         cert = self.cert.copy() if self.cert else None
         return dict(tab_id=self.id, asset_id=self.request.asset_id, endpoint_id=self.request.endpoint_id,
+                    auto_submit_allowed=bool(getattr(self.request, "auto_submit_allowed", False)),
                     profile_name=self.name, url=self.url, title=self.title or self.request.asset_name,
                     active=active == self.id, loading=self.loading, banner=banner, banner_state=state,
                     banner_message=banner["message"], certificate=cert, cert_info=cert, warning=self.warning)
@@ -168,6 +169,19 @@ class _Browser:
         self.env = self.root = None
         self._owner = None
         self._stale_roots = set()
+        self._stale_retry = {}
+        self._stale_order = {}
+        self._stale_seq = 0
+        self._cleaning_roots = set()
+        self._roots_lock = threading.Lock()
+        self._roots_cond = threading.Condition(self._roots_lock)
+        self._sweep_gen = 0
+        self._cleaners = set()
+        self._force_hidden = threading.Event()
+        self._clear_lock = threading.Lock()
+        self._clear_future = None
+        self._last_capture = None
+        self._closing_tabs = set()
         self.jobs = []
         self.creating = 0
         self.clearing = False
@@ -249,9 +263,7 @@ class _Browser:
         except Exception as exc:
             raise _unavailable() from exc
 
-    def _call(self, fn, *args, timeout=15):
-        future = Future()
-
+    def _dispatch(self, future, fn, args):
         def invoke():
             nonlocal args
             if future.cancelled():
@@ -272,6 +284,10 @@ class _Browser:
             self.dispatcher.BeginInvoke(self.rt.sys.Action(invoke))
         except Exception as exc:
             raise _unavailable() from exc
+
+    def _call(self, fn, *args, timeout=15):
+        future = Future()
+        self._dispatch(future, fn, args)
         try:
             return future.result(timeout)
         except (FutureTimeoutError, TimeoutError, BrowserUnavailable) as exc:
@@ -310,46 +326,117 @@ class _Browser:
             for tab in list(self.tabs.values()):
                 self._step(self._idle(tab, now), Future())
 
+    def _enqueue_stale(self, path):
+        with self._roots_cond:
+            self._stale_seq += 1
+            self._stale_roots.add(path)
+            self._stale_retry[path] = (0.0, .05)
+            self._stale_order[path] = self._stale_seq
+
     def _sweep_orphans(self):
         with suppress(OSError):
             for path in Path(tempfile.gettempdir()).glob("nm-webview-*"):
                 if path.is_dir():
-                    self._stale_roots.add(path)
+                    self._enqueue_stale(path)
         self._retry_stale()
 
     def _retry_stale(self):
-        for path in self._stale_roots.copy():
-            try:
-                # Windows denies deletion while another host holds the marker open.
-                if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                    self._stale_roots.discard(path)
-                    continue
-                (path / ".owner").unlink(missing_ok=True)
-                shutil.rmtree(path)
-            except FileNotFoundError:
-                if path.exists():
-                    continue
-            except OSError:
-                continue
-            self._stale_roots.discard(path)
+        with self._roots_cond:
+            if not self._stale_roots:
+                return
+            self._sweep_gen += 1
+            for path in self._stale_roots:
+                self._stale_retry[path] = (0.0, .05)
+            self._cleaners = {t for t in self._cleaners if t.is_alive()}
+            want = min(len(self._stale_roots), 2)
+            while len(self._cleaners) < want:
+                worker = threading.Thread(target=self._clean_roots, name="webview-cleanup", daemon=True)
+                self._cleaners.add(worker)
+                worker.start()
+            self._roots_cond.notify_all()
+
+    @staticmethod
+    def _try_remove_root(path):
+        try:
+            if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return True
+            (path / ".owner").unlink(missing_ok=True)
+            failed = False
+
+            def on_error(_func, _target, exc):
+                nonlocal failed
+                if not isinstance(exc, FileNotFoundError):
+                    failed = True
+
+            shutil.rmtree(path, onexc=on_error)
+            return not failed and not path.exists()
+        except FileNotFoundError:
+            return not path.exists()
+        except OSError:
+            return False
+
+    def _clean_roots(self):
+        # Never hold the lock across filesystem calls. A live host may own
+        # a marker indefinitely, so back off per path and rescan on the next open.
+        me = threading.current_thread()
+        try:
+            while True:
+                with self._roots_cond:
+                    now = time.monotonic()
+                    ready = None
+                    earliest = None
+                    for path in self._stale_roots:
+                        if path in self._cleaning_roots:
+                            continue
+                        next_at, delay = self._stale_retry.get(path, (0.0, .05))
+                        if next_at <= now:
+                            key = (delay, -self._stale_order.get(path, 0))
+                            if ready is None or key < ready[0]:
+                                ready = (key, path, delay)
+                        elif delay <= 4 and (earliest is None or next_at < earliest):
+                            earliest = next_at
+                    if ready is None:
+                        if earliest is None:
+                            return
+                        self._roots_cond.wait(max(.01, earliest - now))
+                        continue
+                    _, path, delay = ready
+                    gen = self._sweep_gen
+                    self._cleaning_roots.add(path)
+                removed = self._try_remove_root(path)
+                with self._roots_cond:
+                    self._cleaning_roots.discard(path)
+                    if removed:
+                        self._stale_roots.discard(path)
+                        self._stale_retry.pop(path, None)
+                        self._stale_order.pop(path, None)
+                    elif path in self._stale_roots:
+                        if self._sweep_gen != gen:
+                            self._stale_retry[path] = (0.0, .05)
+                        else:
+                            self._stale_retry[path] = (time.monotonic() + delay, delay * 2)
+                    self._roots_cond.notify_all()
+        finally:
+            with self._roots_cond:
+                self._cleaners.discard(me)
 
     def _detach_root(self):
         root, self.root = self.root, None
         if self._owner:
-            self._owner.close()
+            with suppress(OSError):
+                self._owner.close()
             self._owner = None
         if root:
-            self._stale_roots.add(root)
-        return root
+            self._enqueue_stale(root)
+        self._retry_stale()
 
     def _environment(self):
         epoch = self.epoch
         while self.env is None and self.root is not None and self.creating:
             yield None
-        if self.clearing or epoch != self.epoch:
+        if self._force_hidden.is_set() or self.clearing or epoch != self.epoch:
             raise _unavailable()
         if self.env is None:
-            self._retry_stale()
             if self.root is not None:
                 raise _unavailable()
             self.creating += 1
@@ -372,7 +459,6 @@ class _Browser:
                 self.creating -= 1
                 if self.env is None and self.root == root:
                     self._detach_root()
-                    self._retry_stale()
 
     def _limits(self):
         total, free = self.memory_probe()
@@ -383,7 +469,8 @@ class _Browser:
         return self._call(lambda: dict(available=True, engine="webview2", engine_version=self.version,
                                       reason=None, tabs_count=len(self.tabs), active_tab_id=self.active,
                                       split_mode=len(self._panes()) > 1, free_memory_mb=free,
-                                      soft_limit=soft, hard_limit=hard))
+                                      soft_limit=soft, hard_limit=hard,
+                                      last_capture=self._last_capture.copy() if self._last_capture else None))
 
     def list_tabs(self):
         return self._call(lambda: dict(items=[t.row(self.active) for t in self.tabs.values()],
@@ -396,11 +483,16 @@ class _Browser:
 
     def open_tab(self, request: TabRequest):
         clean_url(request.url)
+        self._require_unblocked()
+        self._retry_stale()
         return self._call(self._open, request, self._limits())
 
-    def _open(self, request, limits):
-        if self.clearing:
+    def _require_unblocked(self):
+        if self.clearing or self._force_hidden.is_set():
             raise HostApiError(409, "BROWSER_CLEARING", "正在清理登录会话。")
+
+    def _open(self, request, limits):
+        self._require_unblocked()
         for tab in self.tabs.values():
             if (tab.request.asset_id, tab.request.endpoint_id) == (request.asset_id, request.endpoint_id):
                 return (yield from self._activate(tab.id))
@@ -424,6 +516,7 @@ class _Browser:
     def _restore(self, tab, *, navigate=True):
         while tab.restoring:
             yield None
+        self._require_unblocked()
         self._tab(tab.id)
         self._ensure_form()
         if self.env is None:
@@ -444,7 +537,7 @@ class _Browser:
             if tab.id not in self.tabs:
                 ctrl.Close()
                 raise tab_not_found()
-            if form is not self.form or not self._form_alive():
+            if self._force_hidden.is_set() or form is not self.form or not self._form_alive():
                 ctrl.Close()
                 raise _unavailable()
             tab.controller = ctrl
@@ -474,8 +567,10 @@ class _Browser:
         return self._call(self._activate, tab_id)
 
     def _activate(self, key):
+        self._require_unblocked()
         tab = self._tab(key)
         yield from self._restore(tab)
+        self._require_unblocked()
         self.active = key
         for other in self._panes()[1:]:
             yield from self._restore(other)
@@ -796,6 +891,7 @@ class _Browser:
             raise HostApiError(500, "CERT_REVOKE_INCOMPLETE", "部分标签页未能撤销证书授权。")
 
     def _script(self, key, script, stamp=None):
+        self._require_unblocked()
         tab = self._tab(key)
         if stamp is not None and (stamp != (tab.navigation, self.epoch) or tab.loading or tab.pending):
             raise invalid("登录页面已变化，请重新确认。")
@@ -813,6 +909,7 @@ class _Browser:
 
     def autofill(self, tab_id, request: AutofillRequest):
         def begin():
+            self._require_unblocked()
             tab = self._tab(tab_id)
             if tab.busy or not tab.controller:
                 raise invalid("请先激活标签页，或等待上次填充完成。")
@@ -820,7 +917,8 @@ class _Browser:
             return tab.request, tab.machine, (tab.navigation, self.epoch)
 
         target, machine, stamp = self._call(begin)
-        slot = None
+        set_id = slot = None
+        login_result_recorded = False
 
         def context():
             current, actual, chain, cert = self._call(self._snapshot, tab_id)
@@ -833,9 +931,9 @@ class _Browser:
                                       target.allow_http_autofill, True)
 
         def credential():
-            nonlocal slot
+            nonlocal set_id, slot
             found = self.services.credential(target.asset_id, target.endpoint_id, request.username, request.slot)
-            slot = found.slot
+            set_id, slot = found.set_id, found.slot
             return found.username, found.password
 
         def execute(script):
@@ -847,24 +945,44 @@ class _Browser:
                 tab.controller.MoveFocus(self.rt.web.CoreWebView2MoveFocusReason.Programmatic)
             tab.result = result
             return dict(result.to_dict(), tab_id=tab_id, auth_slot_used=slot,
+                        credential_set_id=set_id, login_result_recorded=login_result_recorded,
                         banner_state=result.state, banner_message=result.message)
 
         try:
-            result = policy.run_autofill(machine, context, target.adapter, credential, execute, submit=request.submit)
+            auto_triggered = bool(getattr(request, "auto_triggered", False))
+            auto_submit_allowed = bool(getattr(target, "auto_submit_allowed", False))
+            effective_submit = bool(request.submit and (not auto_triggered or auto_submit_allowed))
+            result = policy.run_autofill(machine, context, target.adapter, credential, execute, submit=effective_submit)
             if result.submitted and result.state == policy.FILLED_WAIT_SUBMIT:
                 js = policy.build_outcome_js(target.adapter, target.expected_origin)
                 deadline = time.monotonic() + 5
                 while True:
                     answer = self._call(self._script, tab_id, js) or {}
+                    timed_out = time.monotonic() >= deadline
+                    explicit_success = (answer.get("success_signal") is True
+                                        and answer.get("failure_signal") is False
+                                        and answer.get("password_visible") is False
+                                        and not timed_out)
                     event = policy.judge_login(policy.Observation(
-                        success_signal=answer.get("success_signal") is True,
+                        success_signal=explicit_success,
                         failure_signal=answer.get("failure_signal") is True,
                         password_visible=answer.get("password_visible") is True,
                         same_origin=answer.get("code") != "ORIGIN_MISMATCH",
-                        timed_out=time.monotonic() >= deadline))
+                        timed_out=timed_out))
                     if event:
                         state = machine.apply(event)
                         result = replace(result, state=state, code=state, message=policy.BANNERS[state]["message"])
+                        # Keep vault access off the STA. The active pane may
+                        # have changed while the originating tab was loading.
+                        if (event == "login_succeeded" and explicit_success and set_id and slot
+                                and not self._force_hidden.is_set() and self.epoch == stamp[1]):
+                            recorder = getattr(self.services, "record_login_result", None)
+                            if recorder is not None:
+                                try:
+                                    recorder(set_id, slot, True)
+                                    login_result_recorded = True
+                                except Exception:
+                                    _log.warning("浏览器登录成功，但凭据使用记录写入失败。")
                         break
                     time.sleep(.08)
             return self._call(finish)
@@ -928,6 +1046,8 @@ class _Browser:
         self._arrange()
 
     def _arrange(self):
+        if self.clearing or self._force_hidden.is_set():
+            return
         self._ensure_form()
         layout, panes = self.layout, self._panes()
         visible = set(panes)
@@ -970,7 +1090,11 @@ class _Browser:
                     tab.core.Resume()
             if not freeze or not tab.frozen:
                 tab.controller.IsVisible = not freeze
-        self.form.Visible = show
+        if show and not self._force_hidden.is_set():
+            ctypes.windll.user32.EnableWindow(ctypes.c_void_p(self.hwnd.ToInt64()), True)
+        self.form.Visible = show and not self._force_hidden.is_set()
+        if self._force_hidden.is_set():
+            self._hide_native()
 
     def _thaw(self, tab):
         tab.capture += 1
@@ -994,13 +1118,17 @@ class _Browser:
         tab.picture.BringToFront()
         token = tab.capture
         stream = self.rt.sys.IO.MemoryStream()
+        started = time.perf_counter()
+        elapsed = None
         try:
             tasks = self.rt.sys.Threading.Tasks.Task
             timeout = tasks.Delay(80)
             task = self._capture(tab, stream)
             winner = yield tasks.WhenAny(task, timeout)
+            elapsed = round((time.perf_counter() - started) * 1000, 2)
             if token == tab.capture:
                 tab.controller.IsVisible = False
+                self._last_capture = dict(ms=elapsed, fallback=True, format="jpeg")
             if token != tab.capture or winner == timeout:
                 # The solid backdrop is already painted. A late JPEG must never replace it.
                 yield task
@@ -1010,10 +1138,14 @@ class _Browser:
             image = self.rt.drawing.Image.FromStream(stream)
             try:
                 tab.picture.Image = self.rt.drawing.Bitmap(image)
+                self._last_capture["fallback"] = False
             finally:
                 image.Dispose()
         finally:
             if token == tab.capture and tab.controller:
+                if elapsed is None:
+                    self._last_capture = dict(ms=round((time.perf_counter() - started) * 1000, 2),
+                                              fallback=True, format="jpeg")
                 tab.controller.IsVisible = False
             stream.Dispose()
 
@@ -1069,61 +1201,113 @@ class _Browser:
     def _close(self, key):
         self._ensure_form()
         tab = self._tab(key)
+        self._closing_tabs.add(tab)
         del self.tabs[key]
-        self._resolve(tab, False)
-        profile_dir = Path(tab.profile.ProfilePath) if tab.profile else None
-        root = self.root
-        if self.active == key:
-            self.active = next(iter(self.tabs), None)
-        if tab.controller:
-            tab.controller.IsVisible = False
         try:
+            self._resolve(tab, False)
+            profile_dir = Path(tab.profile.ProfilePath) if tab.profile else None
+            root = self.root
+            if self.active == key:
+                self.active = next(iter(self.tabs), None)
             if tab.controller:
+                tab.controller.IsVisible = False
                 yield self._clear_actions(tab)
             if tab.profile:
                 yield tab.profile.ClearBrowsingDataAsync()
-                tab.profile.Delete()
+                if tab.profile:
+                    tab.profile.Delete()
         finally:
-            self._dispose(tab)
-            tab.profile = None
-            if self.active:
-                yield from self._activate(self.active)
-            else:
-                self._arrange()
+            if tab in self._closing_tabs:
+                self._closing_tabs.remove(tab)
+                self._dispose(tab)
+                tab.profile = None
+                if self.active:
+                    yield from self._activate(self.active)
+                else:
+                    self._arrange()
         # Delete() can defer physical deletion until a browser restart. Only
         # touch the exact per-tab directory under this instance's temporary root.
-        if (profile_dir and root and profile_dir.name == "WV2Profile_" + tab.name
+        if (profile_dir and root and root == self.root and profile_dir.name == "WV2Profile_" + tab.name
                 and profile_dir.resolve().is_relative_to(root.resolve())):
-            yield from self._remove_directory(profile_dir, time.monotonic() + 2)
+            yield from self._remove_directory(profile_dir, time.monotonic() + 5)
 
     @staticmethod
     def _remove_directory(path, deadline):
+        next_try = 0.0
         while path.exists():
-            try:
-                shutil.rmtree(path)
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise
+            now = time.monotonic()
+            if now < next_try:
                 yield None
+                continue
+            last_error = None
+
+            def on_error(_func, _target, exc):
+                nonlocal last_error
+                if not isinstance(exc, FileNotFoundError):
+                    last_error = exc
+
+            try:
+                shutil.rmtree(path, onexc=on_error)
+            except FileNotFoundError:
+                if not path.exists():
+                    return
+            except OSError as exc:
+                last_error = exc
+            if not path.exists():
+                return
+            if time.monotonic() >= deadline:
+                if last_error is not None:
+                    raise last_error
+                raise OSError(f"无法清理临时目录：{path}")
+            next_try = time.monotonic() + .05
+            yield None
+
+    def _hide_native(self):
+        # Do not touch WinForms or COM from the lock caller. The parent
+        # process can destroy this child HWND before the lock reaches us.
+        user = ctypes.windll.user32
+        hwnd = ctypes.c_void_p(self.hwnd.ToInt64())
+        pid = ctypes.c_uint32()
+        if user.IsWindow(hwnd) and user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) and pid.value == os.getpid():
+            user.ShowWindow(hwnd, 0)  # SW_HIDE
+            user.EnableWindow(hwnd, False)
 
     def clear_all(self):
-        self._call(self._clear, timeout=4.95)
+        # Coalesce concurrent locks. A caller timing out must never cancel
+        # queued teardown or allow another tab to be shown in the meantime.
+        with self._clear_lock:
+            future = self._clear_future
+            start = future is None or future.done() or not self._force_hidden.is_set()
+            if start:
+                self._force_hidden.set()
+                future = self._clear_future = Future()
+        if start:
+            try:
+                self._hide_native()
+            except Exception:
+                _log.warning("无法直接隐藏浏览器窗口，将在界面线程继续清理。")
+            try:
+                self._dispatch(future, self._clear, ())
+            except Exception as exc:
+                future.set_exception(exc)
+        try:
+            future.result(4.95)
+        except FutureTimeoutError as exc:
+            raise _unavailable() from exc
 
     def _clear(self):
-        if self.clearing:
-            while self.clearing:
-                yield None
-            return
         self.clearing = True
         self.epoch += 1
         self.pins.clear()
         self._visible.clear()
+        tabs = [*self.tabs.values(), *self._closing_tabs]
+        self._closing_tabs.clear()
+        self.tabs, self.active = {}, None
         with suppress(Exception):
             if self._form_alive():
                 self.form.Hide()
-        tabs, self.tabs, self.active = list(self.tabs.values()), {}, None
         try:
-            deadline = time.monotonic() + 4.7
+            deadline = time.monotonic() + 1.5
             tasks = []
             for tab in tabs:
                 try:
@@ -1135,37 +1319,44 @@ class _Browser:
                         tasks.append(tab.profile.ClearBrowsingDataAsync())
                 except Exception:
                     _log.warning("浏览器清理接口不可用，将销毁整个临时目录")
-            try:
-                while (self.creating or any(not task.IsCompleted for task in tasks)) and time.monotonic() < deadline - 2:
-                    yield None
-            except Exception:
-                _log.warning("浏览器清理任务已失效，将销毁整个临时目录")
-            finally:
-                for tab in tabs:
-                    self._dispose(tab)
-                    tab.profile = None
-                self.env = None
-                root = self._detach_root()
-            if root:
-                try:
-                    yield from self._remove_directory(root, deadline)
-                except OSError:
-                    _log.warning("浏览器临时目录仍被占用，将稍后重试清理")
-                else:
-                    self._stale_roots.discard(root)
-            else:
-                self._retry_stale()
+            while self.creating or any(not task.IsCompleted for task in tasks):
+                if time.monotonic() >= deadline:
+                    _log.warning("浏览器清理等待超时，将销毁整个临时目录")
+                    break
+                yield None
+        except Exception:
+            _log.warning("浏览器清理任务已失效，将销毁整个临时目录")
         finally:
+            for tab in tabs:
+                try:
+                    self._dispose(tab)
+                except Exception:
+                    _log.warning("浏览器标签清理失败，将销毁整个临时目录")
+                tab.profile = None
+            self.env = None
+            self._detach_root()
             self.clearing = False
+            self._force_hidden.clear()
 
     def shutdown(self):
         atexit.unregister(self.shutdown)
-        if self.thread.IsAlive:
-            try:
-                self.clear_all()
-            finally:
-                self._call(self.rt.forms.Application.ExitThread)
-                self.thread.Join(2000)
+        try:
+            if self.thread.IsAlive:
+                try:
+                    self.clear_all()
+                finally:
+                    self._call(self.rt.forms.Application.ExitThread)
+                    self.thread.Join(2000)
+        finally:
+            self._retry_stale()
+            with self._roots_cond:
+                cleaners = list(self._cleaners)
+            deadline = time.monotonic() + 2
+            for cleaner in cleaners:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                cleaner.join(remaining)
 
 
 def create_controller(services: BrowserServices) -> BrowserController:
