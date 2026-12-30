@@ -1,7 +1,69 @@
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
+
+
+class DesktopWindowBridgeTests(unittest.TestCase):
+    def setUp(self):
+        from app.desktop_shell import DesktopWindowBridge
+
+        self.window = mock.Mock()
+        self.bridge = DesktopWindowBridge(self.window)
+
+    def test_native_close_with_sessions_dispatches_off_gui_thread(self):
+        sent = threading.Event()
+        threads = []
+
+        def dispatch(script):
+            threads.append(threading.get_ident())
+            sent.set()
+
+        self.window.evaluate_js.side_effect = dispatch
+        self.assertEqual(self.bridge.set_active_sessions(2), {"ok": True, "active_sessions": 2})
+        self.assertIs(self.bridge.on_closing(), False)
+        self.assertTrue(sent.wait(2))
+        self.assertNotEqual(threads[0], threading.get_ident())
+        self.window.evaluate_js.assert_called_once_with(
+            "window.dispatchEvent(new CustomEvent('nm:request-window-close'))")
+        self.window.destroy.assert_not_called()
+
+    def test_empty_sessions_allow_native_close(self):
+        self.assertTrue(self.bridge.on_closing())
+        self.bridge.set_active_sessions(1)
+        self.assertEqual(self.bridge.set_active_sessions(-1)["active_sessions"], 0)
+        self.assertTrue(self.bridge.on_closing())
+        self.window.evaluate_js.assert_not_called()
+
+    def test_force_close_bypasses_native_guard(self):
+        self.bridge.set_active_sessions(2)
+        self.window.destroy.side_effect = lambda: self.assertTrue(self.bridge.on_closing())
+        self.assertEqual(self.bridge.force_close(), {"ok": True, "action": "closed"})
+        self.assertTrue(self.bridge.allow_close)
+        self.window.destroy.assert_called_once_with()
+
+    def test_tray_restore_and_shutdown_with_sessions(self):
+        from app import desktop_shell
+
+        self.bridge.set_active_sessions(2)
+        self.assertEqual(self.bridge.minimize_to_tray(), {"ok": True, "action": "minimized_to_tray"})
+        self.assertFalse(self.bridge.allow_close)
+        self.window.destroy.side_effect = lambda: self.assertTrue(self.bridge.on_closing())
+        with mock.patch.object(desktop_shell._NO_PROXY_OPENER, "open") as stream:
+            stream.return_value.__enter__.return_value = [
+                b"event: focus_window\n", b"\n", b"event: shutdown_window\n", b"\n"]
+            desktop_shell.listen_for_window_events(
+                {"port": 1, "wakeup_token": "test"}, self.window, threading.Event(), self.bridge)
+        self.assertEqual(self.window.mock_calls, [
+            mock.call.hide(), mock.call.restore(), mock.call.show(), mock.call.destroy()])
+        self.assertEqual(self.bridge.active_sessions, 2)
+
+    def test_native_failure_preserves_guard(self):
+        self.window.hide.side_effect = self.window.destroy.side_effect = RuntimeError("failed")
+        for action in (self.bridge.minimize_to_tray, self.bridge.force_close):
+            self.assertEqual(action(), {"ok": False, "error": "failed"})
+            self.assertFalse(self.bridge.allow_close)
 
 
 class DesktopShellTests(unittest.TestCase):
@@ -189,10 +251,14 @@ class DesktopShellDetailTests(unittest.TestCase):
             with mock.patch.dict(sys.modules, {"webview": None}):
                 self.assertEqual(desktop_shell.run_ui_window_subprocess(argv), desktop_shell.EXIT_WEBVIEW_UNAVAILABLE)
 
-            window = mock.Mock()
+            window = mock.MagicMock()
+            closing = window.events.closing
             fake = types.SimpleNamespace(create_window=mock.Mock(return_value=window), start=mock.Mock())
 
-            def fake_listen(info, win, stop):
+            def fake_listen(info, win, stop, bridge):
+                self.assertIs(bridge, fake.create_window.call_args.kwargs["js_api"])
+                self.assertIs(bridge._window, window)
+                closing.__iadd__.assert_called_once_with(bridge.on_closing)
                 win.restore()
                 win.show()
 
@@ -220,7 +286,7 @@ class DesktopShellDetailTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             desktop_shell.write_runtime_discovery(Path(tmp), port=1, wakeup_token="t")
             (Path(tmp) / "bootstrap.html").write_text("x", encoding="utf-8")
-            fake = types.SimpleNamespace(create_window=mock.Mock(), start=mock.Mock(), settings={"ALLOW_DOWNLOADS": False})
+            fake = types.SimpleNamespace(create_window=mock.MagicMock(), start=mock.Mock(), settings={"ALLOW_DOWNLOADS": False})
             with mock.patch.dict(sys.modules, {"webview": fake}):
                 self.assertEqual(desktop_shell.run_ui_window_subprocess(["--ui-window", "--runtime-dir", tmp]), 0)
             self.assertIs(fake.settings["ALLOW_DOWNLOADS"], True)

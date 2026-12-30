@@ -252,6 +252,52 @@ class WindowSupervisor:
 
 
 # -- window side -------------------------------------------------------------------
+class DesktopWindowBridge:
+    """Keep native close decisions synchronous, but never call JS on the GUI thread."""
+
+    def __init__(self, window: Any = None) -> None:
+        self._window = window
+        self._lock = threading.Lock()
+        self.active_sessions = 0
+        self.allow_close = False
+
+    def set_active_sessions(self, count: int) -> dict:
+        with self._lock:
+            self.active_sessions = max(0, int(count))
+            return {"ok": True, "active_sessions": self.active_sessions}
+
+    def minimize_to_tray(self) -> dict:
+        try:
+            self._window.hide()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "action": "minimized_to_tray"}
+
+    def force_close(self) -> dict:
+        with self._lock:
+            self.allow_close = True
+        try:
+            self._window.destroy()
+        except Exception as exc:
+            with self._lock:
+                self.allow_close = False
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "action": "closed"}
+
+    def on_closing(self) -> bool:
+        with self._lock:
+            if self.allow_close or self.active_sessions <= 0:
+                return True
+        threading.Thread(target=self._request_close, name="ui-request-close", daemon=True).start()
+        return False
+
+    def _request_close(self) -> None:
+        try:
+            self._window.evaluate_js("window.dispatchEvent(new CustomEvent('nm:request-window-close'))")
+        except Exception:
+            logging.getLogger(__name__).warning("无法通知主窗口确认关闭。")
+
+
 def iter_sse_events(lines: Iterable[bytes]) -> Iterator[str]:
     """Yield the ``event:`` name of every complete server-sent event."""
     event = ""
@@ -265,7 +311,8 @@ def iter_sse_events(lines: Iterable[bytes]) -> Iterator[str]:
             event = line[len("event:"):].strip()
 
 
-def listen_for_window_events(info: dict[str, Any], window: Any, stop: threading.Event) -> None:
+def listen_for_window_events(info: dict[str, Any], window: Any, stop: threading.Event,
+                             bridge: DesktopWindowBridge | None = None) -> None:
     """Follow the daemon's window-control stream until shutdown or ``stop``."""
     request = urllib.request.Request(
         f"http://127.0.0.1:{info['port']}/api/local/window-events",
@@ -279,7 +326,10 @@ def listen_for_window_events(info: dict[str, Any], window: Any, stop: threading.
                         window.restore()
                         window.show()
                     elif event == "shutdown_window":
-                        window.destroy()
+                        if bridge is None:
+                            window.destroy()
+                        else:
+                            bridge.force_close()
                         return
         except (urllib.error.URLError, OSError, ValueError):
             pass
@@ -317,13 +367,17 @@ def run_ui_window_subprocess(argv: Sequence[str]) -> int:
         settings["ALLOW_DOWNLOADS"] = True
     stop = threading.Event()
     try:
+        bridge = DesktopWindowBridge()
         window = webview.create_window(
             f"{APP_NAME} {APP_EN_NAME}", url=bootstrap.resolve().as_uri(), width=1440, height=900, min_size=(1100, 700),
+            js_api=bridge,
         )
+        bridge._window = window
+        window.events.closing += bridge.on_closing
 
         def on_gui_started(win: Any) -> None:
             # pywebview runs this on its own worker thread once the GUI loop is up.
-            listen_for_window_events(info, win, stop)
+            listen_for_window_events(info, win, stop, bridge)
 
         webview.start(on_gui_started, window)
     except Exception:  # noqa: BLE001  no usable WebView backend (WebView2 / WebKitGTK / Qt)
