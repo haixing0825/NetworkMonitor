@@ -116,6 +116,9 @@ export function normalizeManagementEntry(
       ...ep,
       is_primary: Boolean(ep.is_primary),
       allow_http_autofill: ep.allow_http_autofill === undefined ? undefined : Boolean(ep.allow_http_autofill),
+      auto_submit: ep.auto_submit === undefined ? undefined : Boolean(ep.auto_submit),
+      adapter_id: ep.adapter_id === undefined ? undefined : (ep.adapter_id ? String(ep.adapter_id) : null),
+      auto_submit_eligible: ep.auto_submit_eligible === undefined ? undefined : Boolean(ep.auto_submit_eligible),
       display_address: computeEndpointDisplayAddress(ep),
     }));
   const primary = endpoints.find((e) => Boolean(e.is_primary)) ?? endpoints[0];

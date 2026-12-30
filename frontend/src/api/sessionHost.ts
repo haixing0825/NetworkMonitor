@@ -369,6 +369,15 @@ export function normalizeBrowserTab(raw: unknown): BrowserTabResponse {
     out.cert_info = cert ?? null;
     out.certificate = cert ?? null;
   }
+  if ("auto_submit_allowed" in rec) {
+    out.auto_submit_allowed = Boolean(rec.auto_submit_allowed);
+  }
+  if ("credential_set_id" in rec) {
+    out.credential_set_id = rec.credential_set_id ? String(rec.credential_set_id) : null;
+  }
+  if ("login_result_recorded" in rec) {
+    out.login_result_recorded = Boolean(rec.login_result_recorded);
+  }
   return out;
 }
 
@@ -671,6 +680,9 @@ export const sessionHostApi = {
     }
     if (body.username !== undefined && body.username !== "") {
       payload.username = String(body.username);
+    }
+    if (body.auto_triggered === true) {
+      payload.auto_triggered = true;
     }
     const res = await hostRequest<BrowserTabResponse>(
       "POST",

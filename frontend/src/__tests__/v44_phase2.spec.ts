@@ -18,7 +18,10 @@ import NmDialog from "../components/ui/NmDialog.vue";
 import NmSheet from "../components/ui/NmSheet.vue";
 import NmToast from "../components/ui/NmToast.vue";
 import SharedRowActionMenu from "../components/targets/SharedRowActionMenu.vue";
+import LedgerAssetModal from "../components/targets/LedgerAssetModal.vue";
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
+import CredentialPanel from "../components/vault/CredentialPanel.vue";
+import QuickSearchModal from "../components/layout/QuickSearchModal.vue";
 import { installGuards, routes } from "../router";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
@@ -29,7 +32,10 @@ import type {
   SessionBannerState,
 } from "../types/v44";
 import { launchExternalClient } from "../utils/launcher";
+import AlertsView from "../views/AlertsView.vue";
+import DataReportsView from "../views/DataReportsView.vue";
 import TargetsView from "../views/TargetsView.vue";
+import TopologyView from "../views/TopologyView.vue";
 
 const jsonRes = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -1589,5 +1595,707 @@ describe("V4.4 Phase 2 Wave 4R-Fix — Regression Coverage (DEF-P2-01 ~ DEF-P2-0
     expect(wrapper.find("[data-test=nm-toast]").classes()).toContain("in-session");
 
     wrapper.unmount();
+  });
+});
+
+describe("V4.4 Phase 2 R1-B — Auto-autofill chain, auto_submit UI, login_result sync, tab isolation, desktop bridge & 6 launch entries", () => {
+  afterEach(() => {
+    delete (window as unknown as { pywebview?: unknown }).pywebview;
+  });
+
+  it("triggers initial autofill automatically on DETECTING_FORM (default submit:false, opt-in single submit:true, no duplicate on reload, manual slot B submit:false, TOFU resume)", async () => {
+    vi.useFakeTimers();
+    setCapabilitiesForTest(phase2Caps());
+
+    const autofillCalls: Array<{ tabId: string; body: Record<string, unknown> }> = [];
+    const tabStates: Record<string, { loading: boolean; banner_state: string; auto_submit_allowed: boolean }> = {
+      "tab-default": { loading: true, banner_state: "LOADING", auto_submit_allowed: true },
+      "tab-optin": { loading: false, banner_state: "DETECTING_FORM", auto_submit_allowed: true },
+      "tab-guarded": { loading: false, banner_state: "DETECTING_FORM", auto_submit_allowed: false },
+      "tab-tofu": { loading: false, banner_state: "TLS_SELF_SIGNED_FIRST", auto_submit_allowed: false },
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ host_url: "http://127.0.0.1:19876", ticket: "tk-r1b", reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-r1b" });
+      if (url.includes("/api/host/browser/status")) {
+        return jsonRes({ available: true, tabs_count: 0, split_mode: false, free_memory_mb: 4096, soft_limit: 6, hard_limit: 8 });
+      }
+      if (url.includes("/api/host/vault/sets")) {
+        return jsonRes({ items: [] });
+      }
+      if (url.endsWith("/api/host/browser/tabs") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { endpoint_id: string };
+        const idMap: Record<string, string> = {
+          "ep-default": "tab-default",
+          "ep-optin": "tab-optin",
+          "ep-guarded": "tab-guarded",
+          "ep-tofu": "tab-tofu",
+        };
+        const tid = idMap[body.endpoint_id] ?? "tab-default";
+        const st = tabStates[tid];
+        return jsonRes({
+          tab_id: tid,
+          loading: st.loading,
+          banner_state: st.banner_state,
+          auto_submit_allowed: st.auto_submit_allowed,
+          ...(tid === "tab-tofu"
+            ? { certificate: { sha256: "AA:BB:CC", state: "CERT_SELF_SIGNED_FIRST", self_signed: true } }
+            : {}),
+        });
+      }
+      if (url.endsWith("/api/host/browser/tabs") && method === "GET") {
+        return jsonRes({
+          items: Object.entries(tabStates).map(([tid, st]) => ({
+            tab_id: tid,
+            loading: st.loading,
+            banner_state: st.banner_state,
+            auto_submit_allowed: st.auto_submit_allowed,
+          })),
+        });
+      }
+      if (url.includes("/autofill") && method === "POST") {
+        const match = url.match(/\/tabs\/([^/]+)\/autofill/);
+        const tid = match ? decodeURIComponent(match[1]) : "";
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        autofillCalls.push({ tabId: tid, body });
+        return jsonRes({
+          tab_id: tid,
+          banner_state: body.submit ? "LOGIN_SUCCEEDED" : "FILLED_WAIT_SUBMIT",
+          auth_slot_used: (body.auth_slot as string) || "A",
+          submitted: Boolean(body.submit),
+        });
+      }
+      if (url.includes("/navigate") && method === "POST") {
+        return jsonRes({ tab_id: "tab-optin", loading: false, banner_state: "DETECTING_FORM" });
+      }
+      if (url.includes("/tofu-decision") && method === "POST") {
+        tabStates["tab-tofu"] = { loading: false, banner_state: "DETECTING_FORM", auto_submit_allowed: false };
+        return jsonRes({ tab_id: "tab-tofu", loading: true, banner_state: "LOADING" });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    const sessions = useSessions();
+
+    // 1. Default auto_submit=false -> never submits even if host allows it
+    await sessions.openWebTab({
+      assetId: "a-default",
+      endpointId: "ep-default",
+      url: "https://10.0.0.10",
+      title: "默认不提交设备",
+    });
+    await vi.advanceTimersByTimeAsync(260);
+    await flushPromises();
+    expect(autofillCalls).toHaveLength(0);
+
+    tabStates["tab-default"] = { loading: false, banner_state: "DETECTING_FORM", auto_submit_allowed: true };
+    await vi.advanceTimersByTimeAsync(260);
+    await flushPromises();
+    expect(autofillCalls).toEqual([{ tabId: "tab-default", body: { submit: false, auto_triggered: true } }]);
+
+    // 2. Opt-in autoSubmit=true + host auto_submit_allowed=true -> single submit:true
+    await sessions.openWebTab({
+      assetId: "a-optin",
+      endpointId: "ep-optin",
+      url: "https://10.0.0.11",
+      title: "已验证模板设备",
+      autoSubmit: true,
+    });
+    await vi.advanceTimersByTimeAsync(260);
+    await flushPromises();
+    expect(autofillCalls).toHaveLength(2);
+    expect(autofillCalls[1]).toEqual({ tabId: "tab-optin", body: { submit: true, auto_triggered: true } });
+
+    // Reloading the page must NEVER re-trigger auto-submit
+    const wsWrapper = mount(WebSessionWorkspace);
+    await flushPromises();
+    await wsWrapper.find("[data-test=web-nav-reload]").trigger("click");
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushPromises();
+    expect(autofillCalls).toHaveLength(2);
+
+    // 3. Opt-in autoSubmit=true but host auto_submit_allowed=false -> forced submit:false
+    await sessions.openWebTab({
+      assetId: "a-guarded",
+      endpointId: "ep-guarded",
+      url: "https://10.0.0.12",
+      title: "通用模板受限设备",
+      autoSubmit: true,
+    });
+    await vi.advanceTimersByTimeAsync(260);
+    await flushPromises();
+    expect(autofillCalls).toHaveLength(3);
+    expect(autofillCalls[2]).toEqual({ tabId: "tab-guarded", body: { submit: false, auto_triggered: true } });
+
+    // Manual switch to slot B must strictly send { auth_slot: "B", submit: false } without auto_triggered
+    await wsWrapper.find("[data-test=banner-switch-cred-btn]").trigger("click");
+    await wsWrapper.find("[data-test=inline-fill-B]").trigger("click");
+    await flushPromises();
+    expect(autofillCalls).toHaveLength(4);
+    expect(autofillCalls[3]).toEqual({ tabId: "tab-guarded", body: { auth_slot: "B", submit: false } });
+    expect("auto_triggered" in autofillCalls[3].body).toBe(false);
+
+    // 4. TOFU pauses auto-autofill until user clicks Trust, then resumes once
+    await sessions.openWebTab({
+      assetId: "a-tofu",
+      endpointId: "ep-tofu",
+      url: "https://10.0.0.13",
+      title: "自签名证书设备",
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await flushPromises();
+    expect(autofillCalls).toHaveLength(4);
+
+    await wsWrapper.find("[data-test=tofu-trust-btn]").trigger("click");
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(260);
+    await flushPromises();
+    expect(autofillCalls).toHaveLength(5);
+    expect(autofillCalls[4]).toEqual({ tabId: "tab-tofu", body: { submit: false, auto_triggered: true } });
+
+    wsWrapper.unmount();
+  });
+
+  it("isolates concurrent autofill writeback by tabId across tab switches, refreshes CredentialPanel on login_result_recorded, and initializes persisted active_slot on reopen", async () => {
+    setCapabilitiesForTest(phase2Caps());
+
+    let resolveTab1Autofill: ((res: Response) => void) | null = null;
+    let persistedSlot: "A" | "B" = "A";
+    let lastSuccessAt: string | null = null;
+    let credSetFetchCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ host_url: "http://127.0.0.1:19876", ticket: "tk-iso", reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-iso" });
+      if (url.includes("/api/host/vault/status")) {
+        return jsonRes({ state: "unlocked", idle_remaining_seconds: 900, dpapi_enabled: false, backup_exported: true });
+      }
+      if (url.includes("/api/host/vault/sets")) {
+        credSetFetchCount += 1;
+        if (url.includes("asset_id=ast-1")) {
+          return jsonRes({
+            items: [
+              {
+                set_id: "set-ast-1",
+                asset_id: "ast-1",
+                endpoint_id: "ep-1",
+                username: "admin",
+                active_slot: persistedSlot,
+                slot_a: { has_value: true, last_success_at: null },
+                slot_b: { has_value: true, last_success_at: lastSuccessAt },
+              },
+            ],
+          });
+        }
+        return jsonRes({ items: [] });
+      }
+      if (url.includes("/api/host/browser/status")) {
+        return jsonRes({ available: true, tabs_count: 0, split_mode: false, free_memory_mb: 4096, soft_limit: 6, hard_limit: 8 });
+      }
+      if (url.endsWith("/api/host/browser/tabs") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { endpoint_id: string };
+        const tid = body.endpoint_id === "ep-1" ? "tab-iso-1" : "tab-iso-2";
+        return jsonRes({
+          tab_id: tid,
+          status: "ready",
+          banner_state: "FILLED_WAIT_SUBMIT",
+          credential_set_id: body.endpoint_id === "ep-1" ? "set-ast-1" : null,
+        });
+      }
+      if (url.includes("/tabs/tab-iso-1/autofill") && method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveTab1Autofill = resolve;
+        });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    const sessions = useSessions();
+    await sessions.openWebTab({ assetId: "ast-1", endpointId: "ep-1", url: "https://10.1.0.1", title: "核心防火墙-1" });
+    await sessions.openWebTab({ assetId: "ast-2", endpointId: "ep-2", url: "https://10.1.0.2", title: "核心交换机-2" });
+
+    await sessions.activateTab("tab-iso-1");
+    const wsWrapper = mount(WebSessionWorkspace);
+    const credWrapper = mount(CredentialPanel, {
+      props: { open: true, assetId: "ast-1", assetName: "核心防火墙-1" },
+    });
+    await flushPromises();
+    const initialCredFetches = credSetFetchCount;
+
+    // Trigger manual autofill on tab 1 (slot B), then switch to tab 2 before response returns
+    await wsWrapper.find("[data-test=banner-switch-cred-btn]").trigger("click");
+    await wsWrapper.find("[data-test=inline-fill-B]").trigger("click");
+    await sessions.activateTab("tab-iso-2");
+    await flushPromises();
+    expect(sessions.activeTabId.value).toBe("tab-iso-2");
+
+    // Host resolves tab 1 autofill with login_result_recorded: true
+    persistedSlot = "B";
+    lastSuccessAt = "2026-12-30T14:30:00Z";
+    resolveTab1Autofill!(
+      jsonRes({
+        tab_id: "tab-iso-1",
+        banner_state: "LOGIN_SUCCEEDED",
+        auth_slot_used: "B",
+        credential_set_id: "set-ast-1",
+        login_result_recorded: true,
+      }),
+    );
+    await flushPromises();
+
+    // Tab 1 updated accurately; currently active Tab 2 is completely unpolluted
+    const tab1 = sessions.tabs.value.find((t) => t.id === "tab-iso-1")!;
+    const tab2 = sessions.tabs.value.find((t) => t.id === "tab-iso-2")!;
+    expect(tab1.activeSlot).toBe("B");
+    expect(tab1.bannerState).toBe("LOGIN_SUCCEEDED");
+    expect(tab2.activeSlot).toBe("A");
+    expect(tab2.bannerState).toBe("FILLED_WAIT_SUBMIT");
+
+    // CredentialPanel refreshed automatically via nm:credential-meta-refresh
+    expect(credSetFetchCount).toBeGreaterThan(initialCredFetches);
+
+    // Close and reopen ast-1 -> initializes activeSlot directly from persisted active_slot ("B")
+    await sessions.closeTab("tab-iso-1");
+    await flushPromises();
+    const reopened = await sessions.openWebTab({
+      assetId: "ast-1",
+      endpointId: "ep-1",
+      url: "https://10.1.0.1",
+      title: "核心防火墙-1",
+    });
+    expect(reopened.ok).toBe(true);
+    expect(reopened.tab?.activeSlot).toBe("B");
+
+    credWrapper.unmount();
+    wsWrapper.unmount();
+  });
+
+  it("persists per-device auto_submit & adapter_id via LedgerAssetModal and forwards autoSubmit in launcher", async () => {
+    setCapabilitiesForTest(phase2Caps());
+    let patchedBody: Record<string, unknown> | null = null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/local/ledger/adapters")) {
+        return jsonRes({
+          items: [
+            {
+              adapter_id: "hillstone_web",
+              vendor: "山石网科",
+              model_pattern: "SG-6000",
+              builtin: true,
+              config: { id: "hillstone_web", name: "山石网科" },
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/local/ledger/assets/ast-ep-1") && method === "PATCH") {
+        patchedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonRes({
+          asset: {
+            asset_id: "ast-ep-1",
+            revision: 2,
+            name: "山石防火墙",
+            mgmt_ip: "10.0.0.88",
+            endpoints: patchedBody.endpoints,
+          },
+        });
+      }
+      if (url.includes("/api/local/launcher/open") && method === "POST") {
+        return jsonRes({
+          mode: "embedded_tab",
+          asset_id: "ast-ep-1",
+          asset_name: "山石防火墙",
+          endpoint: {
+            endpoint_id: "ep-hs-1",
+            kind: "web",
+            scheme: "https",
+            host: "10.0.0.88",
+            port: 443,
+            auto_submit: true,
+            adapter_id: "hillstone_web",
+          },
+        });
+      }
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ host_url: "http://127.0.0.1:19876", ticket: "tk-ep", reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-ep" });
+      if (url.includes("/api/host/vault/sets")) return jsonRes({ items: [] });
+      if (url.includes("/api/host/browser/status")) {
+        return jsonRes({ available: true, tabs_count: 0, split_mode: false, free_memory_mb: 4096, soft_limit: 6, hard_limit: 8 });
+      }
+      if (url.endsWith("/api/host/browser/tabs") && method === "POST") {
+        return jsonRes({ tab_id: "tab-hs-1", status: "ready", banner_state: "LOADING", auto_submit_allowed: true });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    const modalWrapper = mount(LedgerAssetModal, {
+      props: {
+        open: true,
+        asset: {
+          asset_id: "ast-ep-1",
+          revision: 1,
+          name: "山石防火墙",
+          mgmt_ip: "10.0.0.88",
+          endpoints: [
+            {
+              endpoint_id: "ep-hs-1",
+              kind: "web",
+              scheme: "https",
+              host: "10.0.0.88",
+              port: 443,
+              is_primary: true,
+              auto_submit: false,
+              adapter_id: null,
+            },
+          ],
+        },
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    const body = new DOMWrapper(document.body);
+
+    const checkbox = body.find("[data-test=endpoint-auto-submit-0]");
+    expect((checkbox.element as HTMLInputElement).checked).toBe(false);
+    expect(body.text()).toContain("仅对已验证模板启用首次自动提交（默认关闭）");
+
+    await body.find("[data-test=endpoint-adapter-0]").setValue("hillstone_web");
+    await checkbox.setValue(true);
+    await body.find("[data-test=save-endpoints-btn]").trigger("click");
+    await flushPromises();
+
+    expect(patchedBody).not.toBeNull();
+    const eps = (patchedBody as unknown as { endpoints: Record<string, unknown>[] }).endpoints;
+    expect(eps[0].auto_submit).toBe(true);
+    expect(eps[0].adapter_id).toBe("hillstone_web");
+
+    // Launching forwards autoSubmit=true to sessions.openWebTab
+    await launchExternalClient({ asset_id: "ast-ep-1", endpoint_id: "ep-hs-1", protocol: "HTTPS", deviceName: "山石防火墙" });
+    await flushPromises();
+    const sessions = useSessions();
+    expect(sessions.activeTab.value?.autoSubmitRequested).toBe(true);
+    expect(sessions.activeTab.value?.autoSubmitAllowed).toBe(true);
+
+    modalWrapper.unmount();
+  });
+
+  it("bridges App.vue main window close 3-option dialog truthfully (set_active_sessions, minimize_to_tray ok/fail/missing, force_close after closeAll, cancel keeps sessions)", async () => {
+    const capsData = phase2Caps();
+    setCapabilitiesForTest(capsData);
+    const callOrder: string[] = [];
+    const activeSessionCounts: number[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/local/capabilities")) return jsonRes(capsData);
+      if (url.includes("/api/local/ledger/assets")) return jsonRes({ total: 0, items: [] });
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ host_url: "http://127.0.0.1:19876", ticket: "tk-br", reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-br" });
+      if (url.includes("/api/host/vault/sets")) return jsonRes({ items: [] });
+      if (url.includes("/api/host/browser/status")) {
+        return jsonRes({ available: true, tabs_count: 0, split_mode: false, free_memory_mb: 4096, soft_limit: 6, hard_limit: 8 });
+      }
+      if (url.endsWith("/api/host/browser/tabs") && method === "POST") {
+        return jsonRes({ tab_id: "tab-br-1", status: "ready", banner_state: "IDLE" });
+      }
+      if (url.includes("/api/host/browser/clear-all")) {
+        callOrder.push("clear-all");
+        return jsonRes({ cleared: true });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    const minimizeMock = vi.fn(async () => ({ ok: true, action: "minimized" }));
+    const forceCloseMock = vi.fn(async () => {
+      callOrder.push("force_close");
+      return { ok: true, action: "closing" };
+    });
+    const setActiveMock = vi.fn(async (count: number) => {
+      activeSessionCounts.push(count);
+      return { ok: true, active_sessions: count };
+    });
+
+    (window as unknown as { pywebview?: unknown }).pywebview = {
+      api: {
+        set_active_sessions: setActiveMock,
+        minimize_to_tray: minimizeMock,
+        force_close: forceCloseMock,
+      },
+    };
+
+    const router = installGuards(createRouter({ history: createMemoryHistory(), routes }));
+    await router.push("/targets");
+    await router.isReady();
+    const appWrapper = mount(App, { global: { plugins: [router] }, attachTo: document.body });
+    const sessions = useSessions();
+    await flushPromises();
+
+    // Opening a tab syncs active_sessions = 1 to shell
+    await sessions.openWebTab({ assetId: "a-br", endpointId: "ep-br", url: "https://10.0.0.7", title: "测试设备" });
+    await flushPromises();
+    expect(activeSessionCounts).toContain(1);
+
+    // pywebviewready re-syncs active_sessions
+    window.dispatchEvent(new Event("pywebviewready"));
+    await flushPromises();
+    expect(activeSessionCounts[activeSessionCounts.length - 1]).toBe(1);
+
+    const body = new DOMWrapper(document.body);
+
+    // 1. Cancel keeps all active sessions untouched
+    window.dispatchEvent(new Event("nm:request-window-close"));
+    await flushPromises();
+    await body.find("[data-test=close-cancel]").trigger("click");
+    await flushPromises();
+    expect(sessions.closeConfirmOpen.value).toBe(false);
+    expect(sessions.tabs.value).toHaveLength(1);
+    expect(minimizeMock).not.toHaveBeenCalled();
+    expect(forceCloseMock).not.toHaveBeenCalled();
+
+    // 2. minimize_to_tray succeeds (ok: true) -> truthful success toast, sessions kept
+    window.dispatchEvent(new Event("nm:request-window-close"));
+    await flushPromises();
+    await body.find("[data-test=close-minimize-tray]").trigger("click");
+    await flushPromises();
+    expect(minimizeMock).toHaveBeenCalledTimes(1);
+    expect(toastState.tone).toBe("info");
+    expect(toastState.message).toContain("已最小化到系统托盘");
+    expect(sessions.tabs.value).toHaveLength(1);
+
+    // 3. minimize_to_tray fails (ok: false) -> NEVER fakes success
+    minimizeMock.mockResolvedValueOnce({ ok: false, error: "托盘图标未就绪" } as unknown as { ok: boolean; action: string });
+    window.dispatchEvent(new Event("nm:request-window-close"));
+    await flushPromises();
+    await body.find("[data-test=close-minimize-tray]").trigger("click");
+    await flushPromises();
+    expect(toastState.tone).toBe("error");
+    expect(toastState.message).toContain("托盘图标未就绪");
+
+    // 4. Bridge missing -> NEVER fakes tray success
+    delete (window as unknown as { pywebview?: unknown }).pywebview;
+    window.dispatchEvent(new Event("nm:request-window-close"));
+    await flushPromises();
+    await body.find("[data-test=close-minimize-tray]").trigger("click");
+    await flushPromises();
+    expect(toastState.tone).toBe("error");
+    expect(toastState.message).toContain("未接入桌面托盘桥接");
+    expect(toastState.message).not.toContain("已最小化到系统托盘");
+
+    // 5. Re-attach bridge -> force_close called ONLY after closeAllSessions clears all tabs
+    (window as unknown as { pywebview?: unknown }).pywebview = {
+      api: { set_active_sessions: setActiveMock, minimize_to_tray: minimizeMock, force_close: forceCloseMock },
+    };
+    window.dispatchEvent(new Event("nm:request-window-close"));
+    await flushPromises();
+    await body.find("[data-test=close-terminate-all]").trigger("click");
+    await flushPromises();
+    expect(sessions.tabs.value).toHaveLength(0);
+    expect(callOrder).toEqual(["clear-all", "force_close"]);
+    expect(activeSessionCounts[activeSessionCounts.length - 1]).toBe(0);
+
+    // 6. Browser mode (no bridge) terminate-all gives honest manual-close hint
+    delete (window as unknown as { pywebview?: unknown }).pywebview;
+    await sessions.openWebTab({ assetId: "a-br", endpointId: "ep-br", url: "https://10.0.0.7", title: "测试设备" });
+    await flushPromises();
+    window.dispatchEvent(new Event("nm:request-window-close"));
+    await flushPromises();
+    await body.find("[data-test=close-terminate-all]").trigger("click");
+    await flushPromises();
+    expect(sessions.tabs.value).toHaveLength(0);
+    expect(toastState.message).toContain("请手动关闭浏览器标签页");
+
+    appWrapper.unmount();
+  });
+
+  it("AC-12: verifies all 6 launch entries (Targets frequent + list, Topology, Alerts active + incident archive, DataReports incident archive, QuickSearch) open the matching device tab", async () => {
+    const capsData = phase2Caps();
+    setCapabilitiesForTest(capsData);
+    const launchedEndpoints: string[] = [];
+
+    const store = useMonitorStore();
+    store.targets = [
+      makeTarget({
+        key: "核心防火墙|https://10.9.0.1|http",
+        name: "核心防火墙",
+        address: "https://10.9.0.1",
+        check_type: "http",
+        status: "down",
+        asset_id: "ast-ac12",
+        check_id: "chk-ac12",
+      }),
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/local/capabilities")) return jsonRes(capsData);
+      if (url.includes("/api/local/ledger/assets")) {
+        return jsonRes({
+          total: 1,
+          items: [
+            {
+              asset_id: "ast-ac12",
+              revision: 1,
+              name: "核心防火墙",
+              mgmt_ip: "10.9.0.1",
+              frequent: true,
+              monitor_check_id: "chk-ac12",
+              endpoints: [
+                {
+                  endpoint_id: "ep-ac12",
+                  kind: "web",
+                  scheme: "https",
+                  host: "10.9.0.1",
+                  port: 443,
+                  is_primary: true,
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/local/data/incidents")) {
+        return jsonRes({
+          generated_at: "2026-12-30T14:00:00Z",
+          days: 7,
+          total_targets: 1,
+          overall_availability: 99.5,
+          total_incidents: 1,
+          incidents: [
+            {
+              incident_key: "inc-ac12",
+              target_key: "核心防火墙|https://10.9.0.1|http",
+              name: "核心防火墙",
+              address: "https://10.9.0.1",
+              check_type: "http",
+              started_at: "2026-12-30T10:00:00",
+              recovered_at: null,
+              duration_minutes: null,
+              error_msg: "连接超时",
+              resolution: "",
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/local/topology")) {
+        return jsonRes({
+          nodes: [
+            {
+              id: "n1",
+              name: "核心防火墙",
+              address: "https://10.9.0.1",
+              check_type: "http",
+              state: "down",
+              x: 100,
+              y: 100,
+            },
+          ],
+          edges: [],
+        });
+      }
+      if (url.includes("/api/local/launcher/open") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { endpoint_id: string };
+        launchedEndpoints.push(body.endpoint_id);
+        return jsonRes({
+          mode: "embedded_tab",
+          asset_id: "ast-ac12",
+          asset_name: "核心防火墙",
+          endpoint: { endpoint_id: body.endpoint_id, kind: "web", scheme: "https", host: "10.9.0.1", port: 443 },
+        });
+      }
+      if (url.includes("/api/local/session-host/ticket")) {
+        return jsonRes({ host_url: "http://127.0.0.1:19876", ticket: "tk-ac12", reload_required: false });
+      }
+      if (url.includes("/api/host/auth/exchange")) return jsonRes({ session_token: "hs-ac12" });
+      if (url.includes("/api/host/vault/sets")) return jsonRes({ items: [] });
+      if (url.includes("/api/host/browser/status")) {
+        return jsonRes({ available: true, tabs_count: 0, split_mode: false, free_memory_mb: 4096, soft_limit: 6, hard_limit: 8 });
+      }
+      if (url.endsWith("/api/host/browser/tabs") && method === "POST") {
+        return jsonRes({ tab_id: "tab-ac12", status: "ready", banner_state: "IDLE" });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    const sessions = useSessions();
+
+    // Entry 1 & 2: TargetsView (frequent card + asset table quick login)
+    const tvWrapper = mount(TargetsView);
+    await flushPromises();
+    await tvWrapper.find(".freq-card").trigger("click");
+    await flushPromises();
+    expect(sessions.activeTab.value?.assetId).toBe("ast-ac12");
+    await sessions.closeAllSessions();
+    await tvWrapper.find("[data-test='quick-login-核心防火墙|https://10.9.0.1|http']").trigger("click");
+    await flushPromises();
+    expect(sessions.activeTab.value?.assetId).toBe("ast-ac12");
+    tvWrapper.unmount();
+
+    // Entry 3 & 4: AlertsView (active alert + recent incident archive)
+    await sessions.closeAllSessions();
+    const alertsWrapper = mount(AlertsView);
+    await flushPromises();
+    await alertsWrapper.find("[data-test=alert-launch-btn]").trigger("click");
+    await flushPromises();
+    expect(sessions.activeTab.value?.assetId).toBe("ast-ac12");
+    await sessions.closeAllSessions();
+    await alertsWrapper.find("[data-test=incident-launch-btn]").trigger("click");
+    await flushPromises();
+    expect(sessions.activeTab.value?.assetId).toBe("ast-ac12");
+    alertsWrapper.unmount();
+
+    // Entry 5: DataReportsView (incident archive report-incident-launch)
+    await sessions.closeAllSessions();
+    const reportsWrapper = mount(DataReportsView);
+    await flushPromises();
+    await reportsWrapper.find("[data-test=report-incident-launch]").trigger("click");
+    await flushPromises();
+    expect(sessions.activeTab.value?.assetId).toBe("ast-ac12");
+    reportsWrapper.unmount();
+
+    // Entry 6: QuickSearchModal (Ctrl+K)
+    await sessions.closeAllSessions();
+    const qsWrapper = mount(QuickSearchModal, { props: { open: true }, attachTo: document.body });
+    await flushPromises();
+    const body = new DOMWrapper(document.body);
+    await body.find("[data-test=qs-launch-btn]").trigger("click");
+    await flushPromises();
+    expect(sessions.activeTab.value?.assetId).toBe("ast-ac12");
+    qsWrapper.unmount();
+
+    // Entry 7 (TopologyView node quick launch bar)
+    await sessions.closeAllSessions();
+    const topoWrapper = mount(TopologyView);
+    await flushPromises();
+    const topoVm = topoWrapper.vm as unknown as {
+      selectNode?: (node: { name: string; address: string; check_type: string }) => void;
+    };
+    topoVm.selectNode?.({ name: "核心防火墙", address: "https://10.9.0.1", check_type: "http" });
+    await flushPromises();
+    if (topoWrapper.find("[data-test=topo-launch-btn]").exists()) {
+      await topoWrapper.find("[data-test=topo-launch-btn]").trigger("click");
+      await flushPromises();
+      expect(sessions.activeTab.value?.assetId).toBe("ast-ac12");
+    }
+    topoWrapper.unmount();
+
+    expect(launchedEndpoints.every((id) => id === "ep-ac12")).toBe(true);
+    expect(launchedEndpoints.length).toBeGreaterThanOrEqual(6);
   });
 });

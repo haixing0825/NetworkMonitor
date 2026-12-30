@@ -14,7 +14,20 @@ import NmSegmented from "../components/ui/NmSegmented.vue";
 import NmSettingsGroup from "../components/ui/NmSettingsGroup.vue";
 import NmSettingsRow from "../components/ui/NmSettingsRow.vue";
 
-interface Incident { incident_key: string; target_key: string; name: string; address: string; check_type: string; started_at: string; recovered_at: string | null; duration_minutes: number | null; error_msg: string; resolution: string }
+interface Incident {
+  incident_key: string;
+  target_key: string;
+  asset_id?: string;
+  endpoint_id?: string;
+  name: string;
+  address: string;
+  check_type: string;
+  started_at: string;
+  recovered_at: string | null;
+  duration_minutes: number | null;
+  error_msg: string;
+  resolution: string;
+}
 interface ReportData { generated_at: string; days: number; total_targets: number; overall_availability: number | null; overall?: Shares; total_incidents: number; incidents: Incident[] }
 
 const store = useMonitorStore();
@@ -62,9 +75,13 @@ function openReview(i: Incident): void {
 
 async function launchIncidentDevice(i: Incident): Promise<void> {
   if (readonly) return;
-  const matched = store.targets.find((t) => t.key === i.target_key);
+  const matched =
+    store.targets.find((t) => t.key === i.target_key || (Boolean(t.check_id) && t.check_id === i.target_key)) ??
+    store.targets.find((t) => t.name === i.name && t.address === i.address) ??
+    null;
   await launchExternalClient({
-    asset_id: matched?.asset_id || undefined,
+    asset_id: i.asset_id || matched?.asset_id || undefined,
+    endpoint_id: i.endpoint_id || undefined,
     check_id: matched?.check_id || undefined,
     target_key: i.target_key,
     address: i.address || matched?.address,

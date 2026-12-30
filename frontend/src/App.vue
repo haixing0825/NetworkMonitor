@@ -46,6 +46,39 @@ const pendingSshTab = computed(() =>
 const closingAll = ref(false);
 useOverlayRegistration(sessions.closeConfirmOpen, "window-close-confirm");
 
+interface DesktopBridgeResult {
+  ok?: boolean;
+  active_sessions?: number;
+  action?: string;
+  error?: string;
+}
+
+interface DesktopWindowBridgeApi {
+  set_active_sessions?: (count: number) => Promise<DesktopBridgeResult> | DesktopBridgeResult;
+  minimize_to_tray?: () => Promise<DesktopBridgeResult> | DesktopBridgeResult;
+  force_close?: () => Promise<DesktopBridgeResult> | DesktopBridgeResult;
+}
+
+function getDesktopWindowBridge(): DesktopWindowBridgeApi | undefined {
+  return (window as unknown as { pywebview?: { api?: DesktopWindowBridgeApi } }).pywebview?.api;
+}
+
+function syncActiveSessionsToShell(): void {
+  if (readonly) return;
+  const bridge = getDesktopWindowBridge();
+  if (typeof bridge?.set_active_sessions === "function") {
+    void Promise.resolve(bridge.set_active_sessions(sessions.tabs.value.length)).catch(() => undefined);
+  }
+}
+
+watch(
+  () => sessions.tabs.value.length,
+  () => {
+    syncActiveSessionsToShell();
+  },
+  { immediate: true },
+);
+
 // Sync immersive /noc route to session manager so native WebView2 hides immediately.
 watch(
   immersive,
@@ -132,22 +165,48 @@ function confirmCloseSshTab(): void {
   if (id) void sessions.closeTab(id);
 }
 
-function minimizeToTrayKeepSessions(): void {
+async function minimizeToTrayKeepSessions(): Promise<void> {
   sessions.closeConfirmOpen.value = false;
-  const bridge = (window as unknown as { pywebview?: { api?: { minimize_to_tray?: () => void } } }).pywebview?.api;
-  if (typeof bridge?.minimize_to_tray === "function") {
-    bridge.minimize_to_tray();
+  const bridge = getDesktopWindowBridge();
+  if (typeof bridge?.minimize_to_tray !== "function") {
+    showToast("当前环境未接入桌面托盘桥接，无法最小化到系统托盘（请使用桌面客户端窗口）", "error");
+    return;
   }
-  showToast("已最小化到系统托盘，活跃设备会话继续保留");
+  try {
+    const res = await bridge.minimize_to_tray();
+    if (res?.ok === true) {
+      showToast("已最小化到系统托盘，活跃设备会话继续保留");
+    } else {
+      showToast(res?.error || "最小化到系统托盘失败（桌面托盘桥接不可用）", "error");
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || "");
+    showToast(msg || "最小化到系统托盘失败（桌面托盘桥接调用异常）", "error");
+  }
 }
 
 async function closeWindowAndEndSessions(): Promise<void> {
   closingAll.value = true;
   try {
     await sessions.closeAllSessions();
-    const bridge = (window as unknown as { pywebview?: { api?: { force_close?: () => void } } }).pywebview?.api;
+    if (sessions.tabs.value.length > 0) {
+      showToast("仍有活跃设备会话未能关闭，已取消关闭窗口", "error");
+      return;
+    }
+    syncActiveSessionsToShell();
+    const bridge = getDesktopWindowBridge();
     if (typeof bridge?.force_close === "function") {
-      bridge.force_close();
+      try {
+        const res = await bridge.force_close();
+        if (res && res.ok === false) {
+          showToast(res.error || "桌面窗口关闭失败，请手动关闭窗口", "error");
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || "");
+        showToast(msg || "桌面窗口关闭失败，请手动关闭窗口", "error");
+      }
+    } else {
+      showToast("全部设备会话已安全结束，请手动关闭浏览器标签页");
     }
   } finally {
     closingAll.value = false;
@@ -159,10 +218,12 @@ onMounted(() => {
   if (!readonly) {
     void caps.load();
     void ledger.loadAll();
+    syncActiveSessionsToShell();
   }
   window.addEventListener("keydown", onKey);
   window.addEventListener("beforeunload", onBeforeUnload);
   window.addEventListener("nm:request-window-close", onHostCloseRequest);
+  window.addEventListener("pywebviewready", syncActiveSessionsToShell);
 });
 
 onBeforeUnmount(() => {
@@ -170,6 +231,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKey);
   window.removeEventListener("beforeunload", onBeforeUnload);
   window.removeEventListener("nm:request-window-close", onHostCloseRequest);
+  window.removeEventListener("pywebviewready", syncActiveSessionsToShell);
 });
 </script>
 

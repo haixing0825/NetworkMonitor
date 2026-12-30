@@ -90,7 +90,10 @@ async function launchTarget(row: TargetRow, mode?: "auto" | "external"): Promise
 }
 
 async function launchIncident(i: Incident, mode?: "auto" | "external"): Promise<void> {
-  const matched = store.targets.find((t) => t.key === i.target_key);
+  const matched =
+    store.targets.find((t) => t.key === i.target_key || (Boolean(t.check_id) && t.check_id === i.target_key)) ??
+    store.targets.find((t) => t.name === i.name && t.address === i.address) ??
+    null;
   const offline = matched ? ["down", "unknown", "suppressed"].includes(uiStatus(matched)) : !i.recovered_at;
   await launchExternalClient({
     asset_id: i.asset_id || matched?.asset_id || undefined,

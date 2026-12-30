@@ -6,6 +6,7 @@ import type { TargetRow } from "../../types/monitor";
 export type SharedRowAction =
   | "detail"
   | "credentials"
+  | "endpoints"
   | "launch"
   | "launch-external"
   | "edit"
@@ -112,6 +113,7 @@ onBeforeUnmount(() => {
       <button type="button" class="sm-item" role="menuitem" @click="pick('launch')">一键登录</button>
       <button type="button" class="sm-item" role="menuitem" @click="pick('launch-external')">外部打开</button>
       <button type="button" class="sm-item" role="menuitem" @click="pick('credentials')">管理双密码凭据</button>
+      <button type="button" class="sm-item" role="menuitem" data-test="menu-edit-endpoints" @click="pick('endpoints')">配置登录入口</button>
       <div class="sm-sep" role="separator" />
       <button type="button" class="sm-item" role="menuitem" @click="pick('detail')">查看监控详情</button>
       <button type="button" class="sm-item" role="menuitem" @click="pick('edit')">编辑设备</button>

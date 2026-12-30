@@ -12,8 +12,11 @@ import type {
   SshSessionResponse,
 } from "../types/v44";
 import { useCapabilities } from "./capabilities";
+import { useLedgerAssets } from "./ledger";
 import { useOverlayBus } from "./overlayBus";
 import { showToast, toastError } from "./toast";
+
+export const CREDENTIAL_META_REFRESH_EVENT = "nm:credential-meta-refresh";
 
 export type SessionTabKind = "web" | "ssh";
 export type SessionTabStatus = "connecting" | "ready" | "suspended" | "tofu" | "auth_failed" | "error" | "closed";
@@ -40,6 +43,10 @@ export interface SessionTab {
   sshSessionId?: string;
   sshState?: SshSessionResponse | null;
   allowHttpAutofill?: boolean;
+  autoSubmitRequested?: boolean;
+  autoSubmitAllowed?: boolean;
+  initialAutofillDone?: boolean;
+  credentialSetId?: string | null;
   adapter?: LoginAdapterConfig | Record<string, unknown> | null;
 }
 
@@ -54,6 +61,7 @@ export interface ClosedTabSnapshot {
   port: number;
   username?: string;
   allowHttpAutofill?: boolean;
+  autoSubmit?: boolean;
   adapter?: LoginAdapterConfig | Record<string, unknown> | null;
 }
 
@@ -94,6 +102,8 @@ export interface OpenTabResult {
 const MIN_PANE_WIDTH = 420;
 const DOCK_WIDTH = 360;
 const LOGIN_SUCCESS_AUTOHIDE_MS = 4000;
+const INITIAL_AUTOFILL_POLL_MS = 250;
+const INITIAL_AUTOFILL_MAX_ATTEMPTS = 40;
 
 const tabs = ref<SessionTab[]>([]);
 const activeTabId = ref<string | null>(null);
@@ -110,11 +120,64 @@ const closeConfirmOpen = ref(false);
 const pendingSshCloseTabId = ref<string | null>(null);
 const lastBounds = ref<BrowserLayoutBounds>({ x: 0, y: 0, width: 0, height: 0 });
 const lastReportedVisible = ref(false);
+const credentialMetaRefreshTick = ref(0);
+
+interface InitialAutofillPoller {
+  timer: ReturnType<typeof setTimeout> | null;
+  attempts: number;
+  cancelled: boolean;
+}
 
 let localTabSeq = 0;
 let rafHandle: number | null = null;
 const successTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const initialAutofillPollers = new Map<string, InitialAutofillPoller>();
 let overlayWatcherScope: ReturnType<typeof effectScope> | null = null;
+
+function stopInitialAutofillPoll(tabId: string): void {
+  const handle = initialAutofillPollers.get(tabId);
+  if (!handle) return;
+  handle.cancelled = true;
+  if (handle.timer !== null) {
+    clearTimeout(handle.timer);
+    handle.timer = null;
+  }
+  initialAutofillPollers.delete(tabId);
+}
+
+function stopAllInitialAutofillPolls(): void {
+  for (const handle of initialAutofillPollers.values()) {
+    handle.cancelled = true;
+    if (handle.timer !== null) {
+      clearTimeout(handle.timer);
+      handle.timer = null;
+    }
+  }
+  initialAutofillPollers.clear();
+}
+
+function notifyCredentialMetaRefresh(
+  assetId: string,
+  detail?: { credentialSetId?: string | null; activeSlot?: "A" | "B" },
+): void {
+  credentialMetaRefreshTick.value += 1;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent(CREDENTIAL_META_REFRESH_EVENT, {
+        detail: {
+          assetId,
+          credentialSetId: detail?.credentialSetId ?? null,
+          activeSlot: detail?.activeSlot,
+        },
+      }),
+    );
+  }
+  if (assetId && !isReadonlyMode()) {
+    void useLedgerAssets()
+      .syncVaultSummaries([assetId], { force: true })
+      .catch(() => undefined);
+  }
+}
 
 function clearSuccessTimer(tabId: string): void {
   const t = successTimers.get(tabId);
@@ -150,6 +213,7 @@ export function clampSplitRatio(ratio: number, containerWidth: number): number {
 export function resetSessionsState(): void {
   for (const t of successTimers.values()) clearTimeout(t);
   successTimers.clear();
+  stopAllInitialAutofillPolls();
   if (rafHandle !== null && typeof cancelAnimationFrame === "function") {
     cancelAnimationFrame(rafHandle);
   }
@@ -169,6 +233,7 @@ export function resetSessionsState(): void {
   pendingSshCloseTabId.value = null;
   lastBounds.value = { x: 0, y: 0, width: 0, height: 0 };
   lastReportedVisible.value = false;
+  credentialMetaRefreshTick.value = 0;
   localTabSeq = 0;
 }
 
@@ -359,6 +424,12 @@ export function useSessions() {
     if (res.auth_slot_used === "A" || res.auth_slot_used === "B") {
       tab.activeSlot = res.auth_slot_used;
     }
+    if (res.auto_submit_allowed !== undefined) {
+      tab.autoSubmitAllowed = Boolean(res.auto_submit_allowed);
+    }
+    if (res.credential_set_id !== undefined) {
+      tab.credentialSetId = res.credential_set_id;
+    }
     if (res.cert_info !== undefined) tab.certInfo = res.cert_info;
     if (res.banner_warnings !== undefined) tab.bannerWarnings = res.banner_warnings;
     if (res.banner_state !== undefined) {
@@ -418,6 +489,157 @@ export function useSessions() {
     scheduleSuccessAutoCollapse(tab);
   }
 
+  function applyAutofillResponse(
+    tabId: string,
+    rawRes: BrowserTabResponse,
+    fallbackSlot?: "A" | "B",
+  ): SessionTab | null {
+    const tab = tabs.value.find((t) => t.id === tabId);
+    if (!tab) return null;
+    const res = normalizeBrowserTab(rawRes);
+    applyBrowserTabResponse(tab, res);
+    if (res.auth_slot_used === "A" || res.auth_slot_used === "B") {
+      tab.activeSlot = res.auth_slot_used;
+    } else if (fallbackSlot) {
+      tab.activeSlot = fallbackSlot;
+    }
+    if (res.login_result_recorded === true) {
+      notifyCredentialMetaRefresh(tab.assetId, {
+        credentialSetId: res.credential_set_id ?? tab.credentialSetId ?? null,
+        activeSlot: tab.activeSlot,
+      });
+    }
+    return tab;
+  }
+
+  function startInitialAutofillPoll(tabId: string): void {
+    stopInitialAutofillPoll(tabId);
+    const initialTab = tabs.value.find((t) => t.id === tabId);
+    if (!initialTab || initialTab.kind !== "web" || initialTab.initialAutofillDone) return;
+    if (
+      initialTab.bannerState === "TLS_SELF_SIGNED_FIRST" ||
+      initialTab.bannerState === "TLS_FINGERPRINT_CHANGED"
+    ) {
+      // Pause initial autofill while waiting for explicit TOFU trust decision.
+      return;
+    }
+
+    const handle: InitialAutofillPoller = { timer: null, attempts: 0, cancelled: false };
+    initialAutofillPollers.set(tabId, handle);
+
+    const scheduleNext = () => {
+      if (handle.cancelled || handle.attempts >= INITIAL_AUTOFILL_MAX_ATTEMPTS) {
+        stopInitialAutofillPoll(tabId);
+        return;
+      }
+      handle.timer = setTimeout(() => {
+        handle.timer = null;
+        void pollOnce();
+      }, INITIAL_AUTOFILL_POLL_MS);
+    };
+
+    const pollOnce = async () => {
+      if (handle.cancelled) return;
+      const currentTab = tabs.value.find((t) => t.id === tabId);
+      if (!currentTab || currentTab.kind !== "web" || currentTab.initialAutofillDone) {
+        stopInitialAutofillPoll(tabId);
+        return;
+      }
+      if (
+        currentTab.bannerState === "TLS_SELF_SIGNED_FIRST" ||
+        currentTab.bannerState === "TLS_FINGERPRINT_CHANGED"
+      ) {
+        stopInitialAutofillPoll(tabId);
+        return;
+      }
+
+      handle.attempts += 1;
+      let remoteTabs: BrowserTabResponse[] = [];
+      try {
+        remoteTabs = await sessionHostApi.listBrowserTabs();
+      } catch {
+        scheduleNext();
+        return;
+      }
+
+      if (handle.cancelled) return;
+      const tabAfterFetch = tabs.value.find((t) => t.id === tabId);
+      if (!tabAfterFetch || tabAfterFetch.kind !== "web" || tabAfterFetch.initialAutofillDone) {
+        stopInitialAutofillPoll(tabId);
+        return;
+      }
+
+      const remote = remoteTabs.find((item) => item.tab_id === tabId);
+      if (!remote) {
+        scheduleNext();
+        return;
+      }
+
+      applyBrowserTabResponse(tabAfterFetch, remote);
+
+      const effectiveState = tabAfterFetch.bannerState;
+      if (effectiveState === "TLS_SELF_SIGNED_FIRST" || effectiveState === "TLS_FINGERPRINT_CHANGED") {
+        stopInitialAutofillPoll(tabId);
+        return;
+      }
+
+      if (
+        remote.loading === false &&
+        effectiveState === "DETECTING_FORM" &&
+        !tabAfterFetch.initialAutofillDone
+      ) {
+        // Latch before awaiting autofill so reload/navigation never triggers duplicate auto-submit.
+        tabAfterFetch.initialAutofillDone = true;
+        stopInitialAutofillPoll(tabId);
+
+        const shouldSubmit = Boolean(tabAfterFetch.autoSubmitRequested && tabAfterFetch.autoSubmitAllowed);
+        try {
+          const afRes = await sessionHostApi.autofillBrowserTab(tabId, {
+            submit: shouldSubmit,
+            auto_triggered: true,
+          });
+          // Tab-isolated writeback strictly by tabId (never activeTab.value).
+          applyAutofillResponse(tabId, afRes);
+        } catch {
+          // Non-fatal: user can manually re-trigger autofill from the workspace banner.
+        }
+        return;
+      }
+
+      scheduleNext();
+    };
+
+    scheduleNext();
+  }
+
+  function resumeInitialAutofillAfterTofu(tabId: string): void {
+    const tab = tabs.value.find((t) => t.id === tabId);
+    if (!tab || tab.kind !== "web" || tab.initialAutofillDone) return;
+    startInitialAutofillPoll(tabId);
+  }
+
+  async function resolvePersistedCredentialSlot(
+    assetId: string,
+    endpointId: string,
+  ): Promise<{ activeSlot?: "A" | "B"; setId?: string | null }> {
+    if (!assetId || isReadonlyMode()) return {};
+    try {
+      const sets = await sessionHostApi.listCredentialSets(assetId);
+      if (!Array.isArray(sets) || sets.length === 0) return {};
+      const matched =
+        sets.find((s) => s.endpoint_id && String(s.endpoint_id) === String(endpointId)) ??
+        sets.find((s) => String(s.asset_id) === String(assetId)) ??
+        sets[0];
+      if (!matched) return {};
+      return {
+        activeSlot: matched.active_slot === "A" || matched.active_slot === "B" ? matched.active_slot : undefined,
+        setId: matched.set_id ?? null,
+      };
+    } catch {
+      return {};
+    }
+  }
+
   async function openWebTab(params: OpenWebTabParams): Promise<OpenTabResult> {
     if (!canEmbeddedWeb.value) {
       return {
@@ -475,11 +697,14 @@ export function useSessions() {
     }
 
     try {
-      const res = await sessionHostApi.createBrowserTab({
-        asset_id: params.assetId,
-        endpoint_id: params.endpointId,
-        ...(params.url ? { url: params.url } : {}),
-      });
+      const [res, persistedCred] = await Promise.all([
+        sessionHostApi.createBrowserTab({
+          asset_id: params.assetId,
+          endpoint_id: params.endpointId,
+          ...(params.url ? { url: params.url } : {}),
+        }),
+        resolvePersistedCredentialSlot(params.assetId, params.endpointId),
+      ]);
 
       const tabId = res.tab_id || `web-${++localTabSeq}`;
       const resolvedUrl = res.url || params.url;
@@ -501,6 +726,11 @@ export function useSessions() {
         host = resolvedUrl;
       }
 
+      const initialSlot: "A" | "B" =
+        res.auth_slot_used === "A" || res.auth_slot_used === "B"
+          ? res.auth_slot_used
+          : persistedCred.activeSlot ?? params.slot ?? "A";
+
       const tab: SessionTab = {
         id: tabId,
         kind: "web",
@@ -513,18 +743,23 @@ export function useSessions() {
         port,
         status: bannerState === "TLS_SELF_SIGNED_FIRST" || bannerState === "TLS_FINGERPRINT_CHANGED" ? "tofu" : "ready",
         profileName: res.profile_name || `isolated-${tabId}`,
-        activeSlot: res.auth_slot_used === "B" ? "B" : (params.slot ?? "A"),
+        activeSlot: initialSlot,
         bannerState,
         bannerMessage: res.banner_message || res.banner?.message || "",
         bannerWarnings: res.banner_warnings ?? res.banner?.warnings ?? res.warnings ?? [],
         bannerCollapsed: false,
         certInfo,
         allowHttpAutofill: params.allowHttpAutofill,
+        autoSubmitRequested: Boolean(params.autoSubmit),
+        autoSubmitAllowed: Boolean(res.auto_submit_allowed),
+        initialAutofillDone: false,
+        credentialSetId: res.credential_set_id ?? persistedCred.setId ?? null,
         adapter: params.adapter ?? null,
       };
       tabs.value = [...tabs.value, tab];
       const reactiveTab = tabs.value[tabs.value.length - 1];
       scheduleSuccessAutoCollapse(reactiveTab);
+      startInitialAutofillPoll(reactiveTab.id);
 
       if (res.warning) showToast(res.warning);
       if (!params.background) {
@@ -608,6 +843,7 @@ export function useSessions() {
     const [removed] = tabs.value.splice(idx, 1);
     tabs.value = [...tabs.value];
     clearSuccessTimer(removed.id);
+    stopInitialAutofillPoll(removed.id);
 
     if (pendingSshCloseTabId.value === removed.id) {
       pendingSshCloseTabId.value = null;
@@ -626,6 +862,7 @@ export function useSessions() {
         port: removed.port,
         username: removed.username,
         allowHttpAutofill: removed.allowHttpAutofill,
+        autoSubmit: removed.autoSubmitRequested,
         adapter: removed.adapter,
       },
       ...closedHistory.value,
@@ -666,6 +903,7 @@ export function useSessions() {
         title: snap.title,
         deviceType: snap.deviceType,
         allowHttpAutofill: snap.allowHttpAutofill,
+        autoSubmit: snap.autoSubmit,
         adapter: snap.adapter,
       });
     }
@@ -739,6 +977,7 @@ export function useSessions() {
     const hadWeb = webTabs.value.length > 0;
     for (const t of successTimers.values()) clearTimeout(t);
     successTimers.clear();
+    stopAllInitialAutofillPolls();
     tabs.value = [];
     activeTabId.value = null;
     splitEnabled.value = false;
@@ -783,6 +1022,7 @@ export function useSessions() {
     closeConfirmOpen,
     pendingSshCloseTabId,
     lastBounds,
+    credentialMetaRefreshTick,
     canEmbeddedWeb,
     canEmbeddedSsh,
     showTabShell,
@@ -800,6 +1040,9 @@ export function useSessions() {
     closeTab,
     reopenLastClosedTab,
     applyBrowserTabResponse,
+    applyAutofillResponse,
+    stopInitialAutofillPoll,
+    resumeInitialAutofillAfterTofu,
     setTabBanner,
     toggleSplit,
     setSplitTabs,

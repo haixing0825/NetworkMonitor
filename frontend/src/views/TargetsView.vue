@@ -12,6 +12,7 @@ import { showToast, toastError } from "../composables/toast";
 import { useVault } from "../composables/vault";
 import { useMonitorStore } from "../stores/monitor";
 import type { SnmpReadonlyStatus, TargetRow } from "../types/monitor";
+import type { LedgerAsset } from "../types/v44";
 import {
   buildAssetSearchIndex,
   DEVICE_TYPE_LABELS,
@@ -28,6 +29,7 @@ import BatchImportSheet from "../components/targets/BatchImportSheet.vue";
 import ClaimSheet from "../components/targets/ClaimSheet.vue";
 import DeviceTypeIcon from "../components/targets/DeviceTypeIcon.vue";
 import ExcelImportWizard from "../components/targets/ExcelImportWizard.vue";
+import LedgerAssetModal from "../components/targets/LedgerAssetModal.vue";
 import ReplaceHardwareDialog from "../components/targets/ReplaceHardwareDialog.vue";
 import SharedRowActionMenu, { type SharedRowAction } from "../components/targets/SharedRowActionMenu.vue";
 import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
@@ -296,6 +298,10 @@ const detailTarget = ref<TargetRow | null>(null);
 const detailSheet = ref<InstanceType<typeof TargetDetailSheet> | null>(null);
 const editOpen = ref(false);
 const editTarget = ref<TargetRow | null>(null);
+const endpointModalOpen = ref(false);
+const endpointModalAsset = ref<LedgerAsset | null>(null);
+const endpointModalFallbackName = ref("");
+const endpointModalFallbackAddr = ref("");
 const excelImportOpen = ref(false);
 const roundGroupOpen = ref(false);
 const textImportOpen = ref(false);
@@ -377,6 +383,31 @@ function openEdit(row: TargetRow | null): void {
   editTarget.value = row;
   detailOpen.value = false;
   editOpen.value = true;
+}
+
+async function openEndpointEditor(asset: UnifiedAssetRow | null, fallbackRow?: TargetRow | null): Promise<void> {
+  if (readonly) return;
+  detailOpen.value = false;
+  const targetRow = asset?.target ?? fallbackRow ?? null;
+  const candidateId = asset?.assetId || targetRow?.asset_id || "";
+  let matched = candidateId
+    ? ledger.rawAssets.value.find((a) => a.asset_id === candidateId) ?? null
+    : null;
+  if (!matched && candidateId && !candidateId.includes("|")) {
+    try {
+      const fetched = await localV44Api.getLedgerAsset(candidateId);
+      if (fetched?.asset_id) {
+        upsertCachedLedgerAsset(fetched);
+        matched = fetched;
+      }
+    } catch {
+      // Fall back to creating/editing via fallback name & address.
+    }
+  }
+  endpointModalAsset.value = matched;
+  endpointModalFallbackName.value = targetRow ? targetDisplayName(targetRow) : "";
+  endpointModalFallbackAddr.value = asset?.managementAddress || targetRow?.address || "";
+  endpointModalOpen.value = true;
 }
 
 watch(() => route?.query.focus, (key) => {
@@ -472,6 +503,9 @@ async function onSharedAction(row: TargetRow, action: SharedRowAction): Promise<
       return;
     case "credentials":
       openCredentialsFor(matchedAsset);
+      return;
+    case "endpoints":
+      await openEndpointEditor(matchedAsset, row);
       return;
     case "detail":
       return openDetail(row);
@@ -997,6 +1031,7 @@ onMounted(() => {
       v-model:open="detailOpen"
       :target="detailTarget"
       @edit="openEdit"
+      @endpoints="(row) => openEndpointEditor(unifiedRows.find((u) => u.rowKey === row.key) ?? null, row)"
       @replace="openReplace"
       @claim="openClaim"
       @credentials="(row) => openCredentialsFor(unifiedRows.find((u) => u.rowKey === row.key) ?? null)"
@@ -1004,6 +1039,13 @@ onMounted(() => {
 
     <template v-if="!readonly">
       <TargetEditSheet v-model:open="editOpen" :target="editTarget" @saved="() => loadLedgerAssets(true)" />
+      <LedgerAssetModal
+        v-model:open="endpointModalOpen"
+        :asset="endpointModalAsset"
+        :fallback-name="endpointModalFallbackName"
+        :fallback-address="endpointModalFallbackAddr"
+        @saved="() => loadLedgerAssets(true)"
+      />
       <ExcelImportWizard
         v-model:open="excelImportOpen"
         @imported="onImported"
