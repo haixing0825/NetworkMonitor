@@ -139,6 +139,21 @@ class Vault:
             self._last_used = self._clock()
         return self._key
 
+    def exists(self) -> bool:
+        with self._lock:
+            return self._there()
+
+    def require_unlocked(self) -> None:
+        with self._lock:
+            self._require_key()
+
+    def touch(self) -> None:
+        """Somebody works with what the vault has opened. Opens nothing, and does not bring back what is over."""
+        with self._lock:
+            self.expire()
+            if self._key is not None:
+                self._last_used = self._clock()
+
     def refuse_if_locked(self) -> None:
         """A vault that is not set up yet is not locked."""
         if self.status()["state"] == "locked":
@@ -404,6 +419,21 @@ class Vault:
                 if row is None:
                     raise slot_empty(slot)
                 return self._password(connection, owner, row)
+
+    def find_login(self, asset_id: Any, endpoint_id: str, username: str, slot: str | None) -> tuple[str, str, str]:
+        """Set, slot and account of the login that is meant. No slot: the one in use, else A. Never another one than that,
+        and never the password of another account."""
+        with self._lock:
+            sets = [row for row in self.list_sets(asset_id) if not username or row["username"] in ("", username)]
+            # Of this very account first, then of this way in; what was made first, first.
+            sets.sort(key=lambda row: (row["username"] != username, not endpoint_id or row["endpoint_id"] != endpoint_id))
+        if not sets:
+            raise HostApiError(404, "CREDENTIAL_NOT_FOUND", "保险箱中没有这个资产和账号的凭据，请先保存密码。")
+        found = sets[0]
+        slot = slot or (found["active_slot"] if found["active_slot"] in SLOTS else "A")
+        if not found[f"slot_{slot.lower()}"]["has_value"]:
+            raise slot_empty(slot)
+        return found["set_id"], slot, username or found["username"]
 
     def reveal(self, set_id: str, slot: str, master_password: Any) -> Row:
         """The master password each time."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import importlib.util
 import json
 import logging
 import logging.handlers
@@ -19,6 +20,7 @@ from app.core.session_host_protocol import CONTRACT_VERSION, DISCOVERY_FILE, MIN
 from app.utils.private_files import write_private_file
 
 BAD_START = 2
+MAX_WS_BYTES = 1024 * 1024
 logger = logging.getLogger("network_monitor.session_host")
 
 
@@ -159,8 +161,10 @@ def run_session_host(args: list[str]) -> int:
 
     host, secret, listening = SessionHost(options.data_dir), new_secret(handshake), _bind(options.port)
     port = int(listening.getsockname()[1])
-    server = uvicorn.Server(uvicorn.Config(create_host_app(host, secret, port), log_config=None, access_log=False, lifespan="off", ws="none", server_header=False,
-                                           proxy_headers=False, timeout_keep_alive=5, timeout_graceful_shutdown=3))
+    websockets = importlib.util.find_spec("wsproto") is not None  # only the terminal needs them
+    host.ssh.usable = websockets
+    server = uvicorn.Server(uvicorn.Config(create_host_app(host, secret, port), log_config=None, access_log=False, lifespan="off", server_header=False,
+                                           ws="wsproto" if websockets else "none", ws_max_size=MAX_WS_BYTES, proxy_headers=False, timeout_keep_alive=5, timeout_graceful_shutdown=3))
     # In a thread of its own uvicorn leaves the signals to us: the clean-up below has to run.
     serving = threading.Thread(target=server.run, kwargs={"sockets": [listening]}, name="nm-host-http", daemon=True)
     watch = SystemWatch(host.system_locked)

@@ -45,6 +45,17 @@ CREATE TABLE credential_history (
 CREATE INDEX idx_history_set ON credential_history(set_id, id);
 CREATE TABLE host_op (op_id TEXT PRIMARY KEY, state TEXT NOT NULL, import_id TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL);
 """
+# Added in phase 2 without a new USER_VERSION: phase 1 opens such a file as before and leaves these alone.
+_TRUST_TABLES = (
+    """CREATE TABLE IF NOT EXISTS ssh_host_key (
+    host_port TEXT PRIMARY KEY, key_type TEXT NOT NULL, sha256_fingerprint TEXT NOT NULL, first_seen_at TEXT NOT NULL, trusted_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS cert_pin (
+    host_port TEXT PRIMARY KEY, sha256_fingerprint TEXT NOT NULL, subject_cn TEXT NOT NULL DEFAULT '', pinned_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '')""")
+
+
+def add_trust_tables(connection: sqlite3.Connection) -> None:
+    for statement in _TRUST_TABLES:
+        connection.execute(statement)
 
 
 def unavailable(message: str) -> HostApiError:
@@ -121,6 +132,7 @@ class VaultDatabase:
             for statement in _TABLES.split(";\n"):
                 if statement.strip():
                     connection.execute(statement)
+            add_trust_tables(connection)
             connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
             connection.execute(f"PRAGMA user_version = {USER_VERSION}")
 

@@ -19,7 +19,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.session_host_protocol import INTERNAL_PREFIX, UsedNonces, verify_request, verify_ticket
-from app.session_host import backup_file, table_reader
+from app.session_host import backup_file, ssh_ws, table_reader
 from app.session_host.errors import HostApiError, invalid
 from app.session_host.host import SessionHost
 from app.session_host.vault import SLOTS
@@ -69,7 +69,8 @@ class HostApp:
     def __init__(self, host: SessionHost, secret: str, port: int) -> None:
         self._host, self._secret, self._name = host, secret, f"127.0.0.1:{port}"
         self._tickets, self._nonces = UsedNonces(), UsedNonces()
-        vault, imports = host.vault, host.imports
+        vault, imports, ssh = host.vault, host.imports, host.ssh
+        one_ssh = r"/ssh/sessions/([^/]+)"
         one_set, one_slot = r"/vault/sets/([^/]+)", r"/vault/sets/([^/]+)/slots/([^/]+)"
         # Method, path, and what is done with the body and the parts of the path.
         self._routes: list[tuple[str, re.Pattern[str], Callable[..., Any]]] = [(method, re.compile(path), action) for method, path, action in (
@@ -89,11 +90,18 @@ class HostApp:
             ("POST", one_slot + "/reveal", lambda body, set_id, slot: vault.reveal(set_id, slot, body.get("master_password"))),
             ("POST", "/vault/clipboard/clear", lambda _body: host.clear_clipboard()),
             ("POST", "/vault/restore/commit", lambda body: host.commit_restore(body.get("restore_token"), body.get("mode", "merge"))),
+            ("POST", "/certs/pins", host.pin_certificate),
+            ("DELETE", "/certs/pins/([^/]+)", lambda _body, host_port: host.unpin_certificate(host_port)),
+            ("GET", "/ssh/sessions", lambda _body: ssh.list()),
+            ("DELETE", one_ssh, lambda _body, session_id: ssh.close(session_id)),
+            ("POST", one_ssh + "/trust-host-key", lambda body, session_id: ssh.trust_host_key(session_id, body)),
             ("PUT", "/imports/([^/]+)/mapping", lambda body, import_id: imports.update(import_id, body.get("sheet"), body.get("mapping"))),
             ("DELETE", "/imports/([^/]+)", lambda _body, import_id: (imports.delete(import_id), {"deleted": True})[1]),
         )]
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            return await ssh_ws.serve(scope, receive, send, self._host.ssh, self._name, _ORIGIN.fullmatch)
         if scope["type"] != "http":
             return
         request = Request(scope, receive)
@@ -176,6 +184,10 @@ class HostApp:
             raw = await read_body(request, table_reader.MAX_FILE_BYTES, table_reader.file_too_large)
             name = re.split(r"[\\/]", re.sub(r"[\x00-\x1f\x7f]", "", unquote(request.headers.get(FILE_HEADER, ""), errors="replace")))[-1][-255:]
             return JSONResponse(await run_in_threadpool(self._host.imports.upload, raw, name))
+        if (method, path) == ("GET", "/certs/pins"):
+            return JSONResponse({"items": await run_in_threadpool(self._host.trust.pins, request.query_params.get("host_port"))})
+        if (method, path) == ("POST", "/ssh/sessions"):
+            return JSONResponse(await run_in_threadpool(self._host.ssh.open, await read_json(request), origin))
         for wanted, pattern, action in self._routes:
             if wanted == method and (found := pattern.fullmatch(path)):
                 if "/slots/" in path and found[2] not in SLOTS:

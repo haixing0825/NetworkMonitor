@@ -14,6 +14,8 @@ from app.session_host import backup_file, crypto
 from app.session_host.clipboard import CLEAR_AFTER_SECONDS, Backend, ClipboardError, ClipboardGuard, system_clipboard
 from app.session_host.errors import HostApiError, vault_locked
 from app.session_host.imports import Imports
+from app.session_host.ssh_bridge import SshManager
+from app.session_host.trust_store import TrustStore
 from app.session_host.vault import Vault, valid_id
 from app.session_host.vault_db import remove_unfinished
 
@@ -29,6 +31,8 @@ class SessionHost:
         self._clock = clock
         self.clipboard = ClipboardGuard(clipboard if clipboard is not None else system_clipboard())
         self.vault = Vault(data_dir, clock, kdf or crypto.KdfParams(), self._forget)
+        self.trust = TrustStore(self.vault)
+        self.ssh = SshManager(self.vault, self.trust, clock)
         self.imports = Imports(clock, lambda: self.vault.lock_generation)
         self._lock = threading.Lock()
         self._sessions: dict[str, tuple[str, float]] = {}
@@ -55,6 +59,7 @@ class SessionHost:
     # ---- letting go
     def _forget(self) -> None:
         """The vault was locked."""
+        self.ssh.close_all()
         self.imports.clear()
         with self._lock:
             self._restores.clear()
@@ -76,6 +81,7 @@ class SessionHost:
             self.system_locked()
         self.vault.expire()
         self.imports.tick()
+        self.ssh.tick()
         with self._lock:
             now = self._clock()
             self._restores = {token: item for token, item in self._restores.items() if item[1] > now}
@@ -99,6 +105,24 @@ class SessionHost:
         except ClipboardError as error:
             raise HostApiError(503, "CLIPBOARD_BUSY", str(error)) from None
         return {"cleared": True}
+
+    def pin_certificate(self, body: dict[str, Any]) -> dict[str, Any]:
+        pin, changed = self.trust.pin(body.get("host_port"), body.get("sha256"), body.get("cn"), body.get("note"))
+        if changed:
+            self._revoke(pin["host_port"])
+        return {"pin": pin}
+
+    def unpin_certificate(self, host_port: str) -> dict[str, Any]:
+        self._revoke(self.trust.unpin(host_port))
+        return {"revoked": True}
+
+    def _revoke(self, host_port: str) -> None:
+        """A browser remembers what it was allowed to open: without this it would go on trusting the certificate."""
+        try:
+            self.browser.revoke_cert_pin(host_port)
+        except Exception as error:
+            logger.error("撤销证书固定时未能清除浏览器的缓存（%s）", type(error).__name__)
+            raise HostApiError(500, "CERT_REVOKE_INCOMPLETE", "证书固定记录已更新，但未能清除内置浏览器的证书缓存；请关闭全部标签页后重试。") from None
 
     def inspect_restore(self, raw: bytes, password: str) -> dict[str, Any]:
         """Not while the vault is locked: the passwords of the backup would stay in memory."""
