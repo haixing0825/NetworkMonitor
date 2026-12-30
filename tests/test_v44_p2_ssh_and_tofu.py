@@ -211,6 +211,15 @@ class LoginTests(SshCase):
         self.refused(409, "SLOT_EMPTY", "POST", "/ssh/sessions", self.body(auth_slot="B"))
         self.assertEqual(self.device.connections, connections)
 
+    def test_a_login_of_another_way_in_is_not_used(self) -> None:
+        self.put("A", "pw-web", set_id="s2", username="webadmin", endpoint_id="e3")
+        for username in ("webadmin", ""):
+            if not username:
+                self.ok("DELETE", "/vault/sets/s1")
+            self.refused(404, "CREDENTIAL_NOT_FOUND", "POST", "/ssh/sessions", self.body(username=username))
+        self.assertEqual(self.device.connections, 0)
+        self.assertEqual(self.open(username="webadmin", endpoint_id="e3")["status"], "host_key_untrusted")
+
     def test_with_the_key_of_the_user(self) -> None:
         home = self.data.with_name("home")
         (home / ".ssh").mkdir(parents=True)
@@ -463,7 +472,13 @@ class CertificateTests(HostCase):
         self.pin()
         self.pin()
         self.host.browser.revoke_cert_pin.assert_not_called()
-        self.pin(sha256="cd" * 32)
+        for more in ({}, {"accept_change": False}):  # as for a host key: a changed one only if the user says so
+            self.assertEqual(self.pin(409, sha256="cd" * 32, **more)["code"], "CERT_CHANGED")
+        self.assertEqual(self.pin(400, sha256="cd" * 32, accept_change=1)["code"], "INVALID_INPUT")
+        self.assertEqual(self.pins()[0]["sha256"], self.SHA)
+        self.host.browser.revoke_cert_pin.assert_not_called()
+        self.pin(sha256="cd" * 32, accept_change=True)
+        self.assertEqual(self.pins()[0]["sha256"], "cd" * 32)
         self.host.browser.revoke_cert_pin.assert_called_once_with("192.0.2.1:443")
 
     def test_a_browser_that_fails_is_not_passed_over(self) -> None:

@@ -4,9 +4,11 @@ from __future__ import annotations
 import ipaddress
 import re
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
-from app.session_host.errors import invalid
+from app.session_host.errors import HostApiError, invalid
 from app.session_host.vault import Vault, clean_text, now_text
 from app.session_host.vault_db import add_trust_tables
 from app.utils.address import AddressError, format_host_port, split_host_port
@@ -57,10 +59,15 @@ class TrustStore:
             where, values = ("", ()) if host_port is None else ("WHERE host_port = ?", (host_port,))
             return connection.execute(f"SELECT * FROM {table} {where} ORDER BY host_port", values).fetchall()
 
-    def _write(self, statement: str, *values: Any) -> None:
+    @contextmanager
+    def _writing(self) -> Iterator[sqlite3.Connection]:
         self._vault.require_unlocked()
         with self._vault.db.write() as connection:
             add_trust_tables(connection)
+            yield connection
+
+    def _write(self, statement: str, *values: Any) -> None:
+        with self._writing() as connection:
             connection.execute(statement, values)
 
     # ---- SSH
@@ -78,14 +85,18 @@ class TrustStore:
         rows = self._rows("cert_pin", None if host_port in (None, "") else clean_host_port(host_port))
         return [{"host_port": row["host_port"], "sha256": row["sha256_fingerprint"], "cn": row["subject_cn"], "pinned_at": row["pinned_at"], "note": row["note"]} for row in rows]
 
-    def pin(self, host_port: Any, sha256: Any, cn: Any = None, note: Any = None) -> tuple[Row, bool]:
-        """The pin, and whether another certificate was pinned there before."""
+    def pin(self, host_port: Any, sha256: Any, cn: Any = None, note: Any = None, *, accept_change: bool = False) -> tuple[Row, bool]:
+        """The pin, and whether another certificate was pinned there before, which takes ``accept_change``."""
         place, fingerprint = clean_host_port(host_port), clean_sha256(sha256)
         cn, note = clean_text(cn, 200, "证书名称"), clean_text(note, 200, "备注")
-        before = self.pins(place)
-        self._write("INSERT OR REPLACE INTO cert_pin (host_port, sha256_fingerprint, subject_cn, pinned_at, note) VALUES (?, ?, ?, ?, ?)",
-                    place, fingerprint, cn, now_text(), note)
-        return self.pins(place)[0], bool(before) and before[0]["sha256"] != fingerprint
+        with self._writing() as connection:
+            before = connection.execute("SELECT sha256_fingerprint FROM cert_pin WHERE host_port = ?", (place,)).fetchone()
+            changed = before is not None and before[0] != fingerprint
+            if changed and accept_change is not True:
+                raise HostApiError(409, "CERT_CHANGED", "设备证书指纹已变化，需要明确确认接受新证书后才能继续。")
+            connection.execute("INSERT OR REPLACE INTO cert_pin (host_port, sha256_fingerprint, subject_cn, pinned_at, note) VALUES (?, ?, ?, ?, ?)",
+                               (place, fingerprint, cn, now_text(), note))
+        return self.pins(place)[0], changed
 
     def unpin(self, host_port: Any) -> str:
         """The place, also if nothing was pinned there."""

@@ -13,7 +13,7 @@ from typing import Any
 from app.session_host import backup_file, crypto
 from app.session_host.browser_contract import BrowserController, BrowserServices, NullBrowserController
 from app.session_host.clipboard import CLEAR_AFTER_SECONDS, Backend, ClipboardError, ClipboardGuard, system_clipboard
-from app.session_host.errors import HostApiError, vault_locked
+from app.session_host.errors import HostApiError, invalid, vault_locked
 from app.session_host.imports import Imports
 from app.session_host.ssh_bridge import SshManager
 from app.session_host.trust_store import TrustStore
@@ -129,7 +129,9 @@ class SessionHost:
         return {"cleared": True}
 
     def pin_certificate(self, body: dict[str, Any]) -> dict[str, Any]:
-        pin, changed = self.trust.pin(body.get("host_port"), body.get("sha256"), body.get("cn"), body.get("note"))
+        if type(accept_change := body.get("accept_change", False)) is not bool:
+            raise invalid("accept_change 只能是 true 或 false。")
+        pin, changed = self.trust.pin(body.get("host_port"), body.get("sha256"), body.get("cn"), body.get("note"), accept_change=accept_change)
         if changed:
             self._revoke(pin["host_port"])
         return {"pin": pin}

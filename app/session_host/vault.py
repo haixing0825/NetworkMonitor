@@ -422,11 +422,11 @@ class Vault:
 
     def find_login(self, asset_id: Any, endpoint_id: str, username: str, slot: str | None) -> tuple[str, str, str]:
         """Set, slot and account of the login that is meant. No slot: the one in use, else A. Never another one than that,
-        and never the password of another account."""
+        and never the password of another account or of another way in (``endpoint_id``; without one it is of the whole asset)."""
         with self._lock:
-            sets = [row for row in self.list_sets(asset_id) if not username or row["username"] in ("", username)]
+            sets = [row for row in self.list_sets(asset_id) if (not username or row["username"] in ("", username)) and row["endpoint_id"] in (None, "", endpoint_id)]
             # Of this very account first, then of this way in; what was made first, first.
-            sets.sort(key=lambda row: (row["username"] != username, not endpoint_id or row["endpoint_id"] != endpoint_id))
+            sets.sort(key=lambda row: (row["username"] != username, row["endpoint_id"] != endpoint_id))
         if not sets:
             raise HostApiError(404, "CREDENTIAL_NOT_FOUND", "保险箱中没有这个资产和账号的凭据，请先保存密码。")
         found = sets[0]

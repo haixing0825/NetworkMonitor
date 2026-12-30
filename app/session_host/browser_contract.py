@@ -167,10 +167,7 @@ class BrowserServices:
     def pin_certificate(self, host_port: str, sha256: str, cn: str = "", *, accept_change: bool = False) -> Row:
         """The user trusts it. ``sha256``: of the certificate that was seen, which the caller has compared with what the user was
         shown. After a change the caller also forgets what the old one was allowed."""
-        pins = self._trust.pins(host_port)
-        if pins and pins[0]["sha256"] != clean_sha256(sha256) and not accept_change:
-            raise HostApiError(409, "CERT_CHANGED", "设备证书指纹已变化，需要明确确认接受新证书后才能继续。")
-        return self._trust.pin(host_port, sha256, cn)[0]
+        return self._trust.pin(host_port, sha256, cn, accept_change=accept_change)[0]
 
     # ---- the ledger, which is only read here
     def tab_request(self, body: Row) -> TabRequest:
