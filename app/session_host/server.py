@@ -155,11 +155,13 @@ def run_session_host(args: list[str]) -> int:
 
     import uvicorn
 
+    from app.session_host.browser_contract import load_browser
     from app.session_host.host import SessionHost
     from app.session_host.system_events import SystemWatch
     from app.session_host.web import create_host_app
 
     host, secret, listening = SessionHost(options.data_dir), new_secret(handshake), _bind(options.port)
+    host.browser = load_browser(host.browser_services)
     port = int(listening.getsockname()[1])
     websockets = importlib.util.find_spec("wsproto") is not None  # only the terminal needs them
     host.ssh.usable = websockets

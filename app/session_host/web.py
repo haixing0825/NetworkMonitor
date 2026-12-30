@@ -19,7 +19,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.session_host_protocol import INTERNAL_PREFIX, UsedNonces, verify_request, verify_ticket
-from app.session_host import backup_file, ssh_ws, table_reader
+from app.session_host import backup_file, browser_contract, ssh_ws, table_reader
 from app.session_host.errors import HostApiError, invalid
 from app.session_host.host import SessionHost
 from app.session_host.vault import SLOTS
@@ -95,6 +95,7 @@ class HostApp:
             ("GET", "/ssh/sessions", lambda _body: ssh.list()),
             ("DELETE", one_ssh, lambda _body, session_id: ssh.close(session_id)),
             ("POST", one_ssh + "/trust-host-key", lambda body, session_id: ssh.trust_host_key(session_id, body)),
+            *browser_contract.routes(lambda: host.browser, host.browser_services),
             ("PUT", "/imports/([^/]+)/mapping", lambda body, import_id: imports.update(import_id, body.get("sheet"), body.get("mapping"))),
             ("DELETE", "/imports/([^/]+)", lambda _body, import_id: (imports.delete(import_id), {"deleted": True})[1]),
         )]

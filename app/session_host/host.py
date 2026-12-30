@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.session_host import backup_file, crypto
+from app.session_host.browser_contract import BrowserController, BrowserServices, NullBrowserController
 from app.session_host.clipboard import CLEAR_AFTER_SECONDS, Backend, ClipboardError, ClipboardGuard, system_clipboard
 from app.session_host.errors import HostApiError, vault_locked
 from app.session_host.imports import Imports
@@ -21,6 +22,7 @@ from app.session_host.vault_db import remove_unfinished
 
 SESSION_SECONDS, MAX_SESSIONS = 3600, 16
 RESTORE_SECONDS = 10 * 60
+BROWSER_CLEAR_SECONDS = 5.0
 SLEPT_SECONDS = 20  # the clock on the wall went on without us for this long: the computer was asleep
 logger = logging.getLogger("network_monitor.session_host")
 
@@ -33,6 +35,8 @@ class SessionHost:
         self.vault = Vault(data_dir, clock, kdf or crypto.KdfParams(), self._forget)
         self.trust = TrustStore(self.vault)
         self.ssh = SshManager(self.vault, self.trust, clock)
+        self.browser_services = BrowserServices(self.vault, self.trust, data_dir)
+        self.browser: BrowserController = NullBrowserController()  # ``server`` puts the real one here
         self.imports = Imports(clock, lambda: self.vault.lock_generation)
         self._lock = threading.Lock()
         self._sessions: dict[str, tuple[str, float]] = {}
@@ -58,8 +62,11 @@ class SessionHost:
 
     # ---- letting go
     def _forget(self) -> None:
-        """The vault was locked."""
-        self.ssh.close_all()
+        """The vault was locked. A part that fails does not keep the others from letting go."""
+        try:
+            self.ssh.close_all()
+        except Exception as error:
+            logger.error("锁定时未能关闭全部 SSH 会话（%s）", type(error).__name__)
         self.imports.clear()
         with self._lock:
             self._restores.clear()
@@ -67,6 +74,21 @@ class SessionHost:
             self.clipboard.clear()
         except ClipboardError:
             logger.warning("锁定时未能清空剪贴板，稍后重试")
+        self._clear_browser()
+
+    def _clear_browser(self) -> None:
+        """In a thread of its own: a browser that hangs must not keep the vault, which is held here, from anybody."""
+        def clear() -> None:
+            try:
+                self.browser.clear_all()
+            except Exception as error:
+                logger.error("锁定时未能清空内置浏览器（%s）", type(error).__name__)
+
+        thread = threading.Thread(target=clear, name="nm-browser-clear", daemon=True)
+        thread.start()
+        thread.join(BROWSER_CLEAR_SECONDS)
+        if thread.is_alive():
+            logger.error("锁定时清空内置浏览器超时")
 
     def system_locked(self) -> None:
         """The screen was locked, or the computer goes to sleep."""

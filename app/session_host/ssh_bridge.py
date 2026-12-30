@@ -1,5 +1,6 @@
 """Logins to devices by SSH, for the terminal of the page. ``ssh_ws`` carries what is typed and shown.
 
+* A password goes only to the address that the ledger has for this endpoint of this asset, whatever the request says.
 * No password leaves before the key of the host is known to be the one that the user has trusted. When the user is
   asked, the connection is closed; it is made again after the answer, and the key is looked at again.
 * One password, once: a login that fails ends there. Devices lock accounts, so the other slot is the user's decision.
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from app.session_host.errors import HostApiError, invalid, vault_locked
+from app.session_host.ledger_view import endpoint_changed, find_endpoint
 from app.session_host.trust_store import TrustStore, host_port_of
 from app.session_host.vault import SLOTS, Vault, clean_text, now_text, valid_id
 
@@ -136,13 +138,18 @@ class SshManager:
             raise HostApiError(501, "SSH_TERMINAL_UNAVAILABLE", "此安装缺少 WebSocket 组件（wsproto），内置终端不可用；请使用外部终端。")
         since = self._vault.lock_generation
         self._vault.require_unlocked()
-        asset_id, endpoint_id = valid_id(body.get("asset_id"), "资产编号"), clean_text(body.get("endpoint_id"), 80, "入口编号")
-        host, port = body.get("host"), body.get("port", 22)
-        host_port_of(host, port)
+        asset_id, endpoint_id = valid_id(body.get("asset_id"), "资产编号"), valid_id(body.get("endpoint_id"), "入口编号")
+        asked = host_port_of(body.get("host"), body.get("port", 22))
         cols, rows = clean_size(body.get("cols", 120), MAX_COLS), clean_size(body.get("rows", 36), MAX_ROWS)
         username, slot = clean_text(body.get("username"), 128, "登录账号"), body.get("auth_slot") or None
         if slot not in (None, KEY, *SLOTS):
             raise invalid("认证方式只能是 A、B 或 key。")
+        row = find_endpoint(self._vault.data_dir, asset_id, endpoint_id)
+        if row["scheme"] != "ssh":
+            raise invalid("该入口不是 SSH 登录方式。")
+        host, port = row["host"], row["port"] or 22
+        if host_port_of(host, port) != asked:  # the page shows another device than the one that would get the password
+            raise endpoint_changed()
         set_id = ""
         if slot != KEY:
             set_id, slot, username = self._vault.find_login(asset_id, endpoint_id, username, slot)

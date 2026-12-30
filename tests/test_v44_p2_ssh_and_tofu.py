@@ -23,6 +23,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.core.session_host_protocol import DISCOVERY_FILE, issue_ticket
 from app.session_host import ssh_bridge
+from app.utils.ledger_db import _create_tables
 from tests._fake_ssh_server import FakeSshServer
 from tests.test_v44_session_host_and_vault import ASSET, MASTER, ORIGIN, PORT, REPO, HostCase
 
@@ -32,6 +33,20 @@ WS_HEADERS = {"Origin": ORIGIN, "Host": f"127.0.0.1:{PORT}"}
 
 def fingerprint(key: paramiko.PKey) -> str:
     return "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+
+
+def write_endpoint(data: Path, endpoint_id: str, host: str, port: int | None, scheme: str = "ssh", asset_id: str = ASSET) -> None:
+    """Into a ledger of our own, as the daemon keeps it."""
+    connection = sqlite3.connect(data / "ledger.db")
+    try:
+        if connection.execute("SELECT COUNT(*) FROM sqlite_master").fetchone() == (0,):
+            _create_tables(connection)
+        connection.execute("INSERT OR IGNORE INTO asset (asset_id, name, created_at, updated_at) VALUES (?, '交换机', '', '')", (asset_id,))
+        connection.execute("INSERT OR REPLACE INTO login_endpoint (endpoint_id, asset_id, kind, scheme, host, port, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, '', '')",
+                           (endpoint_id, asset_id, "ssh" if scheme == "ssh" else "web", scheme, host, port))
+        connection.commit()
+    finally:
+        connection.close()
 
 
 class SshCase(HostCase):
@@ -48,6 +63,9 @@ class SshCase(HostCase):
         return server
 
     def body(self, **more) -> dict:
+        """The ledger knows this device as "e1" and "e3"."""
+        for endpoint_id in ("e1", "e3"):
+            write_endpoint(self.data, endpoint_id, "127.0.0.1", self.device.port)
         return {"asset_id": ASSET, "endpoint_id": "e1", "host": "127.0.0.1", "port": self.device.port, "username": "admin", "auth_slot": "A",
                 "cols": 100, "rows": 30, **more}
 
@@ -190,7 +208,6 @@ class LoginTests(SshCase):
         self.assertEqual(self.device.attempts, [("root", "pw-root"), ("ops", "pw-ops")])
         connections = self.device.connections
         self.refused(404, "CREDENTIAL_NOT_FOUND", "POST", "/ssh/sessions", self.body(username="nobody"))
-        self.refused(404, "CREDENTIAL_NOT_FOUND", "POST", "/ssh/sessions", self.body(asset_id="c" * 32))
         self.refused(409, "SLOT_EMPTY", "POST", "/ssh/sessions", self.body(auth_slot="B"))
         self.assertEqual(self.device.connections, connections)
 
@@ -209,6 +226,21 @@ class LoginTests(SshCase):
             self.assertEqual(self.open(auth_slot="key")["status"], "auth_failed")
         self.assertEqual({entry[1] for entry in self.device.attempts}, {"key:" + key.get_base64()})
 
+    def test_a_password_goes_only_where_the_ledger_says(self) -> None:
+        other = self.serve()
+        body = self.body()
+        write_endpoint(self.data, "theirs", "127.0.0.1", other.port, asset_id="b" * 32)
+        write_endpoint(self.data, "web", "127.0.0.1", self.device.port, "https")
+        for slot in ("A", "key"):
+            for wrong, status, code in (({"port": other.port}, 409, "ENDPOINT_CHANGED"), ({"host": "192.0.2.9"}, 409, "ENDPOINT_CHANGED"),
+                                        ({"endpoint_id": "none"}, 404, "ENDPOINT_NOT_FOUND"), ({"endpoint_id": "theirs", "port": other.port}, 404, "ENDPOINT_NOT_FOUND"),
+                                        ({"asset_id": "c" * 32}, 404, "ENDPOINT_NOT_FOUND"), ({"endpoint_id": ""}, 400, "INVALID_INPUT"), ({"endpoint_id": None}, 400, "INVALID_INPUT"),
+                                        ({"endpoint_id": "web"}, 400, "INVALID_INPUT")):
+                self.refused(status, code, "POST", "/ssh/sessions", {**body, "auth_slot": slot, **wrong})
+        (self.data / "ledger.db").unlink()
+        self.refused(404, "ENDPOINT_NOT_FOUND", "POST", "/ssh/sessions", body)
+        self.assertEqual((self.device.connections, other.connections), (0, 0))
+
     def test_what_is_refused_before_anything_is_connected(self) -> None:
         for wrong in ({"host": "-oProxyCommand=x"}, {"host": ""}, {"host": "a b"}, {"host": None}, {"port": 0}, {"port": 65536}, {"port": "22"}, {"port": True},
                       {"cols": 0}, {"rows": 100000}, {"cols": "120"}, {"username": "a\nb"}, {"auth_slot": "C"}, {"asset_id": ""}, {"asset_id": None}):
@@ -224,7 +256,9 @@ class LoginTests(SshCase):
         silent = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(silent.close)
         with mock.patch.object(ssh_bridge, "HANDSHAKE_SECONDS", 0.3):
-            self.refused(502, "SSH_CONNECT_FAILED", "POST", "/ssh/sessions", self.body(port=silent.getsockname()[1]))
+            body = self.body(port=silent.getsockname()[1])
+            write_endpoint(self.data, "e1", "127.0.0.1", body["port"])
+            self.refused(502, "SSH_CONNECT_FAILED", "POST", "/ssh/sessions", body)
         self.assertEqual(self.items(), [])
 
     def test_not_more_than_so_many(self) -> None:
@@ -357,10 +391,10 @@ class TerminalTests(SshCase):
             with self.socket(ready) as terminal:
                 self.read(terminal, b"welcome")
                 lock()
+                self.assertTrue(self.device.until_gone())
                 with self.assertRaises(WebSocketDisconnect) as ended:
                     terminal.receive_bytes()
                 self.assertEqual(ended.exception.code, 4423)
-            self.assertTrue(self.device.until_gone())
             self.assertEqual(self.host.ssh.list(), {"items": [], "active_count": 0})
             self.refuse(unused)
 
@@ -490,6 +524,7 @@ class RealProcessTests(unittest.TestCase):
         self.token = ""
         self.token = self.call("POST", "/auth/exchange", {"ticket": issue_ticket(info["secret"], ORIGIN)[0]})["session_token"]
         self.call("POST", "/vault/init", {"master_password": MASTER})
+        write_endpoint(self.data, "e1", "127.0.0.1", self.device.port)
         self.call("PUT", "/vault/sets/s1/slots/A", {"asset_id": ASSET, "username": "admin", "password": "pw-one"})
 
     def call(self, method: str, path: str, body: dict | None = None) -> dict:
