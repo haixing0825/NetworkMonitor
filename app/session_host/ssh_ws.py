@@ -101,7 +101,11 @@ async def serve(scope: Scope, receive: Receive, send: Send, manager: SshManager,
     finally:
         session.on_end = None
         manager.end(session)
+        pool.shutdown(wait=False, cancel_futures=True)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        pool.shutdown(wait=False, cancel_futures=True)
+        # Not ``gather``: if we are cancelled ourselves here, it raises a CancelledError that has lost its message, by
+        # which the one who has cancelled us knows it again.
+        for task in (await asyncio.wait(tasks))[0] if tasks else ():
+            if not task.cancelled():
+                task.exception()  # seen: what fails when a login ends is no news
