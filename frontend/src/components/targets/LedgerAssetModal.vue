@@ -177,7 +177,7 @@ function removeEndpoint(index: number): void {
 
 function isGenericOrAutoAdapter(adapterId: string): boolean {
   const v = adapterId.trim().toLowerCase();
-  return !v || v === "generic_password";
+  return !v || v === "generic_password" || v === "generic_captcha";
 }
 
 function resetDrafts(): void {

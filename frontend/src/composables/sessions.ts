@@ -972,28 +972,61 @@ export function useSessions() {
     syncBrowserLayout({ immediate: true });
   }
 
-  async function closeAllSessions(): Promise<void> {
-    const currentSsh = sshTabs.value.filter((t) => Boolean(t.sshSessionId));
-    const hadWeb = webTabs.value.length > 0;
-    for (const t of successTimers.values()) clearTimeout(t);
-    successTimers.clear();
-    stopAllInitialAutofillPolls();
-    tabs.value = [];
-    activeTabId.value = null;
-    splitEnabled.value = false;
-    splitLeftTabId.value = null;
-    splitRightTabId.value = null;
-    pendingSshCloseTabId.value = null;
-    closeConfirmOpen.value = false;
+  async function closeAllSessions(): Promise<{ ok: boolean; failedCount: number }> {
+    const currentWeb = [...webTabs.value];
+    const currentSsh = [...sshTabs.value];
+    const failedTabIds = new Set<string>();
 
-    if (hadWeb && canEmbeddedWeb.value) {
+    if (currentWeb.length > 0 && canEmbeddedWeb.value) {
       lastReportedVisible.value = true;
       await pushLayoutNow(false);
-      await sessionHostApi.clearAllBrowserSessions().catch(() => undefined);
+      try {
+        await sessionHostApi.clearAllBrowserSessions();
+      } catch {
+        for (const t of currentWeb) failedTabIds.add(t.id);
+      }
     }
+
     await Promise.all(
-      currentSsh.map((t) => sessionHostApi.deleteSshSession(t.sshSessionId!).catch(() => undefined)),
+      currentSsh.map(async (t) => {
+        if (!t.sshSessionId) return;
+        try {
+          await sessionHostApi.deleteSshSession(t.sshSessionId);
+        } catch {
+          failedTabIds.add(t.id);
+        }
+      }),
     );
+
+    for (const [id, timer] of [...successTimers.entries()]) {
+      if (!failedTabIds.has(id)) {
+        clearTimeout(timer);
+        successTimers.delete(id);
+      }
+    }
+    if (failedTabIds.size === 0) {
+      stopAllInitialAutofillPolls();
+    } else {
+      for (const id of [...initialAutofillPollers.keys()]) {
+        if (!failedTabIds.has(id)) stopInitialAutofillPoll(id);
+      }
+    }
+
+    tabs.value = tabs.value.filter((t) => failedTabIds.has(t.id));
+    if (tabs.value.length === 0) {
+      activeTabId.value = null;
+      splitEnabled.value = false;
+      splitLeftTabId.value = null;
+      splitRightTabId.value = null;
+      pendingSshCloseTabId.value = null;
+      closeConfirmOpen.value = false;
+    } else {
+      if (!tabs.value.some((t) => t.id === activeTabId.value)) {
+        activeTabId.value = tabs.value[0]?.id ?? null;
+      }
+      closeConfirmOpen.value = false;
+    }
+    return { ok: failedTabIds.size === 0, failedCount: failedTabIds.size };
   }
 
   function requestWindowClose(): boolean {

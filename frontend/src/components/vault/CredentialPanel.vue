@@ -421,7 +421,9 @@ async function submitExportBackup(): Promise<void> {
     a.href = url;
     a.download = `netmonitor-vault-${new Date().toISOString().slice(0, 10)}.nmvault`;
     a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => {
+      if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+    }, 1000);
     backupPwd.value = "";
     backupPwdConfirm.value = "";
     postInitBackupGuide.value = false;

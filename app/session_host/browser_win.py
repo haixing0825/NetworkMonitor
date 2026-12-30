@@ -356,7 +356,14 @@ class _Browser:
             self._roots_cond.notify_all()
 
     @staticmethod
-    def _try_remove_root(path):
+    def _rmtree(path, on_error):
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=on_error)
+        else:
+            shutil.rmtree(path, onerror=lambda fn, target, exc_info: on_error(fn, target, exc_info[1]))
+
+    @classmethod
+    def _try_remove_root(cls, path):
         try:
             if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 return True
@@ -368,7 +375,7 @@ class _Browser:
                 if not isinstance(exc, FileNotFoundError):
                     failed = True
 
-            shutil.rmtree(path, onexc=on_error)
+            cls._rmtree(path, on_error)
             return not failed and not path.exists()
         except FileNotFoundError:
             return not path.exists()
@@ -397,6 +404,7 @@ class _Browser:
                             earliest = next_at
                     if ready is None:
                         if earliest is None:
+                            self._cleaners.discard(me)
                             return
                         self._roots_cond.wait(max(.01, earliest - now))
                         continue
@@ -1229,10 +1237,13 @@ class _Browser:
         # touch the exact per-tab directory under this instance's temporary root.
         if (profile_dir and root and root == self.root and profile_dir.name == "WV2Profile_" + tab.name
                 and profile_dir.resolve().is_relative_to(root.resolve())):
-            yield from self._remove_directory(profile_dir, time.monotonic() + 5)
+            try:
+                yield from self._remove_directory(profile_dir, time.monotonic() + 1.5)
+            except OSError:
+                self._enqueue_stale(profile_dir)
 
-    @staticmethod
-    def _remove_directory(path, deadline):
+    @classmethod
+    def _remove_directory(cls, path, deadline):
         next_try = 0.0
         while path.exists():
             now = time.monotonic()
@@ -1247,7 +1258,7 @@ class _Browser:
                     last_error = exc
 
             try:
-                shutil.rmtree(path, onexc=on_error)
+                cls._rmtree(path, on_error)
             except FileNotFoundError:
                 if not path.exists():
                     return
@@ -1269,7 +1280,7 @@ class _Browser:
         hwnd = ctypes.c_void_p(self.hwnd.ToInt64())
         pid = ctypes.c_uint32()
         if user.IsWindow(hwnd) and user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) and pid.value == os.getpid():
-            user.ShowWindow(hwnd, 0)  # SW_HIDE
+            user.ShowWindowAsync(hwnd, 0)  # SW_HIDE (non-blocking across threads)
             user.EnableWindow(hwnd, False)
 
     def clear_all(self):
