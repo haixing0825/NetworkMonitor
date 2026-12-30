@@ -210,7 +210,7 @@ class WebViewTests(unittest.TestCase):
         self.assertEqual(self.open("b"), b)
         path = Path(self.b._call(lambda: self.b.tabs[a].profile.ProfilePath))
         self.b.close_tab(a)
-        self.assertFalse(path.exists())
+        self.until(lambda: not path.exists())
         self.assertEqual(self.js(b, read), ["id=b", "b"])
         with self.assertRaisesRegex(HostApiError, "TAB_NOT_FOUND"):
             self.b.activate(a)

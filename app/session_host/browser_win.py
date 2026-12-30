@@ -1238,9 +1238,10 @@ class _Browser:
         if (profile_dir and root and root == self.root and profile_dir.name == "WV2Profile_" + tab.name
                 and profile_dir.resolve().is_relative_to(root.resolve())):
             try:
-                yield from self._remove_directory(profile_dir, time.monotonic() + 1.5)
+                yield from self._remove_directory(profile_dir, time.monotonic() + 3.0)
             except OSError:
                 self._enqueue_stale(profile_dir)
+                self._retry_stale()
 
     @classmethod
     def _remove_directory(cls, path, deadline):
