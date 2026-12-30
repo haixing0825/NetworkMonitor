@@ -63,6 +63,40 @@ def build_ledger_router(runtime: Any, app: FastAPI) -> APIRouter:
     def delete_asset(asset_id: str, delete_monitor: bool = False, delete_credentials: bool = False) -> dict[str, Any]:
         return ledger_of(runtime).delete_asset(asset_id, delete_monitor=delete_monitor, delete_credentials=delete_credentials)
 
+    @router.post("/ledger/conflicts/ack")
+    def acknowledge_conflicts(body: OptionalJsonBody = None) -> dict[str, Any]:
+        return {"ok": True, "acknowledged": ledger_of(runtime).acknowledge_conflicts(body or {})}
+
+    @router.get("/ledger/round-groups")
+    def list_round_groups() -> dict[str, Any]:
+        return {"items": ledger_of(runtime).list_round_groups()}
+
+    @router.post("/ledger/round-groups", status_code=201)
+    def create_round_group(body: JsonBody) -> dict[str, Any]:
+        return {"group": ledger_of(runtime).create_round_group(body)}
+
+    @router.patch("/ledger/round-groups/{group_id}")
+    def update_round_group(group_id: str, body: JsonBody) -> dict[str, Any]:
+        return {"group": ledger_of(runtime).update_round_group(group_id, body)}
+
+    @router.delete("/ledger/round-groups/{group_id}")
+    def delete_round_group(group_id: str) -> dict[str, Any]:
+        ledger_of(runtime).delete_round_group(group_id)
+        return {"deleted": True}
+
+    @router.get("/ledger/adapters")
+    def list_adapters() -> dict[str, Any]:
+        return {"items": ledger_of(runtime).list_adapters()}
+
+    @router.put("/ledger/adapters/{adapter_id}")
+    def put_adapter(adapter_id: str, body: JsonBody) -> dict[str, Any]:
+        return {"adapter": ledger_of(runtime).put_adapter(adapter_id, body)}
+
+    @router.delete("/ledger/adapters/{adapter_id}")
+    def delete_adapter(adapter_id: str) -> dict[str, Any]:
+        ledger_of(runtime).delete_adapter(adapter_id)
+        return {"deleted": True}
+
     @router.get("/ledger/export")
     def export(format: Literal["csv", "xlsx"] = "csv") -> Response:
         ledger = ledger_of(runtime)

@@ -14,4 +14,6 @@ pyinstaller>=6.0.0,<7.0.0
 fastapi>=0.115.0,<1.0.0
 uvicorn>=0.30.0,<1.0.0
 python-multipart>=0.0.9,<1.0.0
+# WebSockets of the built-in SSH terminal (V4.4), through uvicorn; brings h11.
+wsproto>=1.3.2,<2
 pywebview>=5.1,<6.0

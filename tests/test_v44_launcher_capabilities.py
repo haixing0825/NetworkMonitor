@@ -11,7 +11,6 @@ from tests.test_v44_ledger_and_rollback import SW, WEB, WIN, LedgerApi
 
 FEATURES = {"embedded_tabs", "isolated_session", "web_autofill", "cert_pinning", "external_open", "protected_copy", "ssh_external", "ssh_embedded",
             "rdp", "vault", "excel_import"}
-PHASE_2 = {"embedded_tabs", "isolated_session", "web_autofill", "cert_pinning", "ssh_embedded"}
 
 
 class Desktop:
@@ -108,10 +107,10 @@ class CapabilitiesTests(LedgerApi):
 
     def test_the_schema(self) -> None:
         body = self.get()
-        self.assertEqual(set(body), {"contract_version", "app_version", "platform", "features", "limits"})
+        self.assertEqual(set(body), {"contract_version", "app_version", "platform", "features", "degraded_reasons", "limits"})
         self.assertEqual(body["contract_version"], 1)
         self.assertEqual(set(body["platform"]), {"os", "distro", "arch", "session", "shell"})
-        self.assertEqual(set(body["limits"]), {"session_tabs_max", "clipboard_clear_seconds", "vault_idle_lock_seconds", "import_max_bytes", "import_max_rows"})
+        self.assertEqual(set(body["limits"]), {"session_tabs_soft", "session_tabs_max", "min_free_memory_mb", "round_group_batch_limit", "clipboard_clear_seconds", "vault_idle_lock_seconds", "import_max_bytes", "import_max_rows"})
         self.assertTrue(all(type(value) is int and value > 0 for value in body["limits"].values()))
         self.assertEqual(set(body["features"]), FEATURES)
         for name, feature in body["features"].items():
@@ -119,13 +118,6 @@ class CapabilitiesTests(LedgerApi):
             self.assertIs(type(feature["supported"]), bool)
             self.assertIn(feature["reason"], capabilities.REASONS)
             self.assertTrue(feature["message"])
-
-    def test_the_next_phase_is_not_promised(self) -> None:
-        for platform in ("linux", "win32"):
-            with mock.patch.object(capabilities.sys, "platform", platform), mock.patch.object(capabilities.shutil, "which", return_value=None):
-                features = capabilities.report()["features"]
-            self.assertEqual({name for name, feature in features.items() if feature["reason"] == "phase_not_released"}, PHASE_2)
-            self.assertFalse(any(features[name]["supported"] for name in PHASE_2))
 
     def test_what_nobody_has_tried_says_so(self) -> None:
         with mock.patch.object(capabilities.sys, "platform", "linux"), mock.patch.object(capabilities.shutil, "which", return_value="/usr/bin/x"), \
@@ -154,12 +146,12 @@ class LauncherApiTests(LedgerApi):
 
     def test_each_kind(self) -> None:
         desktop = Desktop(self, "linux", "mate-terminal", "xfreerdp", "xdg-open")
-        web = self.open({"asset_id": WEB, "endpoint_id": self.endpoint(WEB, "web")})
-        ssh = self.open({"endpoint_id": self.endpoint(SW, "ssh")})
-        rdp = self.open({"endpoint_id": self.endpoint(WIN, "rdp")})
+        web = self.open({"asset_id": WEB, "endpoint_id": self.endpoint(WEB, "web"), "mode": "external"})
+        ssh = self.open({"endpoint_id": self.endpoint(SW, "ssh"), "mode": "external"})
+        rdp = self.open({"endpoint_id": self.endpoint(WIN, "rdp"), "mode": "external"})
         self.assertEqual([body["mode"] for body in (web, ssh, rdp)], ["external_browser", "external_ssh", "external_rdp"])
-        self.assertEqual([set(body) for body in (web, ssh, rdp)], [{"mode", "session_id", "degraded_reason", "message"}] * 3)
-        self.assertEqual([body["degraded_reason"] for body in (web, ssh, rdp)], ["phase_not_released", "phase_not_released", None])
+        self.assertEqual([set(body) for body in (web, ssh, rdp)], [{"mode", "session_id", "degraded_reason", "message", "endpoint", "asset_id", "asset_name"}] * 3)
+        self.assertEqual([body["degraded_reason"] for body in (web, ssh, rdp)], [None, None, None])
         self.assertEqual(desktop.started, [["xdg-open", "https://[2001:db8::9]:8443/x"], ["mate-terminal", "--", "ssh", "192.0.2.1"],
                                            ["mate-terminal", "--", "xfreerdp", "/v:192.0.2.3"]])
         self.assertIn("保险箱", web["message"])  # the monitoring address still holds a login
@@ -169,7 +161,7 @@ class LauncherApiTests(LedgerApi):
     def test_the_account_goes_to_ssh_only_as_a_name(self) -> None:
         desktop = Desktop(self, "linux", "xterm")
         asset = self.call("POST", "/assets", {"name": "x", "endpoints": [{"kind": "ssh", "host": "192.0.2.9", "port": 2200, "username_hint": "ops"}]})["asset"]
-        self.open({"endpoint_id": asset["endpoints"][0]["endpoint_id"]})
+        self.open({"endpoint_id": asset["endpoints"][0]["endpoint_id"], "mode": "external"})
         self.assertEqual(desktop.started, [["xterm", "-e", "ssh -p 2200 -l ops 192.0.2.9"]])
 
     def test_a_domain_account_is_left_out(self) -> None:
@@ -185,7 +177,7 @@ class LauncherApiTests(LedgerApi):
         self.open({}, 400)
         self.open({"url": "http://192.0.2.1/"}, 400)
         Desktop(self, "linux")
-        self.assertEqual(self.open({"endpoint_id": self.endpoint(SW, "ssh")}, 409)["code"], "CLIENT_NOT_AVAILABLE")
+        self.assertEqual(self.open({"endpoint_id": self.endpoint(SW, "ssh"), "mode": "external"}, 409)["code"], "CLIENT_NOT_AVAILABLE")
 
     def test_the_old_route_keeps_ports_and_ipv6(self) -> None:
         desktop = Desktop(self, "linux", "mate-terminal", "xfreerdp", "xdg-open")

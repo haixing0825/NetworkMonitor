@@ -9,6 +9,7 @@ one definition until the stdlib server is removed.
 from __future__ import annotations
 
 import hmac
+import re
 import secrets
 import threading
 import time
@@ -30,6 +31,14 @@ SESSION_TTL_SECONDS = 12 * 3600
 LOGIN_MAX_FAILURES = 5
 LOGIN_FAILURE_WINDOW_SECONDS = 300
 LOGIN_LOCKOUT_SECONDS = 300
+_SESSION_HOST = re.compile(r"http://(127\.0\.0\.1:([1-9][0-9]{0,4}))")
+
+
+def _session_host_sources(url: str | None) -> str:
+    """The session host by HTTP, and by WebSocket for its terminal: this one port of this computer, or nothing."""
+    found = _SESSION_HOST.fullmatch(url or "")
+    return f" http://{found[1]} ws://{found[1]}" if found and int(found[2]) <= 65535 else ""
+
 
 def spa_content_security_policy(script_nonce: str, session_host_url: str | None = None) -> str:
     """CSP for the built single-page app.
@@ -45,7 +54,7 @@ def spa_content_security_policy(script_nonce: str, session_host_url: str | None 
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "font-src 'self' data:; "
-        f"connect-src 'self'{f' {session_host_url}' if session_host_url else ''}; "
+        f"connect-src 'self'{_session_host_sources(session_host_url)}; "
         "form-action 'self'; "
         "frame-ancestors 'self'; "
         "base-uri 'none'"

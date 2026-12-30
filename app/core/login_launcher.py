@@ -2,6 +2,7 @@
 the vault by the host; here there is none, neither in a command nor in a file."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from app.core import client_launcher
@@ -10,8 +11,9 @@ from app.utils.address import format_host_port, has_login, parse_address, strip_
 from app.utils.netutil import is_safe_username
 
 MODES = {"web": "external_browser", "ssh": "external_ssh", "rdp": "external_rdp"}
-# Embedded pages and terminals come with the next phase; RDP is always outside.
-DEGRADED = {"web": "phase_not_released", "ssh": "phase_not_released", "rdp": None}
+OPEN_MODES = ("auto", "embedded", "external")
+# In the window of the program, if this computer can: the feature it takes, and what the page is told. RDP is always outside.
+EMBEDDED = {"web": ("embedded_tabs", "embedded_tab"), "ssh": ("ssh_embedded", "embedded_ssh")}
 # In "host:port" of a monitoring target the port may be that of another service than the one to log in to.
 _OTHER_SERVICES = {21, 22, 23, 25, 53, 110, 135, 139, 143, 161, 389, 445, 636, 1433, 1521, 3306, 3389, 5432, 5900, 6379, *WEB_PORTS}
 MOVE_LOGIN = "监控地址中仍带有账号密码，打开时已去除；建议移入密码保险箱后，把监控地址改为不带账号的形式。"
@@ -22,7 +24,28 @@ class LaunchError(Exception):
     """The text can be shown."""
 
 
+def open_login(endpoint: dict[str, Any], asset: dict[str, Any], features: dict[str, Any], adapter: Callable[[], dict[str, Any]], mode: str = "auto") -> dict[str, Any]:
+    """Where a login opens. Inside, nothing is started here: the page asks the session host itself, which goes by the ledger
+    and not by this answer. ``asset``: as the ledger shows it; ``adapter``: the template for a page."""
+    shown = {"endpoint": next((item for item in asset["endpoints"] if item["endpoint_id"] == endpoint["endpoint_id"]), endpoint),
+             "asset_id": asset["asset_id"], "asset_name": asset["name"]}
+    why = None
+    if mode != "external" and (inside := EMBEDDED.get(endpoint["kind"])):
+        feature, name = features[inside[0]], inside[1]
+        if feature["supported"]:
+            return {"mode": name, "session_id": None, "degraded_reason": None, "message": "", **shown,
+                    **({"adapter": adapter()} if endpoint["kind"] == "web" else {})}
+        why = feature["message"]
+        if mode == "embedded":
+            return {"mode": "unavailable", "session_id": None, "degraded_reason": why, "message": why + "可改用外部方式打开。", **shown}
+    opened = open_endpoint(endpoint, login_in_address=bool(asset["monitor"] and asset["monitor"]["credential_url"]))
+    if why:
+        opened.update(degraded_reason=why, message=why + opened["message"])
+    return {**opened, **shown}
+
+
 def open_endpoint(endpoint: dict[str, Any], *, login_in_address: bool = False) -> dict[str, Any]:
+    """In a program of this computer."""
     kind, notes = endpoint["kind"], []
     if kind == "web":
         ok, message = client_launcher.open_url(endpoint_url(endpoint))
@@ -36,7 +59,7 @@ def open_endpoint(endpoint: dict[str, Any], *, login_in_address: bool = False) -
         raise LaunchError(message)
     if login_in_address:
         notes.append(MOVE_LOGIN)
-    return {"mode": MODES[kind], "session_id": None, "degraded_reason": DEGRADED[kind], "message": "；".join([message, *notes])}
+    return {"mode": MODES[kind], "session_id": None, "degraded_reason": None, "message": "；".join([message, *notes])}
 
 
 def open_address(kind: str, address: str, programs: Any = client_launcher) -> tuple[bool, str]:

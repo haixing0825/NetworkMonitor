@@ -54,6 +54,24 @@ require_shared_libpython() {
     fi
 }
 
+# 内嵌 SSH 终端（V4.4）所需模块：缺少任何一个，打包仍会“成功”，但终端无法连接。
+# 必须与 build.spec 的 terminal_hidden 一致。
+TERMINAL_MODULES=(wsproto wsproto.events wsproto.connection h11 uvicorn.protocols.websockets.wsproto_impl)
+
+check_terminal_modules() {
+    local module
+    for module in "${TERMINAL_MODULES[@]}"; do
+        if ! python -c 'import importlib, sys; importlib.import_module(sys.argv[1])' "${module}"; then
+            echo "错误：构建环境缺少 ${module}，内嵌 SSH 终端无法使用；请检查 requirements.txt 的安装结果。" >&2
+            exit 1
+        fi
+        if ! grep -qF "\"${module}\"" build.spec; then
+            echo "错误：build.spec 的 hiddenimports 未包含 ${module}。" >&2
+            exit 1
+        fi
+    done
+}
+
 build() {
     select_python
     require_shared_libpython
@@ -78,6 +96,7 @@ build() {
     source .venv-kylin/bin/activate
     python -m pip install --upgrade pip
     python -m pip install -r requirements.txt
+    check_terminal_modules
 
     if [ "${SKIP_TESTS:-0}" != "1" ]; then
         echo "[3/5] 运行单元测试..."

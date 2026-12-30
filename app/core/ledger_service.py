@@ -20,6 +20,7 @@ import base64
 import binascii
 import json
 import logging
+import re
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -57,6 +58,28 @@ AT_HOST = ("ledger_written", "discarding")  # what is left to do at the host
 CONFLICT_ACTIONS = ("use_ledger", "use_monitor")
 TARGET_FIELDS = frozenset(normalize_target({}))
 KEEP_LOG_DAYS = 30
+MAX_GROUP_ASSETS = 1000
+
+
+def _adapters() -> Any:
+    """The rules for templates of login pages are the session host's, and are not said twice. They are plain checks: nothing of
+    the vault comes with them. A build without the host has no templates."""
+    try:
+        from app.session_host import autofill_policy
+    except ImportError:
+        raise LedgerError(503, "HOST_NOT_AVAILABLE", "此安装不包含登录会话组件，登录模板不可用。") from None
+    return autofill_policy
+
+
+def _only(body: Row, *names: str) -> None:
+    if set(body) - set(names):
+        raise LedgerError(400, "INVALID_INPUT", "请求中有不支持的字段。")
+
+
+def _asset_ids(value: Any) -> list[str]:
+    if not isinstance(value, list) or len(value) > MAX_GROUP_ASSETS or not all(isinstance(item, str) and 0 < len(item) <= 80 for item in value):
+        raise LedgerError(400, "INVALID_INPUT", f"资产列表格式不正确，或超过 {MAX_GROUP_ASSETS} 个。")
+    return list(dict.fromkeys(value))
 
 
 class LedgerError(Exception):
@@ -186,7 +209,9 @@ class LedgerService:
                     if digest(checks[0]) == digest(dict(asset)):
                         values["sync_digest"] = digest(dict(asset))
                     elif earlier is None or digest(earlier[0]) == asset["sync_digest"]:
-                        values.update(four_fields(checks[0]), sync_digest=digest(checks[0]))
+                        # Only what changed: the rest is the same, or was left different by ``acknowledge_conflicts``.
+                        was = four_fields(earlier[0]) if earlier else {}
+                        values.update({name: value for name, value in four_fields(checks[0]).items() if was.get(name) != value}, sync_digest=digest(checks[0]))
                     if earlier:
                         was, now = derived(earlier[0]), derived(checks[0])
                         values.update({name: now[name] for name in was if was[name] != now[name] and asset[name] == was[name]})
@@ -596,7 +621,7 @@ class LedgerService:
             four = {**(there if action == "use_monitor" else {name: asset[name] for name in LEDGER_FIELDS}), **four}
         elif not four:
             return None, {}
-        wanted = {**{name: asset[name] for name in LEDGER_FIELDS}, **four}
+        wanted = {**there, **four}  # what was left different by ``acknowledge_conflicts`` stays so
         changes.update(four)
         item["digest"] = digest(wanted)
         if all(four_fields(check) == wanted for check in checks):
@@ -626,3 +651,133 @@ class LedgerService:
             self.set_state(op_id, "done", {})
         return {"asset_id": asset_id, "archived": True, "monitors_deleted": len(gone),
                 "credentials": "HOST_ACTION_REQUIRED" if delete_credentials else "KEPT"}
+
+    def acknowledge_conflicts(self, body: Row) -> int:
+        """The user has seen that the two sides differ, and leaves it so: neither is changed. The next difference is told again.
+        Without ``asset_ids``: all that the list of assets shows."""
+        self.ready()
+        _only(body, "asset_ids")
+        chosen, count = _asset_ids(body["asset_ids"]) if "asset_ids" in body else None, 0
+        with self.targets_edit_lock:
+            checks = {str(target.get("check_id") or ""): target for target in self.targets()}
+            with self.db.write() as connection:
+                for asset in connection.execute("SELECT * FROM asset WHERE monitor_check_id != ''").fetchall():
+                    primary = checks.get(asset["monitor_check_id"])
+                    if primary is None or digest(primary) == asset["sync_digest"] or (asset["archived"] if chosen is None else asset["asset_id"] not in chosen):
+                        continue
+                    self._update(connection, asset, {"sync_digest": digest(primary)})
+                    count += 1
+        return count
+
+    # ------------------------------------------------------------------ groups of assets for the daily round
+    @staticmethod
+    def _round_group(row: Any) -> Row:
+        return {"group_id": row["group_id"], "name": row["name"], "asset_ids": json.loads(row["asset_ids_json"]), "created_at": row["created_at"], "updated_at": row["updated_at"]}
+
+    def _round_group_input(self, body: Row) -> Row:
+        _only(body, "name", "asset_ids")
+        values: Row = {}
+        if "name" in body:
+            if not isinstance(body["name"], str) or len(body["name"].strip()) > 100:
+                raise LedgerError(400, "INVALID_INPUT", "巡检组名称格式不正确，或超过 100 个字符。")
+            values["name"] = self._input(clean_asset, {"name": body["name"]})["name"]
+        if "asset_ids" in body:
+            values["asset_ids_json"] = json.dumps(_asset_ids(body["asset_ids"]))
+        return values
+
+    def list_round_groups(self) -> list[Row]:
+        self.ready()
+        with self.db.read() as connection:
+            return [self._round_group(row) for row in connection.execute("SELECT * FROM round_group ORDER BY created_at, rowid")]
+
+    def create_round_group(self, body: Row) -> Row:
+        self.ready()
+        values, now = self._round_group_input(body), now_text()
+        if len(values) != 2:
+            raise LedgerError(400, "INVALID_INPUT", "请填写巡检组名称并选择资产。")
+        row = {"group_id": new_id(), **values, "created_at": now, "updated_at": now}
+        with self.db.write() as connection:
+            connection.execute("INSERT INTO round_group (group_id, name, asset_ids_json, created_at, updated_at) VALUES (:group_id, :name, :asset_ids_json, :created_at, :updated_at)", row)
+        return self._round_group(row)
+
+    def update_round_group(self, group_id: str, body: Row) -> Row:
+        self.ready()
+        values = self._round_group_input(body)
+        if not values:
+            raise LedgerError(400, "INVALID_INPUT", "没有要修改的内容。")
+        with self.db.write() as connection:
+            row = connection.execute("SELECT * FROM round_group WHERE group_id = ?", (group_id,)).fetchone()
+            if row is None:
+                raise LedgerError(404, "ROUND_GROUP_NOT_FOUND", "巡检组不存在或已被删除，请刷新后重试。")
+            changed = {**dict(row), **values, "updated_at": now_text()}
+            connection.execute("UPDATE round_group SET name = :name, asset_ids_json = :asset_ids_json, updated_at = :updated_at WHERE group_id = :group_id", changed)
+        return self._round_group(changed)
+
+    def delete_round_group(self, group_id: str) -> None:
+        self.ready()
+        with self.db.write() as connection:
+            if not connection.execute("DELETE FROM round_group WHERE group_id = ?", (group_id,)).rowcount:
+                raise LedgerError(404, "ROUND_GROUP_NOT_FOUND", "巡检组不存在或已被删除，请刷新后重试。")
+
+    # ------------------------------------------------------------------ templates for login pages
+    @staticmethod
+    def _adapter_view(row: Any) -> Row:
+        """What something else has spoilt is shown empty, so that it can be put right or deleted; the host refuses it."""
+        try:
+            config = _adapters().validate_adapter_config(json.loads(row["config_json"]))
+        except (ValueError, RecursionError):
+            config = {}
+        return {"adapter_id": row["adapter_id"], "vendor": row["vendor"], "model_pattern": row["model_pattern"], "builtin": False, "config": config, "updated_at": row["updated_at"]}
+
+    def list_adapters(self) -> list[Row]:
+        """The built-in ones, or what the user has put in their place, and then the user's own."""
+        self.ready()
+        with self.db.read() as connection:
+            own = {row["adapter_id"]: self._adapter_view(row) for row in connection.execute("SELECT * FROM login_adapter ORDER BY vendor, adapter_id")}
+        built_in = {adapter_id: {"adapter_id": adapter_id, "vendor": config["name"], "model_pattern": "", "builtin": True, "config": config, "updated_at": ""}
+                    for adapter_id, config in _adapters().BUILTIN_ADAPTERS.items()}
+        return list({**built_in, **own}.values())
+
+    def adapter_of(self, endpoint: Row) -> Row:
+        """The template for a login endpoint, found as the session host finds it (``BrowserServices``)."""
+        found = {item["adapter_id"]: item["config"] for item in self.list_adapters()}
+        return found.get(endpoint["adapter_id"] or "", found["generic_password"])
+
+    def put_adapter(self, adapter_id: str, body: Row) -> Row:
+        self.ready()
+        rules, wrong = _adapters(), "INVALID_ADAPTER"
+        # At most 64 characters: that is what a login endpoint can name.
+        if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", adapter_id):
+            raise LedgerError(400, wrong, "模板编号只能包含字母、数字、点、横线和下划线，且不超过 64 个字符。")
+        if set(body) != {"vendor", "model_pattern", "config"}:
+            raise LedgerError(400, wrong, "请填写厂商、型号匹配规则和模板内容；不支持其他字段。")
+        vendor, pattern, config = body["vendor"], body["model_pattern"], body["config"]
+        if not isinstance(vendor, str) or not 0 < len(vendor := vendor.strip()) <= 100 or re.search(r"[<>\x00-\x1f\x7f]", vendor):
+            raise LedgerError(400, wrong, "厂商名称为空、过长或含有不能使用的字符。")
+        try:
+            if not isinstance(pattern, str) or len(pattern) > 200 or re.search(r"[\x00-\x1f\x7f]", pattern):
+                raise ValueError
+            re.compile(pattern)
+        except (ValueError, OverflowError, RecursionError, re.error):
+            raise LedgerError(400, wrong, "型号匹配规则过长，或不是有效的正则表达式。") from None
+        try:
+            clean = rules.validate_adapter_config({"id": adapter_id, **config} if isinstance(config, dict) else config)
+        except rules.AdapterError as error:
+            raise LedgerError(400, wrong, str(error)) from None
+        if clean["id"] != adapter_id:
+            raise LedgerError(400, wrong, "模板内容中的编号与请求的编号不一致。")
+        row = {"adapter_id": adapter_id, "vendor": vendor, "model_pattern": pattern, "config_json": json.dumps(clean, ensure_ascii=False), "updated_at": now_text()}
+        with self.db.write() as connection:
+            connection.execute("INSERT OR REPLACE INTO login_adapter (adapter_id, vendor, model_pattern, config_json, updated_at) "
+                               "VALUES (:adapter_id, :vendor, :model_pattern, :config_json, :updated_at)", row)
+        return self._adapter_view(row)
+
+    def delete_adapter(self, adapter_id: str) -> None:
+        """One that has taken the place of a built-in one: that one is back."""
+        self.ready()
+        with self.db.write() as connection:
+            if connection.execute("DELETE FROM login_adapter WHERE adapter_id = ?", (adapter_id,)).rowcount:
+                return
+        if adapter_id in _adapters().BUILTIN_ADAPTERS:
+            raise LedgerError(409, "ADAPTER_BUILTIN", "内置登录模板不能删除。")
+        raise LedgerError(404, "ADAPTER_NOT_FOUND", "登录模板不存在或已被删除，请刷新后重试。")

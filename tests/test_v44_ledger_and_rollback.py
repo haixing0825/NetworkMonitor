@@ -887,7 +887,7 @@ class TicketTests(LedgerApi):
     def test_the_page_may_reach_this_host_and_no_other(self) -> None:
         self.assertIn("connect-src 'self';", self.client.get("/").headers["Content-Security-Policy"])
         host = self.host()
-        self.assertIn(f"connect-src 'self' http://127.0.0.1:{host.port};", self.client.get("/").headers["Content-Security-Policy"])
+        self.assertIn(f"connect-src 'self' http://127.0.0.1:{host.port} ws://127.0.0.1:{host.port};", self.client.get("/").headers["Content-Security-Policy"])
         self.assertFalse(self.ticket()["reload_required"])
 
 

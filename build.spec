@@ -6,6 +6,7 @@ Run from the NetworkMonitor folder with:
 
 Produces the installed edition as a onedir bundle: dist/NetworkMonitor/.
 """
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -52,12 +53,35 @@ v44_hidden = [
     ),
 ]
 
+# V4.4: the built-in terminal. uvicorn finds its WebSocket protocol by import string, and that one finds wsproto.
+# scripts/build_kylin.sh checks the same names.
+terminal_hidden = [
+    "wsproto",
+    "wsproto.events",
+    "wsproto.connection",
+    "h11",
+    "uvicorn.protocols.websockets.wsproto_impl",
+]
+
+# V4.4: the built-in browser, on Windows only. pywebview brings the WebView2 files, and looks for them below webview/lib.
+browser_hidden = []
+webview2_datas = []
+if sys.platform == "win32":
+    browser_hidden = ["app.session_host.browser_win", "clr", "clr_loader", "pythonnet"]
+    webview_spec = importlib.util.find_spec("webview")
+    for package in (webview_spec.submodule_search_locations or []) if webview_spec else []:
+        webview2_datas += [
+            (str(path), str(Path("webview") / path.relative_to(package).parent))
+            for name in ("WebView2Loader.dll", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll")
+            for path in sorted((Path(package) / "lib").rglob(name))
+        ]
+
 a = Analysis(
     [str(root / "app" / "main.py")],
     pathex=[str(root)],
     binaries=[],
-    datas=[*snmp_datas, *asset_datas, *web_datas],
-    hiddenimports=[*tray_hidden, *web_hidden, *v44_hidden, "PIL.Image", "PIL.ImageDraw", "paramiko", "cryptography.fernet"],
+    datas=[*snmp_datas, *asset_datas, *web_datas, *webview2_datas],
+    hiddenimports=[*tray_hidden, *web_hidden, *v44_hidden, *terminal_hidden, *browser_hidden, "PIL.Image", "PIL.ImageDraw", "paramiko", "cryptography.fernet"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
