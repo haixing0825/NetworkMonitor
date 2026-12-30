@@ -15,6 +15,10 @@ import SessionDeviceTree from "../components/session/SessionDeviceTree.vue";
 import SshTerminalTab from "../components/session/SshTerminalTab.vue";
 import WebSessionWorkspace from "../components/session/WebSessionWorkspace.vue";
 import NmDialog from "../components/ui/NmDialog.vue";
+import NmSheet from "../components/ui/NmSheet.vue";
+import NmToast from "../components/ui/NmToast.vue";
+import SharedRowActionMenu from "../components/targets/SharedRowActionMenu.vue";
+import TargetDetailSheet from "../components/targets/TargetDetailSheet.vue";
 import { installGuards, routes } from "../router";
 import { useMonitorStore } from "../stores/monitor";
 import type { TargetRow } from "../types/monitor";
@@ -832,6 +836,7 @@ describe("V4.4 Phase 2 — Daily Round Groups (<=6 staggered launch & >6 subset 
     setCapabilitiesForTest(capsData);
     const ackCalls: unknown[] = [];
     const clearAllCalls: number[] = [];
+    let conflictCleared = false;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
@@ -839,11 +844,23 @@ describe("V4.4 Phase 2 — Daily Round Groups (<=6 staggered launch & >6 subset 
       if (url.includes("/api/local/ledger/assets")) {
         return jsonRes({
           total: 1,
-          items: [{ asset_id: "ast-c1", revision: 1, name: "冲突防火墙", mgmt_ip: "10.0.0.9", sync_conflict: { field: "mgmt_ip" }, endpoints: [] }],
+          items: [
+            {
+              asset_id: "ast-c1",
+              revision: 1,
+              name: "冲突防火墙",
+              mgmt_ip: "10.0.0.9",
+              conflict: conflictCleared
+                ? null
+                : { fields: [{ field: "mgmt_ip", ledger: "10.0.0.9", monitor: "10.0.0.8" }] },
+              endpoints: [],
+            },
+          ],
         });
       }
       if (url.includes("/api/local/ledger/conflicts/ack") && init?.method === "POST") {
         ackCalls.push(JSON.parse(String(init.body ?? "{}")));
+        conflictCleared = true;
         return jsonRes({ ok: true, acknowledged: 1 });
       }
       if (url.includes("/api/local/session-host/ticket")) {
@@ -863,13 +880,15 @@ describe("V4.4 Phase 2 — Daily Round Groups (<=6 staggered launch & >6 subset 
       return jsonRes({ ok: true });
     });
 
-    // Conflict ack in TargetsView
+    // Conflict ack in TargetsView (DEF-P2-02: real backend `conflict.fields` schema)
     const tvWrapper = mount(TargetsView);
     await flushPromises();
     expect(tvWrapper.find("[data-test=ledger-conflict-banner]").exists()).toBe(true);
     await tvWrapper.find("[data-test=ack-conflicts-btn]").trigger("click");
     await flushPromises();
     expect(ackCalls).toHaveLength(1);
+    expect(ackCalls[0]).toEqual({ asset_ids: ["ast-c1"] });
+    expect(tvWrapper.find("[data-test=ledger-conflict-banner]").exists()).toBe(false);
     tvWrapper.unmount();
 
     // Window close 3-option confirmation dialog in App.vue
@@ -1392,5 +1411,183 @@ describe("V4.4 Phase 2 Wave 3B — Frozen Contract Alignment (D1~D12 + M2/M6)", 
     expect(toastState.visible).toBe(true);
     expect(toastState.message).toContain("麒麟桌面不支持 WebView2");
     expect(toastState.message).toContain("外部");
+  });
+});
+
+describe("V4.4 Phase 2 Wave 4R-Fix — Regression Coverage (DEF-P2-01 ~ DEF-P2-07)", () => {
+  it("DEF-P2-01: closes TargetDetailSheet and clears overlayDepth when launching embedded SSH/Web session", async () => {
+    installMockWebSocket();
+    setCapabilitiesForTest(phase2Caps());
+    const overlayBus = useOverlayBus();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/detail")) {
+        return jsonRes({
+          summary: { total: 10, up: 10, down: 0, avg_latency: 5, up_share: 1, slow_share: 0, down_share: 0, unknown_share: 0 },
+          history: [],
+          transitions: [],
+          critical_ports: [],
+          warranty_days_left: null,
+          snmp: null,
+          target: makeTarget({ key: "核心交换机|10.0.0.2|ping", name: "核心交换机", address: "10.0.0.2", check_type: "ping", asset_id: "ast-sw" }),
+        });
+      }
+      if (url.includes("/api/local/ledger/assets/ast-sw")) {
+        return jsonRes({
+          asset_id: "ast-sw",
+          revision: 1,
+          name: "核心交换机",
+          mgmt_ip: "10.0.0.2",
+          endpoints: [{ endpoint_id: "ep-sw-ssh", kind: "ssh", scheme: "ssh", host: "10.0.0.2", port: 22, is_primary: true }],
+        });
+      }
+      if (url.includes("/api/local/launcher/open")) {
+        return jsonRes({
+          mode: "embedded_ssh",
+          asset_id: "ast-sw",
+          asset_name: "核心交换机",
+          endpoint: { endpoint_id: "ep-sw-ssh", kind: "ssh", scheme: "ssh", host: "10.0.0.2", port: 22 },
+        });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    const target = makeTarget({ key: "核心交换机|10.0.0.2|ping", name: "核心交换机", address: "10.0.0.2", check_type: "ping", asset_id: "ast-sw" });
+    const wrapper = mount(TargetDetailSheet, {
+      props: {
+        target,
+        open: true,
+        readonlyMode: false,
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    expect(overlayBus.overlayDepth.value).toBeGreaterThan(0);
+
+    const body = new DOMWrapper(document.body);
+    const sshBtn = body.findAll("button").find((b) => b.text().trim() === "SSH 终端");
+    expect(sshBtn).toBeTruthy();
+    await sshBtn!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.emitted("update:open")?.some((args) => args[0] === false)).toBe(true);
+    await wrapper.setProps({ open: false });
+    await flushPromises();
+    expect(overlayBus.overlayDepth.value).toBe(0);
+
+    // Re-open and verify launchPrimary ("一键外部登录") also closes TargetDetailSheet
+    await wrapper.setProps({ open: true });
+    await flushPromises();
+    expect(overlayBus.overlayDepth.value).toBeGreaterThan(0);
+    const primaryBtn = body.findAll("button").find((b) => b.text().trim() === "一键外部登录");
+    expect(primaryBtn).toBeTruthy();
+    await primaryBtn!.trigger("click");
+    await flushPromises();
+    expect(wrapper.emitted("update:open")?.filter((args) => args[0] === false).length).toBeGreaterThanOrEqual(2);
+    await wrapper.setProps({ open: false });
+    await flushPromises();
+    expect(overlayBus.overlayDepth.value).toBe(0);
+
+    const sessions = useSessions();
+    expect(sessions.sshTabs.value).toHaveLength(1);
+    expect(sessions.activeTab.value?.kind).toBe("ssh");
+
+    wrapper.unmount();
+  });
+
+  it("DEF-P2-03: keeps SharedRowActionMenu completely inside 1280x720 viewport even when opened on a bottom table row", async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 720, configurable: true });
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute("data-test") === "shared-row-menu") {
+        return {
+          width: 188,
+          height: 491,
+          top: 0,
+          left: 0,
+          right: 188,
+          bottom: 491,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+
+    try {
+      const target = makeTarget({ key: "底层交换机|10.0.0.99|http", name: "底层交换机", address: "https://10.0.0.99", check_type: "http" });
+      const wrapper = mount(SharedRowActionMenu, {
+        props: {
+          open: false,
+          row: target,
+          x: 1240,
+          y: 660,
+        },
+        attachTo: document.body,
+      });
+
+      await wrapper.setProps({ open: true });
+      await flushPromises();
+
+      const menuEl = document.body.querySelector("[data-test='shared-row-menu']") as HTMLElement | null;
+      expect(menuEl).toBeTruthy();
+      const topPx = Number.parseFloat(menuEl!.style.top);
+      expect(Number.isFinite(topPx)).toBe(true);
+      expect(topPx).toBeGreaterThanOrEqual(8);
+      expect(topPx + 491).toBeLessThanOrEqual(720 - 8);
+
+      wrapper.unmount();
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, "innerWidth", { value: origW, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: origH, configurable: true });
+    }
+  });
+
+  it("DEF-P2-04: allows NmSheet width=880 without clamping down to 680px while still capping at 960px", async () => {
+    const wrapper880 = mount(NmSheet, {
+      props: { open: true, title: "Excel / CSV 资产导入向导", width: 880 },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    const sheet880 = document.body.querySelector(".nm-sheet") as HTMLElement | null;
+    expect(sheet880).toBeTruthy();
+    expect(sheet880!.style.width).toBe("880px");
+    wrapper880.unmount();
+
+    const wrapper1200 = mount(NmSheet, {
+      props: { open: true, title: "超宽抽屉上限校验", width: 1200 },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    const sheet1200 = document.body.querySelector(".nm-sheet") as HTMLElement | null;
+    expect(sheet1200).toBeTruthy();
+    expect(sheet1200!.style.width).toBe("960px");
+    wrapper1200.unmount();
+  });
+
+  it("DEF-P2-07: elevates NmToast with .in-session class in SSH session mode to avoid overlapping bottom status bar", async () => {
+    setCapabilitiesForTest(phase2Caps());
+    const sessions = useSessions();
+    const wrapper = mount(NmToast);
+
+    expect(wrapper.find("[data-test=nm-toast]").classes()).not.toContain("in-session");
+
+    sessions.openSshTab({
+      assetId: "ast-ssh-toast",
+      endpointId: "ep-ssh-toast",
+      host: "10.0.0.22",
+      port: 22,
+      title: "汇聚交换机",
+    });
+    await flushPromises();
+    expect(wrapper.find("[data-test=nm-toast]").classes()).toContain("in-session");
+
+    wrapper.unmount();
   });
 });

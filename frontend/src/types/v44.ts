@@ -112,6 +112,7 @@ export interface LedgerAsset {
   frequent?: boolean | 0 | 1;
   archived?: boolean | 0 | 1;
   monitor_check_id?: string | null;
+  conflict?: Record<string, unknown> | null;
   sync_conflict?: Record<string, unknown> | boolean | null;
   endpoints?: AssetEndpoint[];
   /** Compatibility optional fields. */

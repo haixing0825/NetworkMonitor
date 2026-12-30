@@ -294,7 +294,7 @@ function openSettings(): void {
   justify-content: center;
 }
 .rail-expand-btn:hover {
-  background: rgba(0, 0, 0, 0.07);
+  background: var(--hover-bg-strong, rgba(0, 0, 0, 0.07));
   color: var(--ink);
 }
 
@@ -326,7 +326,7 @@ function openSettings(): void {
   flex-shrink: 0;
 }
 .tree-collapse-btn:hover {
-  background: rgba(0, 0, 0, 0.07);
+  background: var(--hover-bg-strong, rgba(0, 0, 0, 0.07));
   color: var(--ink);
 }
 
@@ -387,7 +387,7 @@ function openSettings(): void {
   text-align: left;
 }
 .tree-group-head:hover {
-  background: rgba(0, 0, 0, 0.045);
+  background: var(--hover-bg, rgba(0, 0, 0, 0.045));
 }
 .fav-star {
   color: #F59E0B;
@@ -400,7 +400,7 @@ function openSettings(): void {
 .tg-count {
   margin-left: auto;
   font-size: 11px;
-  color: var(--ink-tertiary);
+  color: var(--ink-secondary);
 }
 
 .tree-items {
@@ -425,7 +425,7 @@ function openSettings(): void {
   min-width: 0;
 }
 .tree-node:hover {
-  background: rgba(0, 0, 0, 0.045);
+  background: var(--hover-bg, rgba(0, 0, 0, 0.045));
 }
 .tree-node.active {
   background: var(--accent-soft);
@@ -462,6 +462,6 @@ function openSettings(): void {
 .tree-empty {
   padding: 4px 10px;
   font-size: 12px;
-  color: var(--ink-tertiary);
+  color: var(--ink-secondary);
 }
 </style>

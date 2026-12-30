@@ -1033,22 +1033,29 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   background: linear-gradient(180deg, #0D1628 0%, #111C33 100%);
-  color: rgba(255, 255, 255, 0.72);
+  color: #E2E8F0;
   font-size: 12.5px;
+}
+
+.wv-hint {
+  color: #CBD5E1;
 }
 
 .wv-placeholder-card {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   padding: 18px 24px;
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   color: #F5F5F7;
   max-width: 440px;
   text-align: center;
+}
+.wv-placeholder-card .muted-text {
+  color: #CBD5E1;
 }
 .wv-ph-ico { color: #30D158; }
 

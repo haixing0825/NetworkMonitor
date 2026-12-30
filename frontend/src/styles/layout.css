@@ -8,7 +8,7 @@
 .nav-section-label { font-size: 12px; font-weight: 600; color: var(--ink-secondary); padding: 10px 10px 4px; }
 .nav-list { display: flex; flex-direction: column; gap: 2px; }
 .nav-item { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; border-radius: 8px; border: none; background: transparent; color: var(--ink); font-size: 13.5px; font-family: inherit; cursor: pointer; text-align: left; transition: background 0.12s ease; }
-.nav-item:hover { background: rgba(0, 0, 0, 0.045); }
+.nav-item:hover { background: var(--hover-bg, rgba(0, 0, 0, 0.045)); }
 .nav-item.active { background: rgba(0, 102, 204, 0.12); color: var(--accent); font-weight: 600; }
 .nav-item-left { display: flex; align-items: center; gap: 9px; }
 .nav-item svg { width: 16px; height: 16px; opacity: 0.78; }

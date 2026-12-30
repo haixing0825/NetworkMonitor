@@ -136,6 +136,7 @@ function selectNode(node: TopoNode, openSheet = false): void {
 }
 
 async function launchSelectedNode(row: TargetRow, mode?: "auto" | "external"): Promise<void> {
+  if (detailOpen.value) detailOpen.value = false;
   const s = uiStatus(row);
   await launchExternalClient({
     asset_id: row.asset_id || undefined,

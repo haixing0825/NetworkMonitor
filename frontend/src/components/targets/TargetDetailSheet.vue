@@ -200,30 +200,34 @@ async function flushNotes(): Promise<void> {
 }
 
 async function launch(kind: "ssh" | "rdp" | "browser"): Promise<void> {
-  if (!row.value) return;
-  const s = uiStatus(row.value);
+  const target = row.value;
+  if (!target) return;
+  open.value = false;
+  const s = uiStatus(target);
   await launchExternalClient({
-    asset_id: row.value.asset_id || undefined,
-    check_id: row.value.check_id || undefined,
-    target_key: row.value.key,
-    address: row.value.address,
+    asset_id: target.asset_id || undefined,
+    check_id: target.check_id || undefined,
+    target_key: target.key,
+    address: target.address,
     protocol: kind === "browser" ? "HTTPS" : kind.toUpperCase(),
     legacyKind: kind,
     offline: s === "down" || s === "unknown" || s === "suppressed",
-    deviceName: targetDisplayName(row.value),
+    deviceName: targetDisplayName(target),
   });
 }
 
 async function launchPrimary(): Promise<void> {
-  if (!row.value) return;
-  const s = uiStatus(row.value);
+  const target = row.value;
+  if (!target) return;
+  open.value = false;
+  const s = uiStatus(target);
   await launchExternalClient({
-    asset_id: row.value.asset_id || undefined,
-    check_id: row.value.check_id || undefined,
-    target_key: row.value.key,
-    address: row.value.address,
+    asset_id: target.asset_id || undefined,
+    check_id: target.check_id || undefined,
+    target_key: target.key,
+    address: target.address,
     offline: s === "down" || s === "unknown" || s === "suppressed",
-    deviceName: targetDisplayName(row.value),
+    deviceName: targetDisplayName(target),
   });
 }
 

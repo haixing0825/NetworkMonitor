@@ -186,8 +186,22 @@ const frequentRows = computed(() => {
   return unifiedRows.value.filter((r) => r.frequent).slice(0, 6);
 });
 
+function hasSyncConflict(val: UnifiedAssetRow["syncConflict"]): boolean {
+  if (!val) return false;
+  if (typeof val === "boolean") return val;
+  if (typeof val === "object") {
+    const keys = Object.keys(val);
+    if (!keys.length) return false;
+    if (keys.length === 1 && keys[0] === "fields" && Array.isArray(val.fields)) {
+      return val.fields.length > 0;
+    }
+    return true;
+  }
+  return false;
+}
+
 const syncConflictAssets = computed(() =>
-  readonly ? [] : unifiedRows.value.filter((r) => Boolean(r.syncConflict)),
+  readonly ? [] : unifiedRows.value.filter((r) => hasSyncConflict(r.syncConflict)),
 );
 
 async function ackSyncConflicts(): Promise<void> {
@@ -673,7 +687,7 @@ onMounted(() => {
       </section>
 
       <!-- Filter & toolbar -->
-      <div v-if="unifiedRows.length" class="filter-bar">
+      <div v-if="unifiedRows.length" class="filter-bar targets-filter-bar">
         <NmSegmented v-model="filter" label="设备分类" :options="segments" />
         <div class="toolbar-right">
           <div class="search-box targets-search-box">
@@ -1057,12 +1071,22 @@ onMounted(() => {
 .freq-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
 .freq-head-left { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .freq-head h2 { margin: 0; font-size: 15px; font-weight: 700; }
-.freq-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 10px; }
+.freq-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(272px, 1fr)); gap: 10px; }
 .freq-card {
-  display: flex; align-items: center; gap: 12px; padding: 11px 14px; border-radius: 12px;
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px;
   border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer;
   text-align: left; font-family: inherit; transition: border-color 0.15s, box-shadow 0.15s, transform 0.12s;
   min-width: 0;
+}
+@media (max-width: 1400px) {
+  .freq-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+  .freq-card { padding: 9px 11px; gap: 9px; }
+}
+@media (max-width: 960px) {
+  .freq-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .freq-grid { grid-template-columns: 1fr; }
 }
 .freq-card:hover { border-color: var(--accent); box-shadow: 0 4px 14px rgba(0, 102, 204, 0.08); transform: translateY(-1px); }
 .freq-card.is-offline { opacity: 0.72; }
@@ -1134,8 +1158,17 @@ tr.row-offline:not(.row-down) td:nth-child(2) { opacity: 0.8; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-.targets-search-box { width: min(268px, 100%); flex: 0 0 auto; }
+.targets-filter-bar { gap: 8px; }
+.targets-filter-bar .toolbar-right { flex: 1 1 auto; justify-content: flex-end; gap: 6px; }
+.targets-search-box { flex: 1 1 180px; min-width: 150px; max-width: 248px; }
 .targets-search-input { width: 100%; }
+@media (max-width: 1400px) {
+  .targets-filter-bar { gap: 6px; }
+  .targets-filter-bar .toolbar-right { gap: 6px; }
+  .targets-filter-bar .targets-search-box { flex: 1 1 156px; min-width: 136px; max-width: 204px; }
+  .targets-filter-bar .apple-select { padding: 0 22px 0 8px; font-size: 12.5px; max-width: 112px; }
+  .targets-filter-bar :deep(.nm-btn) { padding: 0 10px; font-size: 12.5px; }
+}
 .proto-cell { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 
 .targets-table-scroll {

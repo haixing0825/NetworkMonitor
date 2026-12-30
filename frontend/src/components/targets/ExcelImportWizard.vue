@@ -612,11 +612,11 @@ function switchToTextImport(): void {
           <table class="nm-table compact wiz-precheck-table">
             <thead>
               <tr>
-                <th style="width: 46px">行号</th>
-                <th style="width: 118px">设备名称</th>
-                <th style="width: 128px">管理地址 / IP</th>
-                <th style="width: 160px; min-width: 160px">处理策略</th>
-                <th>冲突说明 / 凭据槽位确认</th>
+                <th style="width: 48px">行号</th>
+                <th style="width: 200px; min-width: 180px">设备名称</th>
+                <th style="width: 156px; min-width: 136px">管理地址 / IP</th>
+                <th style="width: 164px; min-width: 160px">处理策略</th>
+                <th style="min-width: 200px">冲突说明 / 凭据槽位确认</th>
               </tr>
             </thead>
             <tbody>
@@ -776,7 +776,7 @@ function switchToTextImport(): void {
 
 .sheet-picker { max-width: 260px; }
 .wiz-map-table { width: 100%; min-width: 0; }
-.wiz-precheck-table { width: 100%; min-width: 0; }
+.wiz-precheck-table { width: 100%; min-width: 760px; }
 .wiz-select-cell { overflow: visible !important; }
 .map-select { width: 100%; min-width: 240px; height: 28px; font-size: 12.5px; }
 .pwd-mask { color: var(--ok); font-weight: 600; font-size: 12px; }

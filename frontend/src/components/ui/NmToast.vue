@@ -10,9 +10,10 @@ const sessions = useSessions();
   <div
     v-if="!sessions.isWebSessionVisible.value"
     class="nm-toast"
-    :class="{ show: toastState.visible, error: toastState.tone === 'error' }"
+    :class="{ show: toastState.visible, error: toastState.tone === 'error', 'in-session': sessions.isSessionMode.value }"
     role="status"
     aria-live="polite"
+    data-test="nm-toast"
   >
     {{ toastState.message }}
   </div>
@@ -25,6 +26,7 @@ const sessions = useSessions();
   font-size: 13px; opacity: 0; pointer-events: none; z-index: 300; max-width: min(720px, calc(100vw - 40px));
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2); transition: opacity 0.2s ease, transform 0.2s ease;
 }
+.nm-toast.in-session { bottom: 40px; }
 .nm-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .nm-toast.error { background: rgba(180, 0, 18, 0.94); }
 </style>

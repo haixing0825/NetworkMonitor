@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useOverlayRegistration } from "../../composables/overlayBus";
 import type { TargetRow } from "../../types/monitor";
 
@@ -32,13 +32,38 @@ const open = defineModel<boolean>("open", { default: false });
 useOverlayRegistration(open, "shared-row-menu");
 const emit = defineEmits<{ action: [row: TargetRow, action: SharedRowAction] }>();
 
+const FALLBACK_MENU_H = 520;
+const menuRef = ref<HTMLElement | null>(null);
+const measuredH = ref(0);
+const resizeTick = ref(0);
+
+watch(
+  [open, () => props.row?.key, () => props.x, () => props.y],
+  async ([isOpen]) => {
+    if (!isOpen) {
+      measuredH.value = 0;
+      return;
+    }
+    await nextTick();
+    const el = menuRef.value;
+    if (el) {
+      const rectH = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect().height : 0;
+      const h = Math.max(rectH, el.offsetHeight || 0, el.scrollHeight || 0);
+      if (h > 0) measuredH.value = Math.ceil(h);
+    }
+  },
+  { flush: "post" },
+);
+
 const menuStyle = computed(() => {
+  void resizeTick.value;
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
   const vh = typeof window !== "undefined" ? window.innerHeight : 720;
   const menuW = 188;
-  const menuH = 380;
+  const maxAvailableH = Math.max(120, vh - 16);
+  const actualH = Math.min(measuredH.value > 0 ? measuredH.value : FALLBACK_MENU_H, maxAvailableH);
   const left = Math.max(8, Math.min(props.x - menuW, vw - menuW - 8));
-  const top = Math.max(8, Math.min(props.y, vh - menuH - 8));
+  const top = Math.max(8, Math.min(props.y, vh - actualH - 8));
   return { left: `${left}px`, top: `${top}px` };
 });
 
@@ -56,13 +81,19 @@ function onGlobalKeydown(e: KeyboardEvent): void {
   if (e.key === "Escape" && open.value) open.value = false;
 }
 
+function onWindowResize(): void {
+  if (open.value) resizeTick.value++;
+}
+
 onMounted(() => {
   window.addEventListener("click", onGlobalClick);
   window.addEventListener("keydown", onGlobalKeydown);
+  window.addEventListener("resize", onWindowResize);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("click", onGlobalClick);
   window.removeEventListener("keydown", onGlobalKeydown);
+  window.removeEventListener("resize", onWindowResize);
 });
 </script>
 
@@ -70,6 +101,7 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <div
       v-if="open && row"
+      ref="menuRef"
       class="shared-menu"
       role="menu"
       :aria-label="`${row.name} 的操作菜单`"

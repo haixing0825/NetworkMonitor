@@ -163,7 +163,7 @@ function isSplitMember(tabId: string): boolean {
   align-items: flex-end;
   gap: 2px;
   padding: 4px 10px 0 8px;
-  background: #E8EBF0;
+  background: var(--tabbar-bg, #E8EBF0);
   border-bottom: 1px solid var(--line-strong);
   user-select: none;
   overflow: hidden;
@@ -203,12 +203,12 @@ function isSplitMember(tabId: string): boolean {
 }
 
 .st-tab:hover {
-  background: rgba(255, 255, 255, 0.56);
+  background: var(--tab-hover-bg, rgba(255, 255, 255, 0.56));
   color: var(--ink);
 }
 
 .st-tab.active {
-  background: var(--surface);
+  background: var(--tab-active-bg, var(--surface));
   color: var(--ink);
   font-weight: 600;
   border-color: var(--line);
@@ -221,7 +221,7 @@ function isSplitMember(tabId: string): boolean {
   right: 0;
   bottom: -1px;
   height: 2px;
-  background: var(--surface);
+  background: var(--tab-active-bg, var(--surface));
 }
 
 .st-pinned {
@@ -255,7 +255,7 @@ function isSplitMember(tabId: string): boolean {
 }
 
 .st-device-tab.split-member:not(.active) {
-  background: rgba(0, 102, 204, 0.08);
+  background: var(--accent-soft);
   color: var(--ink);
 }
 
@@ -330,7 +330,7 @@ function isSplitMember(tabId: string): boolean {
   padding: 0;
 }
 .st-close:hover {
-  background: rgba(0, 0, 0, 0.1);
+  background: var(--hover-bg-strong, rgba(0, 0, 0, 0.1));
   color: var(--ink);
 }
 
@@ -349,7 +349,7 @@ function isSplitMember(tabId: string): boolean {
   flex-shrink: 0;
 }
 .st-add-btn:hover {
-  background: rgba(0, 0, 0, 0.08);
+  background: var(--hover-bg-strong, rgba(0, 0, 0, 0.08));
   color: var(--ink);
 }
 </style>

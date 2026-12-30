@@ -3,7 +3,7 @@ import { DialogClose, DialogContent, DialogDescription, DialogOverlay, DialogPor
 import { useOverlayRegistration } from "../../composables/overlayBus";
 
 // Right-hand overlay sheet (spec §7.4): masks the page instead of squeezing the table;
-// Esc or a click on the mask closes it. Width 520–680 px.
+// Esc or a click on the mask closes it. Width 520–960 px.
 withDefaults(defineProps<{ title: string; description?: string; width?: number }>(), { description: "", width: 520 });
 const open = defineModel<boolean>("open", { default: false });
 useOverlayRegistration(open, "nm-sheet");
@@ -13,7 +13,7 @@ useOverlayRegistration(open, "nm-sheet");
   <DialogRoot v-model:open="open">
     <DialogPortal>
       <DialogOverlay class="nm-sheet-mask" />
-      <DialogContent class="nm-sheet" :style="{ width: `${Math.min(Math.max(width, 520), 680)}px` }" :aria-describedby="undefined">
+      <DialogContent class="nm-sheet" :style="{ width: `${Math.min(Math.max(width, 520), 960)}px` }" :aria-describedby="undefined">
         <header class="nm-sheet-header">
           <div class="nm-sheet-heading">
             <DialogTitle class="nm-sheet-title"><slot name="title">{{ title }}</slot></DialogTitle>
